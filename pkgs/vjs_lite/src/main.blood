@@ -41,7 +41,7 @@ Options:
   --allow-native      Allow native addons (FFI)
   --local-cjs-root <dir>  Root directory for local CommonJS packages
   --no-config         Skip vaeljs.jsonc manifest discovery
-  --node-globals      Enable Node.js globals (accepted for compatibility)
+  --node-globals      Enable Node.js globals (process, Buffer, global, setImmediate, clearImmediate)
   --module, -m        Evaluate `eval` input as an ES module (enables top-level await)
   -V, --version       Print version information
   -h, --help          Print this help message
@@ -1302,7 +1302,6 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return 2u8
     }
 
-    let _ = node_globals
     let manifest = vaeljs.manifest.Manifest.empty()
     let manifest_dir = "."
     if !no_config && vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
@@ -1315,7 +1314,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let xdg_cache_home = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
     let home_dir = std.sys.Env.var("HOME") ?? ""
     let packages_root = if xdg_cache_home.starts_with("/") { "$xdg_cache_home/vaeljs/packages" } else if !home_dir.is_empty() { "$home_dir/.cache/vaeljs/packages" } else { "" }
-    let rt = vaeljs.lite_core.Runtime.with_options(vaeljs.lite_core.RuntimeOptions { permissions: perms.clone(), manifest, manifest_dir: manifest_dir.clone(), local_cjs_root, packages_root }) catch {
+    let rt = vaeljs.lite_core.Runtime.with_options(vaeljs.lite_core.RuntimeOptions { permissions: perms.clone(), manifest, manifest_dir: manifest_dir.clone(), local_cjs_root, packages_root, node_globals }) catch {
         e => {
             std.sys.Stdio.eprintln("vjs-lite: failed to start QuickJS runtime: ${std.text.show(e)}")
             return 1u8

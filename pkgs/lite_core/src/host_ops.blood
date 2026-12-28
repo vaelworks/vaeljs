@@ -2319,7 +2319,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         info.set_error("unknown server sub-op")
                         return -1i32
                     }
-                } else if op_id == 48 || op_id == 49 || op_id == 50 || op_id == 51 || op_id == 52 {
+                } else if op_id == 48 || op_id == 49 || op_id == 50 || op_id == 51 || op_id == 52 || op_id == 53 {
                     let rc = dispatch_ext_host_ops(op_id, slot_cfg, info)
                     if rc != 0i32 {
                         return rc
@@ -3539,6 +3539,8 @@ priv fn dispatch_ext_host_ops(op_id: u64, slot_cfg: HostSlotConfig, info: vaeljs
             return host_op_zstd_decompress(info)
         } else if op_id == 52 {
             return host_op_zstd_compress(info)
+        } else if op_id == 53 {
+            return host_op_builtin_source(info)
         } else {
             info.set_error("unknown ext host op")
             -1i32
@@ -3549,6 +3551,38 @@ priv fn dispatch_ext_host_ops(op_id: u64, slot_cfg: HostSlotConfig, info: vaeljs
             -1i32
         }
     }
+}
+
+
+/// Handles op 53 `builtin_source`: returns the source of a `vael:*`/`node:*`
+/// built-in module by specifier (empty string when unknown), enabling lazy
+/// synchronous loading from JS via host op 53. `node:process` falls back to
+/// `FALLBACK_NODE_PROCESS_JS` when its source lacks `defineProperty`.
+priv fn host_op_builtin_source(info: vaeljs.quickjs.CallInfo) -> i32 needs { vaeljs.quickjs.Native } {
+    let a1 = info.arg(1u32) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer a1.close()
+    let spec = a1.as_str() catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    let src = ""
+    if spec == "__web_deferred__" {
+        src = vaeljs.builtins.bootstrap_web_globals_deferred_js()
+    } else if vaeljs.builtins.builtin_module_source(spec) is .Some(found) {
+        src = found
+    } else if spec == "node:process" {
+        let nsrc = vaeljs.node_core.node_module_source(spec) ?? ""
+        src = if nsrc.contains("defineProperty") { nsrc } else { FALLBACK_NODE_PROCESS_JS }
+    } else if vaeljs.node_core.node_module_source(spec) is .Some(found2) {
+        src = found2
+    }
+    let r = info.new_string(src) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer r.close()
+    info.set_return(r)
+    0i32
 }
 
 /// Concatenates a JS array of byte chunks (each within the 64 KiB host

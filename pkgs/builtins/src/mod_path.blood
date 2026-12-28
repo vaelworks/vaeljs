@@ -1417,6 +1417,24 @@ export const SEPARATOR_PATTERN = new Proxy(separatorPatternTarget, {
         return Reflect.set(target, key, value, target);
     },
 });
+
+// In the synchronous lazy loader this module evaluates with an `__ns`
+// namespace parameter in scope. Install a live getter there so every
+// `__ns.SEPARATOR_PATTERN` access (and every descriptor-preserving copy
+// made from it, e.g. `Vael.getBuiltInModule("vael:path")`) returns a fresh
+// RegExp, matching the internal `path.SEPARATOR_PATTERN` getter. The
+// no-op setter absorbs the transform's end-of-module snapshot assignment;
+// native ESM evaluation has no `__ns` and simply skips this.
+try {
+  if (typeof __ns !== "undefined" && __ns !== null && typeof __ns === "object") {
+    Object.defineProperty(__ns, "SEPARATOR_PATTERN", {
+      enumerable: true,
+      configurable: true,
+      get: function () { return path.SEPARATOR_PATTERN; },
+      set: function (_v) {},
+    });
+  }
+} catch {}
 export const sep = path.sep;
 export const delimiter = path.delimiter;
 """

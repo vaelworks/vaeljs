@@ -17,6 +17,8 @@ pub struct RuntimeOptions {
     pub manifest_dir: str,
     pub local_cjs_root: str,
     pub packages_root: str = "",
+    /// Exposes Node.js globals (`global`, `process`, `Buffer`, `setImmediate`, `clearImmediate`) on `globalThis`.
+    pub node_globals: bool = false,
 }
 
 /// Owned QuickJS-backed VaelJS Lite runtime with `console`, `vael:*` built-ins,
@@ -631,18 +633,36 @@ priv fn resolve_hash_import(perms: vaeljs.module_policy.Permissions, current_pat
     .None
 }
 
-priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.BuiltinModule>, nmods: Vec<vaeljs.node_core.NodeModule>) -> str {
-    let out = std.bytes.Bytes.with_capacity(16384)
-    for i in 0..mods.len() {
-        let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
-        out.push_str("import * as _m${i} from ${spec_lit};\n")
-    }
-    for i in 0..nmods.len() {
-        if nmods[i].specifier != "node:sys" {
-            let spec_lit = vaeljs.swc.js_string_literal(nmods[i].specifier)
-            out.push_str("import * as _n${i} from ${spec_lit};\n")
+
+/// Builds a lazy facade module for a built-in specifier: the facade is
+/// what the engine registers, and evaluating it (on first import) loads
+/// the real module through the synchronous lazy loader, so native ESM
+/// imports and `Vael.getBuiltInModule`/`require` share one evaluation.
+priv fn build_lazy_facade_module(specifier: str, names: Vec<str>, has_default: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(512)
+    let spec_lit = vaeljs.swc.js_string_literal(specifier)
+    out.push_str("const __ns = globalThis.__vael_lazy_load_ns($spec_lit);\n")
+    for name in names.view_of() {
+        // Reserved words (e.g. `delete` in vael:os/env) cannot be const
+        // bindings; export them through a local alias instead.
+        match name {
+            "arguments" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "eval" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "implements" | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null" | "package" | "private" | "protected" | "public" | "return" | "static" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "abstract" | "boolean" | "byte" | "char" | "double" | "final" | "float" | "goto" | "int" | "long" | "native" | "short" | "synchronized" | "transient" | "volatile" => {
+                out.push_str("const __vael_exp_$name = __ns.$name;\n")
+                out.push_str("export { __vael_exp_$name as $name };\n")
+            },
+            _ => {
+                out.push_str("export const $name = __ns.$name;\n")
+            },
         }
     }
+    if has_default {
+        out.push_str("export default __ns.default;\n")
+    }
+    out.to_str() ?? ""
+}
+
+priv fn build_vael_bootstrap_module(engine: str, mods: Vec<vaeljs.builtins.BuiltinModule>, nmods: Vec<vaeljs.node_core.NodeModule>, node_globals: bool) -> str {
+    let out = std.bytes.Bytes.with_capacity(16384)
     out.push_str("""
 const _installedConsole = globalThis.console;
 const _JSONParse = JSON.parse;
@@ -668,6 +688,117 @@ const _SymbolToStringTag = Symbol.toStringTag;
 const _Map = Map;
 const _Set = Set;
 const _rawVaelOp = globalThis.__vael_op;
+const _FunctionCtor = Function;
+
+const _strCharCodeAt = String.prototype.charCodeAt;
+const _strSlice = String.prototype.slice;
+const _ReflectApply = Reflect.apply;
+const _arrPush = Array.prototype.push;
+const _StringCtor = String;
+const _strFromCharCode = String.fromCharCode;
+// Snapshot of bootstrap-time intrinsic descriptors. Lazy module
+// evaluation happens after arbitrary guest code may have poisoned
+// prototypes, so sync loads run inside a restore window (see
+// _withRestoredIntrinsics) that temporarily reinstates these genuine
+// descriptors and re-applies the guest's afterwards.
+const _intrinsicSnapshot = [];
+function _snapshotIntrinsicTarget(target) {
+  const names = _ObjectGetOwnPropertyNames(target);
+  for (let i = 0; i < names.length; i++) {
+    const k = names[i];
+    const d = _ObjectGetOwnPropertyDescriptor(target, k);
+    if (!d) continue;
+    const rec = _ObjectCreate(null);
+    rec.t = target;
+    rec.k = k;
+    if ("value" in d) { rec.isData = true; rec.value = d.value; rec.writable = d.writable; }
+    else { rec.isData = false; rec.get = d.get; rec.set = d.set; }
+    rec.enumerable = d.enumerable;
+    rec.configurable = d.configurable;
+    _ReflectApply(_arrPush, _intrinsicSnapshot, [rec]);
+  }
+  const syms = _ObjectGetOwnPropertySymbols(target);
+  for (let i = 0; i < syms.length; i++) {
+    const k = syms[i];
+    const d = _ObjectGetOwnPropertyDescriptor(target, k);
+    if (!d) continue;
+    const rec2 = _ObjectCreate(null);
+    rec2.t = target;
+    rec2.k = k;
+    if ("value" in d) { rec2.isData = true; rec2.value = d.value; rec2.writable = d.writable; }
+    else { rec2.isData = false; rec2.get = d.get; rec2.set = d.set; }
+    rec2.enumerable = d.enumerable;
+    rec2.configurable = d.configurable;
+    _ReflectApply(_arrPush, _intrinsicSnapshot, [rec2]);
+  }
+}
+function _descFromRec(rec) {
+  if (rec.isData) return { value: rec.value, writable: rec.writable, enumerable: rec.enumerable, configurable: rec.configurable };
+  return { get: rec.get, set: rec.set, enumerable: rec.enumerable, configurable: rec.configurable };
+}
+_snapshotIntrinsicTarget(String.prototype);
+_snapshotIntrinsicTarget(Array.prototype);
+_snapshotIntrinsicTarget(Object);
+_snapshotIntrinsicTarget(Reflect);
+_snapshotIntrinsicTarget(Number);
+_snapshotIntrinsicTarget(Math);
+_snapshotIntrinsicTarget(Promise);
+_snapshotIntrinsicTarget(Function.prototype);
+_snapshotIntrinsicTarget(Map.prototype);
+_snapshotIntrinsicTarget(Set.prototype);
+_snapshotIntrinsicTarget(Object.prototype);
+_snapshotIntrinsicTarget(Array);
+_snapshotIntrinsicTarget(String);
+_snapshotIntrinsicTarget(Map);
+_snapshotIntrinsicTarget(Set);
+function _descEquals(a, b) {
+  if (!a || !b) return a === b;
+  const aData = "value" in a;
+  const bData = "value" in b;
+  if (aData !== bData) return false;
+  if (aData) {
+    if (a.value !== b.value || a.writable !== b.writable) return false;
+  } else if (a.get !== b.get || a.set !== b.set) {
+    return false;
+  }
+  return a.enumerable === b.enumerable && a.configurable === b.configurable;
+}
+function _withRestoredIntrinsics(fn) {
+  const saved = [];
+  for (let i = 0; i < _intrinsicSnapshot.length; i++) {
+    const rec = _intrinsicSnapshot[i];
+    let cur;
+    try { cur = _ObjectGetOwnPropertyDescriptor(rec.t, rec.k); } catch { cur = undefined; }
+    const entry = _ObjectCreate(null);
+    entry.t = rec.t;
+    entry.k = rec.k;
+    entry.d = cur;
+    entry.snap = _descFromRec(rec);
+    _ReflectApply(_arrPush, saved, [entry]);
+    try { _ObjectDefineProperty(rec.t, rec.k, entry.snap); } catch {}
+  }
+  try {
+    return fn();
+  } finally {
+    for (let i = saved.length - 1; i >= 0; i--) {
+      const s = saved[i];
+      try {
+        // Keep properties the evaluated module itself patched during the
+        // window (e.g. node:util's iterator trackers); only re-apply the
+        // guest's prior state where the property is still at its snapshot.
+        let now;
+        try { now = _ObjectGetOwnPropertyDescriptor(s.t, s.k); } catch { now = undefined; }
+        if (!_descEquals(now, s.snap)) continue;
+        if (s.d) _ObjectDefineProperty(s.t, s.k, s.d);
+        else delete s.t[s.k];
+      } catch {}
+    }
+  }
+}
+_ObjectDefineProperty(globalThis, "__vael_with_restored_intrinsics", {
+  value: _withRestoredIntrinsics,
+  enumerable: false, configurable: false, writable: false,
+});
 
 // Ensure `new URL("./rel", "file:///...")` works even if builtins URL uses `b.origin` ("null").
 try {
@@ -825,6 +956,42 @@ function _dynScanTokens(src) {
       i = j;
       continue;
     }
+    if (code === 47) {
+      // Regex literal: only where an operand is expected (previous
+      // significant token cannot end an expression). Tokenizing regex
+      // bodies as code corrupts brace depth and string boundaries when
+      // the pattern contains quotes, braces, or backticks.
+      let prevTok = null;
+      for (let pi = toks.length - 1; pi >= 0; pi--) {
+        if (toks[pi].k !== "ws") { prevTok = toks[pi]; break; }
+      }
+      let regexOk = prevTok === null;
+      if (prevTok !== null && prevTok.k === "punct" && prevTok.s !== ")" && prevTok.s !== "]" && prevTok.s !== "}") regexOk = true;
+      if (prevTok !== null && prevTok.k === "word") {
+        const pw = prevTok.s;
+        if (pw === "return" || pw === "typeof" || pw === "case" || pw === "delete" || pw === "void" || pw === "in" || pw === "of" || pw === "instanceof" || pw === "new" || pw === "throw" || pw === "else" || pw === "do" || pw === "yield" || pw === "await") regexOk = true;
+      }
+      if (regexOk) {
+        let j = i + 1;
+        let inClass = false;
+        let closed = false;
+        while (j < n) {
+          const rc = src.charCodeAt(j);
+          if (rc === 92) { j += 2; continue; }
+          if (rc === 10) break;
+          if (src[j] === "[") inClass = true;
+          else if (src[j] === "]") inClass = false;
+          else if (rc === 47 && !inClass) { closed = true; j++; break; }
+          j++;
+        }
+        if (closed) {
+          while (j < n) { const fc = src.charCodeAt(j); if ((fc >= 65 && fc <= 90) || (fc >= 97 && fc <= 122)) j++; else break; }
+          toks.push({ k: "str", s: src.slice(i, j), a: i, b: j });
+          i = j;
+          continue;
+        }
+      }
+    }
     if (code === 34 || code === 39 || code === 96) {
       const q = code;
       let j = i + 1;
@@ -874,7 +1041,7 @@ function _dynStrValue(tok) {
   }
   return out;
 }
-function _dynTransform(src, refUrl) {
+function _dynTransform(src, refUrl, syncMode) {
   const toks = _dynScanTokens(src);
   const sig = [];
   for (let i = 0; i < toks.length; i++) {
@@ -937,7 +1104,7 @@ function _dynTransform(src, refUrl) {
   function depAssignCode(spec, bindings, target) {
     const dep = "__dv" + depN;
     depN++;
-    let out = "const " + dep + " = await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(spec) + ");" + _dynNL;
+    let out = "const " + dep + " = " + (syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(spec) + ")" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(spec) + ")") + ";" + _dynNL;
     if (bindings.def) out += "const " + bindings.def + " = " + dep + ".default;" + _dynNL;
     if (bindings.ns) {
       if (target === "__ns") out += target + "." + bindings.ns + " = " + dep + ";" + _dynNL;
@@ -962,7 +1129,15 @@ function _dynTransform(src, refUrl) {
       else if (t.s === "}") depth--;
       continue;
     }
-    if (t.k !== "word" || depth !== 0) continue;
+    if (t.k !== "word") continue;
+    if (depth !== 0) {
+      // Brace depth can drift when regex literals containing braces are
+      // tokenized as punctuation; genuine import/export keywords only
+      // occur at statement starts, so also accept those after ';' or '}'.
+      if (t.s !== "import" && t.s !== "export") continue;
+      const pv0 = si > 0 ? sigTok(si - 1) : undefined;
+      if (pv0 !== undefined && !(pv0.k === "punct" && (pv0.s === ";" || pv0.s === "}"))) continue;
+    }
     const prev = si > 0 ? sigTok(si - 1) : undefined;
     if (prev !== undefined && prev.k === "punct" && prev.s === ".") continue;
     if (t.s === "import") {
@@ -982,7 +1157,7 @@ function _dynTransform(src, refUrl) {
       if (nx.k === "str") {
         let endSi = withSkipSi(si + 2);
         if (isPunct(endSi, ";")) endSi++;
-        edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(nx)) + ");" });
+        edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(_dynStrValue(nx)) + ");" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(nx)) + ");" });
         continue;
       }
       let fromSi = si + 1;
@@ -1048,7 +1223,7 @@ function _dynTransform(src, refUrl) {
           } else {
             const dep = "__dv" + depN;
             depN++;
-            code = "const " + dep + " = await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(specTok)) + ");" + _dynNL;
+            code = "const " + dep + " = " + (syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(_dynStrValue(specTok)) + ")" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(specTok)) + ")") + ";" + _dynNL;
             code += 'for (const __k of Object.keys(' + dep + ')) { if (__k !== "default") __ns[__k] = ' + dep + '[__k]; }' + _dynNL;
           }
           let endSi = withSkipSi(cur + 2);
@@ -1059,21 +1234,95 @@ function _dynTransform(src, refUrl) {
       }
       if (nx.k === "word" && (nx.s === "const" || nx.s === "let" || nx.s === "var")) {
         edits.push({ a: t.a, b: t.b, text: "" });
-        let d2 = 0;
-        let expectName = true;
-        for (let j = si + 2; j < sig.length; j++) {
-          const jt = sigTok(j);
-          if (d2 === 0 && jt.k === "punct" && jt.s === ";") break;
-          if (d2 === 0 && jt.k === "word" && (jt.s === "import" || jt.s === "export") && j > si + 2) break;
-          if (jt.k === "punct") {
-            if (jt.s === "{" || jt.s === "(" || jt.s === "[") d2++;
-            else if (jt.s === "}" || jt.s === ")" || jt.s === "]") d2--;
-            else if (jt.s === "," && d2 === 0) expectName = true;
-            continue;
+        const declKind = nx.s;
+        const boundNames = [];
+        function sigAt(k) { return k >= 0 && k < sig.length ? sigTok(k) : undefined; }
+        function isP2(k, s) { const tk = sigAt(k); return tk !== undefined && tk.k === "punct" && tk.s === s; }
+        function skipDefault(k, closers) {
+          let dd = 0;
+          while (k < sig.length) {
+            const tk = sigTok(k);
+            if (tk.k === "punct") {
+              if (tk.s === "{" || tk.s === "(" || tk.s === "[") dd++;
+              else if (tk.s === "}" || tk.s === ")" || tk.s === "]") { if (dd === 0 && closers.indexOf(tk.s) >= 0) return k; dd--; }
+              else if (tk.s === "," && dd === 0) return k;
+            }
+            k++;
           }
-          if (expectName && jt.k === "word") {
-            endAssigns.push("__ns." + jt.s + " = " + jt.s + ";");
-            expectName = false;
+          return k;
+        }
+        function collectPattern(k) {
+          const tk = sigAt(k);
+          if (tk === undefined) return k;
+          if (tk.k === "word") { boundNames.push(tk.s); return k + 1; }
+          if (tk.k === "punct" && tk.s === "{") {
+            k++;
+            while (k < sig.length && !isP2(k, "}")) {
+              if (isP2(k, ",")) { k++; continue; }
+              if (isP2(k, "...")) { k = collectPattern(k + 1); }
+              else if (isP2(k, "[")) {
+                let dd = 0;
+                while (k < sig.length) {
+                  const ct = sigTok(k);
+                  if (ct.k === "punct" && ct.s === "[") dd++;
+                  else if (ct.k === "punct" && ct.s === "]") { dd--; k++; if (dd === 0) break; continue; }
+                  k++;
+                }
+                if (isP2(k, ":")) k = collectPattern(k + 1);
+              } else {
+                const kt = sigAt(k);
+                const after = sigAt(k + 1);
+                if (after !== undefined && after.k === "punct" && after.s === ":") {
+                  k = collectPattern(k + 2);
+                } else {
+                  if (kt.k === "word") boundNames.push(kt.s);
+                  k++;
+                }
+              }
+              if (isP2(k, "=")) k = skipDefault(k + 1, "}");
+              if (isP2(k, ",")) k++;
+            }
+            return k + 1;
+          }
+          if (tk.k === "punct" && tk.s === "[") {
+            k++;
+            while (k < sig.length && !isP2(k, "]")) {
+              if (isP2(k, ",")) { k++; continue; }
+              if (isP2(k, "...")) k = collectPattern(k + 1);
+              else k = collectPattern(k);
+              if (isP2(k, "=")) k = skipDefault(k + 1, "]");
+              if (isP2(k, ",")) k++;
+            }
+            return k + 1;
+          }
+          return k + 1;
+        }
+        let cur2 = si + 2;
+        while (cur2 < sig.length) {
+          const before = cur2;
+          cur2 = collectPattern(cur2);
+          if (cur2 === before) cur2++;
+          if (isP2(cur2, "=")) {
+            cur2++;
+            let dd2 = 0;
+            while (cur2 < sig.length) {
+              const it = sigTok(cur2);
+              if (it.k === "punct") {
+                if (it.s === "{" || it.s === "(" || it.s === "[") dd2++;
+                else if (it.s === "}" || it.s === ")" || it.s === "]") { if (dd2 === 0) break; dd2--; }
+                else if ((it.s === "," || it.s === ";") && dd2 === 0) break;
+              } else if (dd2 === 0 && it.k === "word" && (it.s === "import" || it.s === "export") && cur2 > si + 2) break;
+              cur2++;
+            }
+          }
+          if (isP2(cur2, ",")) { cur2++; continue; }
+          break;
+        }
+        for (const bn of boundNames) {
+          if (syncMode && (declKind === "let" || declKind === "var")) {
+            endAssigns.push('try { const _vd = Object.getOwnPropertyDescriptor(__ns, ' + _JSONStringify(bn) + '); if (!_vd || !("get" in _vd)) Object.defineProperty(__ns, ' + _JSONStringify(bn) + ', { enumerable: true, configurable: false, get: function () { return ' + bn + '; } }); } catch {}');
+          } else {
+            endAssigns.push("__ns." + bn + " = " + bn + ";");
           }
         }
         continue;
@@ -1122,6 +1371,111 @@ async function _loadEsmSource(res) {
   }
   return _evalDynModule(res);
 }
+
+const _lazyNsCache = _ObjectCreate(null);
+const _lazyRegCache = _ObjectCreate(null);
+const _lazyLoadingNs = _ObjectCreate(null);
+let _vaelGetDelegating = false;
+function _lazyInList(spec) {
+  for (let i = 0; i < _list.length; i++) {
+    if (_list[i] === spec) return true;
+  }
+  return false;
+}
+function _lazyNormalizeSpec(specRaw) {
+  let s = typeof specRaw === "string" ? specRaw : _StringCtor(specRaw);
+  const ci = _StringProtoIndexOf.call(s, ":");
+  if (ci > 0) {
+    const sch = _ReflectApply(_strSlice, s, [0, ci]);
+    let low = "";
+    for (let i = 0; i < sch.length; i++) {
+      const c = _ReflectApply(_strCharCodeAt, sch, [i]);
+      low += _strFromCharCode(c >= 65 && c <= 90 ? c + 32 : c);
+    }
+    s = low + _ReflectApply(_strSlice, s, [ci]);
+  }
+  if (_StringProtoIndexOf.call(s, "vael:") === 0 || _StringProtoIndexOf.call(s, "node:") === 0) return s;
+  const cand = "node:" + s;
+  if (_lazyInList(cand)) return cand;
+  return s;
+}
+function _lazyLoadNs(specRaw) {
+  let spec = _lazyNormalizeSpec(specRaw);
+  if (_ObjectHasOwn(_lazyNsCache, spec)) return _lazyNsCache[spec];
+  if (spec === "vael:console") {
+    const cns = _ObjectCreate(null);
+    _ObjectDefineProperty(cns, "default", { value: _installedConsole, enumerable: true, configurable: false, writable: false });
+    _ObjectDefineProperty(cns, _SymbolToStringTag, { value: "Module", enumerable: false, configurable: false, writable: false });
+    _ObjectFreeze(cns);
+    _lazyNsCache[spec] = cns;
+    return cns;
+  }
+  const src = _rawVaelOp(53, spec);
+  if (typeof src !== "string" || src.length === 0) {
+    throw new _Error("Cannot find module '" + String(specRaw) + "'");
+  }
+  const ns = _ObjectCreate(null);
+  _ObjectDefineProperty(ns, _SymbolToStringTag, { value: "Module", enumerable: false, configurable: false, writable: false });
+  _lazyNsCache[spec] = ns;
+  _lazyLoadingNs[spec] = true;
+  try {
+    _withRestoredIntrinsics(() => {
+      const code = '"use strict";' + _dynNL + _dynTransform(src, spec, true);
+      const fn = new _FunctionCtor("__ns", code);
+      fn(ns);
+    });
+  } catch (e) {
+    delete _lazyNsCache[spec];
+    delete _lazyLoadingNs[spec];
+    throw e;
+  }
+  delete _lazyLoadingNs[spec];
+  _ObjectFreeze(ns);
+  return ns;
+}
+function _copyNsDescriptors(ns) {
+  const out = _ObjectCreate(null);
+  const keys = _ObjectGetOwnPropertyNames(ns);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    const d = _ObjectGetOwnPropertyDescriptor(ns, k);
+    if (d && d.enumerable) { try { _ObjectDefineProperty(out, k, d); } catch {} }
+  }
+  return out;
+}
+function _lazyReg(specRaw) {
+  let spec = _lazyNormalizeSpec(specRaw);
+  if (spec === "node:sys") spec = "node:util";
+  if (_ObjectHasOwn(_lazyRegCache, spec)) return _lazyRegCache[spec];
+  if (!_lazyInList(spec)) return undefined;
+  const _reentrant = _ObjectHasOwn(_lazyLoadingNs, spec);
+  let val;
+  if (spec === "vael:console") {
+    val = _installedConsole;
+  } else {
+    const ns = _lazyLoadNs(spec);
+    if (spec === "vael:assert" || spec === "vael:template") {
+      val = _ObjectFreeze(ns.default);
+    } else if (_StringProtoIndexOf.call(spec, "vael:") === 0) {
+      val = _ObjectFreeze(_copyNsDescriptors(ns));
+    } else if (_ObjectHasOwn(ns, "default") && ns.default !== undefined) {
+      val = ns.default;
+    } else {
+      val = _ObjectFreeze(_copyNsDescriptors(ns));
+    }
+  }
+  if (!_reentrant) {
+    if (_ObjectHasOwn(_lazyRegCache, spec)) return _lazyRegCache[spec];
+    _lazyRegCache[spec] = val;
+  }
+  return val;
+}
+_ObjectDefineProperty(globalThis, "__vael_lazy_load_ns", {
+  value: _lazyLoadNs,
+  enumerable: false,
+  configurable: false,
+  writable: false,
+});
 function _attrGet(key, kind, payload) {
   if (_ObjectHasOwn(_attrCache, key)) {
     return _attrCache[key].default;
@@ -1457,33 +1811,24 @@ const _permissions = _ObjectFreeze({
         if mods.len() + i > 0u64 { out.push_byte(',') }
         out.push_str(vaeljs.swc.js_string_literal(nmods[i].specifier))
     }
-    out.push_str("]);\nconst _reg = _ObjectCreate(null);\n")
-    for i in 0..mods.len() {
-        let spec_lit = vaeljs.swc.js_string_literal(mods[i].specifier)
-        if mods[i].specifier == "vael:console" {
-            out.push_str("_reg[${spec_lit}] = _installedConsole;\n")
-        } else if mods[i].specifier == "vael:assert" {
-            out.push_str("_reg[${spec_lit}] = _ObjectFreeze(_m${i}.default);\n")
-        } else if mods[i].specifier == "vael:template" {
-            out.push_str("_reg[${spec_lit}] = _ObjectFreeze(_m${i}.default);\n")
-        } else {
-            out.push_str("_reg[${spec_lit}] = _ObjectFreeze(_ObjectAssign(_ObjectCreate(null), _m${i}));\n")
-        }
-    }
-    for i in 0..nmods.len() {
-        if nmods[i].specifier != "node:sys" {
-            let spec_lit = vaeljs.swc.js_string_literal(nmods[i].specifier)
-            out.push_str("_reg[${spec_lit}] = (_ObjectHasOwn(_n${i}, \"default\") && _n${i}.default !== undefined) ? _n${i}.default : _ObjectFreeze(_ObjectAssign(_ObjectCreate(null), _n${i}));\n")
-        }
-    }
-    out.push_str("if (_ObjectHasOwn(_reg, \"node:util\")) _reg[\"node:sys\"] = _reg[\"node:util\"];\n")
+    out.push_str("]);\n")
     out.push_str("""
 const _cjsCache = _ObjectCreate(null);
-const _cjsProcess = _reg["node:process"];
-const _cjsBuffer = (_reg["node:buffer"] && _reg["node:buffer"].Buffer) || undefined;
+let _cjsProcessCache = undefined;
+let _cjsProcessLoaded = false;
+let _cjsBufferCache = undefined;
+let _cjsBufferLoaded = false;
+function _cjsGetProcess() {
+  if (!_cjsProcessLoaded) { _cjsProcessLoaded = true; _cjsProcessCache = _lazyReg("node:process"); }
+  return _cjsProcessCache;
+}
+function _cjsGetBuffer() {
+  if (!_cjsBufferLoaded) { _cjsBufferLoaded = true; const _b = _lazyReg("node:buffer"); _cjsBufferCache = (_b && _b.Buffer) || undefined; }
+  return _cjsBufferCache;
+}
 function _cjsGetBuiltin(spec) {
   if (spec === "node:module") {
-    const outMod = _ObjectAssign(_ObjectCreate(null), _reg["node:module"] || {});
+    const outMod = _ObjectAssign(_ObjectCreate(null), _lazyReg("node:module") || {});
     outMod.createRequire = function(filename) {
       let fname = String(filename || "");
       if (fname.startsWith("file://")) fname = fname.slice(7);
@@ -1500,7 +1845,7 @@ function _cjsGetBuiltin(spec) {
     };
     return outMod;
   }
-  return _reg[spec];
+  return _lazyReg(spec);
 }
 function _cjsExec(filename, dirname, source) {
   if (_ObjectHasOwn(_cjsCache, filename)) return _cjsCache[filename].exports;
@@ -1516,7 +1861,7 @@ function _cjsExec(filename, dirname, source) {
   localRequire.main = undefined;
   localRequire.extensions = {};
   try {
-    new Function("exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "global", source + "\\n//# sourceURL=" + filename).call(mod.exports, mod.exports, localRequire, mod, filename, dirname, _cjsProcess, _cjsBuffer, globalThis);
+    new Function("exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "global", source + "\\n//# sourceURL=" + filename).call(mod.exports, mod.exports, localRequire, mod, filename, dirname, _cjsGetProcess(), _cjsGetBuffer(), globalThis);
   } catch (e) {
     delete _cjsCache[filename];
     throw e;
@@ -1550,11 +1895,30 @@ _ObjectDefineProperty(globalThis, "__vael_cjs_exec", { value: _cjsExec, enumerab
     out.push_str("  version: \"0.0.0-blood\",\n")
     out.push_str("  permissions: _permissions,\n")
     out.push_str("  getBuiltInModulesList() { return _ArrayFrom(_list); },\n")
-    out.push_str("  getBuiltInModule(spec) {\n")
+    out.push_str("  getBuiltInModule: function _vaelGetBuiltInModule(spec) {\n")
     out.push_str("    if (typeof spec !== \"string\" || (!spec.startsWith(\"vael:\") && !spec.startsWith(\"node:\"))) return undefined;\n")
-    out.push_str("    return _ObjectHasOwn(_reg, spec) ? _reg[spec] : undefined;\n")
+    out.push_str("    if (_vaelGetDelegating) return _lazyReg(spec);\n")
+    out.push_str("    const val = _lazyReg(spec);\n")
+    out.push_str("    const curVael = globalThis.Vael;\n")
+    out.push_str("    const curGet = curVael ? curVael.getBuiltInModule : undefined;\n")
+    out.push_str("    if (typeof curGet === \"function\" && curGet !== _vaelGetBuiltInModule) {\n")
+    out.push_str("      _vaelGetDelegating = true;\n")
+    out.push_str("      try { return curGet.call(curVael, spec); } catch { return val; } finally { _vaelGetDelegating = false; }\n")
+    out.push_str("    }\n")
+    out.push_str("    return val;\n")
     out.push_str("  },\n")
     out.push_str("}), writable: true, enumerable: true, configurable: true });\nexport const ok = true;\n")
+    if node_globals {
+        out.push_str("""
+_ObjectDefineProperty(globalThis, "global", { value: globalThis, writable: true, enumerable: true, configurable: true });
+  _ObjectDefineProperty(globalThis, "process", { value: _lazyReg("node:process"), writable: true, enumerable: true, configurable: true });
+  const _ngBufferMod = _lazyReg("node:buffer");
+  _ObjectDefineProperty(globalThis, "Buffer", { value: (_ngBufferMod && _ngBufferMod.Buffer) || undefined, writable: true, enumerable: true, configurable: true });
+  const _ngTimers = _lazyReg("node:timers");
+  _ObjectDefineProperty(globalThis, "setImmediate", { value: _ngTimers ? _ngTimers.setImmediate : undefined, writable: true, enumerable: true, configurable: true });
+  _ObjectDefineProperty(globalThis, "clearImmediate", { value: _ngTimers ? _ngTimers.clearImmediate : undefined, writable: true, enumerable: true, configurable: true });
+""")
+    }
     out.to_str() ?? ""
 }
 
@@ -1600,20 +1964,17 @@ pub fn Runtime.with_options(
         install_host_ops(ctx, perm_slot)?
         let _ = ctx.eval(BOOTSTRAP_OP_CHUNK_JS, "<bootstrap:op-chunk>")?
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
-        let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS, "<bootstrap:web>")?
+        let _ = ctx.eval(vaeljs.builtins.bootstrap_web_globals_core_js(), "<bootstrap:web>")?
+        let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_LAZY_JS, "<bootstrap:web-lazy>")?
         let mods = vaeljs.builtins.all_builtin_modules()
         for m in mods {
-            rt.register_module(m.specifier, m.source)?
+            rt.register_module(m.specifier, build_lazy_facade_module(m.specifier, vaeljs.builtins.builtin_export_names(m.specifier), vaeljs.builtins.builtin_has_default(m.specifier)))?
         }
         let nmods = vaeljs.node_core.all_node_modules()
         for nm in nmods {
-            if nm.specifier == "node:process" && !nm.source.contains("defineProperty") {
-                rt.register_module(nm.specifier, FALLBACK_NODE_PROCESS_JS)?
-            } else {
-                rt.register_module(nm.specifier, nm.source)?
-            }
+            rt.register_module(nm.specifier, build_lazy_facade_module(nm.specifier, vaeljs.node_core.node_export_names(nm.specifier), vaeljs.node_core.node_has_default(nm.specifier)))?
         }
-        let _ = ctx.eval_module(build_vael_bootstrap_module("vael-lite", mods, nmods), "<bootstrap:vael>")?
+        let _ = ctx.eval_module(build_vael_bootstrap_module("vael-lite", mods, nmods, opts.node_globals), "<bootstrap:vael>")?
         true
     } catch {
         e => {

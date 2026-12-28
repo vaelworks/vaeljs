@@ -6073,6 +6073,7 @@ Writable.prototype._refreshSize = function _refreshSize() {
 // module; guard their receiver-sensitive methods the same way once
 // that module loads (it depends on this stream module).
 try {
+  const _loadTtyGuard = () => {
   import("node:tty").then((tty) => {
     try {
       const WS = tty && tty.WriteStream;
@@ -6099,6 +6100,13 @@ try {
       }
     } catch {}
   }).catch(() => {});
+  };
+  // Defer: initiating tty evaluation while this module is still in
+  // Evaluating state (tty depends on stream) trips V8 module-status
+  // assertions in the shim dynamic-import callback. A macrotask runs
+  // after the current module graph finishes evaluating.
+  if (typeof globalThis.setTimeout === "function") globalThis.setTimeout(_loadTtyGuard, 0);
+  else _loadTtyGuard();
 } catch {}
 
 export { _StreamPx as Stream, _ReadablePx as Readable, _WritablePx as Writable, _PassThroughPx as PassThrough };

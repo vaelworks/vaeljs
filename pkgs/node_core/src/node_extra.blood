@@ -4734,6 +4734,18 @@ function _installNextTickHop() {
     }
     try { Object.defineProperty(thenPatched, marker, { value: true }); } catch {}
     P.prototype.then = thenPatched;
+    // Lazily-loaded runtimes evaluate node:async_hooks on demand rather
+    // than eagerly, so its Promise.prototype.then patch (which must end
+    // up outermost, as in the eager bootstrap order) has not run yet.
+    // Trigger its install now that the hop is in place.
+    try {
+      const _lazyLoadNs = globalThis.__vael_lazy_load_ns;
+      if (typeof _lazyLoadNs === "function") {
+        const _ahNs = _lazyLoadNs("node:async_hooks");
+        const _ahExec = _ahNs && _ahNs.executionAsyncId;
+        if (typeof _ahExec === "function") _ahExec();
+      }
+    } catch {}
   } catch {}
 }
 
@@ -5436,6 +5448,14 @@ try {
 } catch {}
 
 export default _proc;
+
+// Wire node:process into node:async_hooks (whose nextTick wrapping needs
+// the process object) whichever of the two modules finished evaluating
+// second. The hook is a no-op when node:async_hooks was never loaded.
+try {
+  const _wireAsyncHooks = globalThis[Symbol.for("vael.async_hooks.wireProcess")];
+  if (typeof _wireAsyncHooks === "function") _wireAsyncHooks(_proc);
+} catch {}
 """
 
 pub const MOD_NODE_FS_JS: str = """
