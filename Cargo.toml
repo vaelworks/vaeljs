@@ -185,7 +185,7 @@ zeroize = "1.9.2"
 # The neotales crates below are 0.1.x releases (graduated from
 # `0.0.0-alpha.*`); the age v1 wire format remains stable and each Rust API
 # was reviewed for this bump.
-neotales-age = "0.1.0"
+neotales-age = "0.2.0"
 # SSH wire formats are stable. It declares rust-version 1.100, the same
 # floor as this workspace.
 neotales-ssh = "0.1.0"
