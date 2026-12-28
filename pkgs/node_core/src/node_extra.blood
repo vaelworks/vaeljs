@@ -5917,6 +5917,14 @@ function _moveRegistries(src, dst) {
 
 function _mapIoErr(e, p) {
   if (e && e.code) return e;
+  const _permMsg = String((e && e.message) || e || "");
+  if (_permMsg.indexOf("VAEL_PERMISSION_DENIED") !== -1) {
+    if (e && typeof e === "object") {
+      try { e.code = "VAEL_PERMISSION_DENIED"; } catch {}
+      return e;
+    }
+    return _fsErr("VAEL_PERMISSION_DENIED", _permMsg);
+  }
   let exists = false;
   try { exists = _lexists(_followPath(p, true)); } catch (err) { if (err && err.code === "ELOOP") return err; }
   if (!exists) return _fsErr("ENOENT", "ENOENT: no such file or directory, '" + p + "'");
@@ -6102,6 +6110,84 @@ function _toMs(v) {
   return new Date(v).getTime();
 }
 
+function _dataToBytes(data, encoding) {
+  if (typeof data === "string") {
+    const enc = encoding || "utf8";
+    if (enc === "utf8" || enc === "utf-8" || enc === "buffer") return new TextEncoder().encode(data);
+    return Buffer.from(data, enc);
+  }
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength).slice();
+  }
+  if (data instanceof ArrayBuffer) return new Uint8Array(data).slice();
+  return new TextEncoder().encode(String(data));
+}
+
+function _isWtYieldFs(e) {
+  return e != null && e.__vaelWtYield === true;
+}
+
+function _opUnavailableFs(e) {
+  if (typeof globalThis.__vael_op !== "function") return true;
+  const msg = String((e && e.message) || e);
+  return msg.includes("__vael_op is not available") || msg.includes("__vael_op is not a function");
+}
+
+// Reads raw file bytes through host op 48 (binary-safe). Worker replay
+// turns do not know op 48, so fall back to the op 7 text read there (the
+// supervisor replays it with the recorded text result).
+function _readRawBytesFs(fp, p) {
+  try {
+    const raw = globalThis.__vael_op(48, fp);
+    return raw instanceof Uint8Array ? raw.slice() : new Uint8Array(raw).slice();
+  } catch (e) {
+    if (_isWtYieldFs(e)) throw e;
+    if (_opUnavailableFs(e)) {
+      let text;
+      try {
+        text = String(globalThis.__vael_op(7, fp));
+      } catch (e2) {
+        if (_isWtYieldFs(e2)) throw e2;
+        throw _mapIoErr(e2, p);
+      }
+      return Buffer.from(text, "latin1");
+    }
+    throw _mapIoErr(e, p);
+  }
+}
+
+// Writes raw bytes through host op 49 in <=32768-byte chunks (the host
+// bridge extracts byte arrays through a 64 KiB-capped buffer): the first
+// chunk truncates unless appending, subsequent chunks append. Falls back
+// to the latin1 text channel when op 49 is unavailable (worker turns).
+function _writeBytesFs(fp, bytes, append) {
+  const plain = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
+  if (typeof globalThis.__vael_op !== "function") {
+    _writeAllTextFs(fp, Buffer.from(plain).toString("latin1"));
+    return;
+  }
+  try {
+    if (plain.length === 0) {
+      globalThis.__vael_op(49, fp, new Uint8Array(0), append ? true : false);
+      return;
+    }
+    let offset = 0;
+    while (offset < plain.length) {
+      const end = Math.min(offset + 32768, plain.length);
+      const chunk = new Uint8Array(plain.subarray(offset, end));
+      globalThis.__vael_op(49, fp, chunk, append || offset > 0);
+      offset = end;
+    }
+  } catch (e) {
+    if (_isWtYieldFs(e)) throw e;
+    if (_opUnavailableFs(e)) {
+      _writeAllTextFs(fp, Buffer.from(plain).toString("latin1"));
+      return;
+    }
+    throw e;
+  }
+}
+
 function _readFileSyncImpl(path, opts) {
   const p = _pathStr(path);
   let encoding = undefined;
@@ -6125,15 +6211,9 @@ function _readFileSyncImpl(path, opts) {
       throw _fsErr("EBADF", "EBADF: bad file descriptor, read");
     }
   }
-  let text;
-  try {
-    text = String(globalThis.__vael_op(7, fp));
-  } catch (e) {
-    throw _mapIoErr(e, p);
-  }
-  if (enc === undefined || enc === "buffer") return Buffer.from(text, "latin1");
-  if (enc === "utf8" || enc === "utf-8") return text;
-  return Buffer.from(text, "latin1").toString(enc);
+  const buf = Buffer.from(_readRawBytesFs(fp, p));
+  if (enc === undefined || enc === "buffer") return buf;
+  return buf.toString(enc);
 }
 export let readFileSync = _readFileSyncImpl;
 
@@ -6147,17 +6227,21 @@ export function writeFileSync(path, data, opts) {
   const existed = _lexists(fp);
   if (info.exclusive && existed) throw _fsErr("EEXIST", "EEXIST: file already exists, open '" + p + "'");
   if (!info.create && !existed) throw _fsErr("ENOENT", "ENOENT: no such file or directory, open '" + p + "'");
-  const content = _dataToString(data);
-  let finalContent = content;
-  if (info.append && existed) {
-    finalContent = _readString(fp) + content;
-  } else if (info.read && !info.trunc && existed) {
-    const prev = _readString(fp);
-    finalContent = content + prev.slice(content.length);
-  }
+  const dataBytes = _dataToBytes(data, o.encoding);
   try {
-    _writeAllTextFs(fp, finalContent);
+    if (info.append && existed) {
+      _writeBytesFs(fp, dataBytes, true);
+    } else if (info.read && !info.trunc && existed) {
+      const prev = _readRawBytesFs(fp, p);
+      const merged = new Uint8Array(Math.max(dataBytes.length, prev.length));
+      merged.set(dataBytes, 0);
+      if (prev.length > dataBytes.length) merged.set(prev.subarray(dataBytes.length), dataBytes.length);
+      _writeBytesFs(fp, merged, false);
+    } else {
+      _writeBytesFs(fp, dataBytes, false);
+    }
   } catch (e) {
+    if (_isWtYieldFs(e)) throw e;
     if (e && e.code && e.code !== "EIO") throw e;
     throw _mapIoErr(e, p);
   }
@@ -6460,11 +6544,19 @@ export function appendFileSync(path, data, opts) {
   _checkNofollowFs(_flagInfo(o.flag), p);
   const fp = _followPath(p, true);
   const existed = _lexists(fp);
-  const content = _dataToString(data);
-  const prev = existed ? _readString(fp) : "";
+  const dataBytes = _dataToBytes(data, o.encoding);
   try {
-    _writeAllTextFs(fp, prev + content);
+    if (existed && typeof globalThis.__vael_op === "function") {
+      const prevBytes = _readRawBytesFs(fp, p);
+      const merged = new Uint8Array(prevBytes.length + dataBytes.length);
+      merged.set(prevBytes, 0);
+      merged.set(dataBytes, prevBytes.length);
+      _writeBytesFs(fp, merged, false);
+    } else {
+      _writeBytesFs(fp, dataBytes, true);
+    }
   } catch (e) {
+    if (_isWtYieldFs(e)) throw e;
     if (e && e.code && e.code !== "EIO") throw e;
     throw _mapIoErr(e, p);
   }
@@ -8940,7 +9032,23 @@ function _rotr32(x, n) {
   return ((x >>> n) | (x << (32 - n))) >>> 0;
 }
 
+function _sha256Host(data) {
+  const msg = data instanceof Uint8Array ? data : new Uint8Array(data);
+  const chunks = [];
+  for (let off = 0; off < msg.length; off += 32768) {
+    chunks.push(new Uint8Array(msg.subarray(off, Math.min(off + 32768, msg.length))));
+  }
+  if (!chunks.length) chunks.push(new Uint8Array(0));
+  const out = globalThis.__vael_op(50, chunks);
+  return out instanceof Uint8Array ? out : new Uint8Array(out);
+}
+
 function _sha256(data, _init, _outLen) {
+  if (!_init && !_outLen && data && typeof data.length === "number" && data.length > 32768 && typeof globalThis.__vael_op === "function") {
+    try {
+      return _sha256Host(data);
+    } catch {}
+  }
   const msg = data instanceof Uint8Array ? data : new Uint8Array(data);
   const bitLenHi = Math.floor((msg.length * 8) / 0x100000000);
   const bitLenLo = (msg.length * 8) >>> 0;

@@ -2,6 +2,9 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <dlfcn.h>
+#endif
 
 #if defined(_WIN32)
 #include <winsock2.h>
@@ -48,6 +51,94 @@ typedef struct {
 static PermSlot *g_slots = NULL;
 static size_t g_cap = 0;
 static uint64_t g_next_id = 1;
+
+
+/* Optional runtime-loaded libzstd: the host ops for node:zlib zstd use
+   these shims so no link-time dependency is introduced. When libzstd is
+   unavailable every entry point reports failure and callers fall back to
+   the pure-JS raw-block codec. */
+typedef size_t (*VaelZstdDecompressFn)(void *, size_t, const void *, size_t);
+typedef size_t (*VaelZstdCompressFn)(void *, size_t, const void *, size_t);
+typedef unsigned (*VaelZstdIsErrorFn)(size_t);
+typedef unsigned long long (*VaelZstdFrameSizeFn)(const void *, size_t);
+typedef size_t (*VaelZstdBoundFn)(size_t);
+
+#if defined(_WIN32)
+static void *vael_zstd_handle(void) {
+    static void *h = NULL;
+    static int tried = 0;
+    if (!tried) {
+        tried = 1;
+        h = (void *)LoadLibraryA("zstd.dll");
+    }
+    return h;
+}
+#else
+static pthread_once_t vael_zstd_once = PTHREAD_ONCE_INIT;
+static void *vael_zstd_lib_handle = NULL;
+static void vael_zstd_init_lib(void) {
+    static const char *names[] = {
+        "libzstd.so.1", "libzstd.so", "/usr/lib/libzstd.so.1",
+        "/usr/lib/libzstd.dylib", "libzstd.dylib", NULL,
+    };
+    for (size_t i = 0; names[i] != NULL; i++) {
+        vael_zstd_lib_handle = dlopen(names[i], RTLD_LAZY);
+        if (vael_zstd_lib_handle != NULL) break;
+    }
+}
+static void *vael_zstd_handle(void) {
+    pthread_once(&vael_zstd_once, vael_zstd_init_lib);
+    return vael_zstd_lib_handle;
+}
+#endif
+
+static void *vael_zstd_sym(const char *name) {
+    void *h = vael_zstd_handle();
+    if (h == NULL) return NULL;
+#if defined(_WIN32)
+    return (void *)GetProcAddress((HMODULE)h, name);
+#else
+    return dlsym(h, name);
+#endif
+}
+
+int32_t vael_lite_zstd_decompress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    VaelZstdDecompressFn fn = (VaelZstdDecompressFn)vael_zstd_sym("ZSTD_decompress");
+    VaelZstdIsErrorFn is_error = (VaelZstdIsErrorFn)vael_zstd_sym("ZSTD_isError");
+    if (fn == NULL || is_error == NULL) return -1;
+    size_t ret = fn(dst, dst_cap, src, src_len);
+    if (is_error(ret)) return -2;
+    if (ret > dst_cap) return -2;
+    if (out_len != NULL) *out_len = ret;
+    return 0;
+}
+
+int32_t vael_lite_zstd_compress(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_cap, size_t *out_len) {
+    VaelZstdCompressFn fn = (VaelZstdCompressFn)vael_zstd_sym("ZSTD_compress");
+    VaelZstdIsErrorFn is_error = (VaelZstdIsErrorFn)vael_zstd_sym("ZSTD_isError");
+    if (fn == NULL || is_error == NULL) return -1;
+    size_t ret = fn(dst, dst_cap, src, src_len);
+    if (is_error(ret)) return -1;
+    if (ret > dst_cap) return -2;
+    if (out_len != NULL) *out_len = ret;
+    return 0;
+}
+
+int64_t vael_lite_zstd_frame_size(const uint8_t *src, size_t src_len) {
+    VaelZstdFrameSizeFn fn = (VaelZstdFrameSizeFn)vael_zstd_sym("ZSTD_getFrameContentSize");
+    if (fn == NULL) return -1;
+    unsigned long long v = fn(src, src_len);
+    if (v == (unsigned long long)-1) return -1;
+    if (v == (unsigned long long)-2) return -3;
+    if (v > 134217728ull) return -3;
+    return (int64_t)v;
+}
+
+uint64_t vael_lite_zstd_bound(size_t src_len) {
+    VaelZstdBoundFn fn = (VaelZstdBoundFn)vael_zstd_sym("ZSTD_compressBound");
+    if (fn == NULL) return 0;
+    return (uint64_t)fn(src_len);
+}
 
 uint64_t vael_lite_perm_store_insert(const uint8_t *json, size_t len) {
     uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);

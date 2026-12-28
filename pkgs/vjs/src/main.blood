@@ -1154,6 +1154,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let is_eval = first == "eval" || first == "-e" || first == "--eval"
     let as_module = false
     let allow_remote = false
+    let offline = false
     let no_config = false
     let node_globals = false
     let local_cjs_root = ""
@@ -1161,14 +1162,16 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let after_dashdash = false
     let start_idx: u64 = if is_eval || first == "run" { 1 } else { 0 }
     let target = ""
+    let has_target = false
 
     let n = raw_args.len()
     let i = start_idx
     while i < n {
         let a = raw_args.get(i) ?? ""
         if after_dashdash {
-            if target.is_empty() {
+            if !has_target {
                 target = a
+                has_target = true
             }
         } else if a == "--" {
             after_dashdash = true
@@ -1269,22 +1272,34 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         } else if a == "--allow-remote" {
             allow_remote = true
             perms.net = .AllowAll
+        } else if a == "--offline" {
+            offline = true
+        } else if a == "--frozen-lockfile" {
+            offline = true
+        } else if a.starts_with("--frozen-lockfile=") {
+            std.sys.Stdio.eprintln("vjs: --frozen-lockfile takes no value")
+            return 2u8
         } else if a == "--no-config" {
             no_config = true
         } else if a == "--node-globals" {
             node_globals = true
         } else if a == "--module" || a == "-m" {
             as_module = true
-        } else if target.is_empty() && (a == "-e" || a == "--eval") {
+        } else if !has_target && (a == "-e" || a == "--eval") {
             is_eval = true
-        } else if target.is_empty() {
+        } else if !has_target {
             target = a
+            has_target = true
         }
         i += 1
     }
 
-    if target.is_empty() {
+    if !has_target || (!is_eval && target.is_empty()) {
         std.sys.Stdio.eprintln("vjs: missing script or file argument")
+        return 2u8
+    }
+    if offline && allow_remote {
+        std.sys.Stdio.eprintln("vjs: --offline conflicts with --allow-remote")
         return 2u8
     }
 
@@ -1298,7 +1313,10 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         }
     }
 
-    let rt = vaeljs.core.Runtime.with_options(vaeljs.core.RuntimeOptions { permissions: perms.clone(), manifest, manifest_dir: manifest_dir.clone(), local_cjs_root }) catch {
+    let xdg_cache_home = std.sys.Env.var("XDG_CACHE_HOME") ?? ""
+    let home_dir = std.sys.Env.var("HOME") ?? ""
+    let packages_root = if xdg_cache_home.starts_with("/") { "$xdg_cache_home/vaeljs/packages" } else if !home_dir.is_empty() { "$home_dir/.cache/vaeljs/packages" } else { "" }
+    let rt = vaeljs.core.Runtime.with_options(vaeljs.core.RuntimeOptions { permissions: perms.clone(), manifest, manifest_dir: manifest_dir.clone(), local_cjs_root, packages_root }) catch {
         e => {
             std.sys.Stdio.eprintln("vjs: failed to start V8 runtime: ${std.text.show(e)}")
             return 1u8
@@ -1339,7 +1357,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
         return read_process_exit_code(rt)
     }
 
-    if allow_remote && !is_eval {
+    if allow_remote && !offline && !is_eval {
         vaeljs.core.ensure_remote_npm_packages(perms, target, manifest_dir) catch {
             e => {
                 std.sys.Stdio.eprintln("vjs: ${std.text.show(e)}")

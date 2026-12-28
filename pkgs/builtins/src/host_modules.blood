@@ -6551,7 +6551,221 @@ export const fetch = globalThis.fetch;
 export const Headers = globalThis.Headers;
 export const Request = globalThis.Request;
 export const Response = globalThis.Response;
-export default { fetch, Headers, Request, Response };
+
+const _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+
+function _bytesToB64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const b = i + 1 < bytes.length ? bytes[i + 1] : 0;
+    const c = i + 2 < bytes.length ? bytes[i + 2] : 0;
+    out += _B64.charAt(a >> 2);
+    out += _B64.charAt(((a & 3) << 4) | (b >> 4));
+    out += i + 1 < bytes.length ? _B64.charAt(((b & 15) << 2) | (c >> 6)) : "=";
+    out += i + 2 < bytes.length ? _B64.charAt(c & 63) : "=";
+  }
+  return out;
+}
+
+function _b64ToBytes(b64) {
+  const clean = String(b64).replace(/[^A-Za-z0-9+/=]/g, "");
+  const bytes = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = _B64.indexOf(clean.charAt(i));
+    const b = _B64.indexOf(clean.charAt(i + 1));
+    const cch = clean.charAt(i + 2);
+    const dch = clean.charAt(i + 3);
+    const c = cch === "=" ? 0 : _B64.indexOf(cch);
+    const d = dch === "=" ? 0 : _B64.indexOf(dch);
+    if (a === -1 || b === -1) continue;
+    bytes.push(((a << 2) | (b >> 4)) & 255);
+    if (cch !== "=" && c !== -1 && i + 2 < clean.length) bytes.push((((b & 15) << 4) | (c >> 2)) & 255);
+    if (dch !== "=" && d !== -1 && i + 3 < clean.length) bytes.push((((c & 3) << 6) | d) & 255);
+  }
+  return new Uint8Array(bytes);
+}
+
+function _makeResponse(body, init, contentType) {
+  const headers = new Headers(init && init.headers !== undefined ? init.headers : undefined);
+  if (contentType && !headers.has("content-type")) headers.set("content-type", contentType);
+  const ro = { headers: headers };
+  if (init && init.status !== undefined) ro.status = init.status;
+  if (init && init.statusText !== undefined) ro.statusText = init.statusText;
+  let b = body;
+  if (b === null || b === undefined) b = "";
+  else if (typeof b !== "string" && !(b instanceof Uint8Array) && !(b instanceof ArrayBuffer) && !ArrayBuffer.isView(b)) b = String(b);
+  return new Response(b, ro);
+}
+
+export function text(body, init) {
+  return _makeResponse(body, init, "text/plain; charset=utf-8");
+}
+
+export function html(body, init) {
+  return _makeResponse(body, init, "text/html; charset=utf-8");
+}
+
+export function json(data, init) {
+  const body = data === undefined ? "" : JSON.stringify(data);
+  return _makeResponse(body === undefined ? "" : body, init, "application/json");
+}
+
+async function _responseToWire(res) {
+  let status = 200;
+  const headers = {};
+  let bodyBytes = new Uint8Array(0);
+  if (res === null || res === undefined) return { status: status, headers: headers, bodyBytes: bodyBytes };
+  if (typeof res === "string") {
+    bodyBytes = new TextEncoder().encode(res);
+    headers["content-type"] = "text/plain; charset=utf-8";
+    return { status: status, headers: headers, bodyBytes: bodyBytes };
+  }
+  if (res instanceof Uint8Array || res instanceof ArrayBuffer) {
+    bodyBytes = res instanceof Uint8Array ? res : new Uint8Array(res);
+    headers["content-type"] = "application/octet-stream";
+    return { status: status, headers: headers, bodyBytes: bodyBytes };
+  }
+  if (typeof res.arrayBuffer === "function" && typeof res.status === "number") {
+    const _st = Math.trunc(Number(res.status));
+    status = _st >= 100 && _st <= 599 ? _st : 500;
+    if (res.headers && typeof res.headers.forEach === "function") {
+      try { res.headers.forEach((v, k) => { headers[k] = String(v); }); } catch {}
+    }
+    try { bodyBytes = new Uint8Array(await res.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
+    return { status: status, headers: headers, bodyBytes: bodyBytes };
+  }
+  if (typeof res === "object") {
+    if (res.status !== undefined) {
+      const s = Math.trunc(Number(res.status));
+      status = s >= 100 && s <= 599 ? s : 500;
+    }
+    const h = res.headers;
+    if (h && typeof h === "object") {
+      if (typeof h.forEach === "function") {
+        try { h.forEach((v, k) => { headers[k] = String(v); }); } catch {}
+      } else {
+        for (const k of Object.keys(h)) headers[k] = String(h[k]);
+      }
+    }
+    const b = res.body !== undefined ? res.body : res.text;
+    if (typeof b === "string") bodyBytes = new TextEncoder().encode(b);
+    else if (b instanceof Uint8Array) bodyBytes = b;
+    else if (b instanceof ArrayBuffer) bodyBytes = new Uint8Array(b);
+    else if (b !== undefined && b !== null) bodyBytes = new TextEncoder().encode(String(JSON.stringify(b)));
+    return { status: status, headers: headers, bodyBytes: bodyBytes };
+  }
+  bodyBytes = new TextEncoder().encode(String(res));
+  return { status: status, headers: headers, bodyBytes: bodyBytes };
+}
+
+export function serve(optsOrHandler, maybeHandler) {
+  let opts = {};
+  let handler = null;
+  if (typeof optsOrHandler === "function") {
+    handler = optsOrHandler;
+  } else if (optsOrHandler && typeof optsOrHandler === "object") {
+    opts = optsOrHandler;
+    if (typeof opts.fetch === "function") handler = opts.fetch;
+    else if (typeof opts.handler === "function") handler = opts.handler;
+  }
+  if (typeof maybeHandler === "function") handler = maybeHandler;
+  if (typeof handler !== "function") throw new TypeError("vael:http serve requires a handler function");
+  let host = opts.hostname || opts.host || "127.0.0.1";
+  if (host === "localhost") host = "127.0.0.1";
+  const port = opts.port !== undefined && opts.port !== null ? Number(opts.port) : 0;
+  const raw = globalThis.__vael_op(42, "tcp_listen", String(host), port);
+  const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
+  const listenerId = parsed.id;
+  const boundPort = parsed.port;
+  const server = {
+    port: boundPort,
+    hostname: String(host),
+    host: String(host),
+    closed: false,
+    _timer: null,
+    _listenerId: listenerId,
+    close: function () {
+      if (server.closed) return;
+      server.closed = true;
+      if (server._timer) {
+        try { clearTimeout(server._timer); } catch {}
+        server._timer = null;
+      }
+      try { globalThis.__vael_op(42, "tcp_close", server._listenerId); } catch {}
+    },
+  };
+  const respond = (connId, status, headers, bodyBytes) => {
+    const clean = {};
+    let st = Math.trunc(Number(status));
+    if (!(st >= 100 && st <= 599)) st = 500;
+    let hasCt = false;
+    for (const k of Object.keys(headers)) { if (String(k).toLowerCase() === "content-type") { hasCt = true; break; } }
+    if (!hasCt && st !== 204 && st !== 304) headers["content-type"] = "text/plain; charset=utf-8";
+    for (const k of Object.keys(headers)) {
+      const lk = String(k).toLowerCase();
+      if (lk !== "content-length" && lk !== "connection" && lk !== "transfer-encoding") clean[k] = String(headers[k]);
+    }
+    try {
+      globalThis.__vael_op(42, "tcp_respond_http", connId, st, JSON.stringify(clean), _bytesToB64(bodyBytes), "base64");
+    } catch {}
+  };
+  const handle = async (msg) => {
+    const connId = msg.connId;
+    try {
+      const path = msg.path || "/";
+      const _hostForUrl = String(host).indexOf(":") !== -1 && String(host).charAt(0) !== "[" ? "[" + String(host) + "]" : String(host);
+      const url = "http://" + _hostForUrl + ":" + boundPort + (path.startsWith("/") ? path : "/" + path);
+      const reqHeaders = new Headers(msg.headers && typeof msg.headers === "object" ? msg.headers : undefined);
+      const method = String(msg.method || "GET").toUpperCase();
+      let bodyBytes = new Uint8Array(0);
+      if (msg.bodyB64) bodyBytes = _b64ToBytes(msg.bodyB64);
+      else if (msg.body) bodyBytes = new TextEncoder().encode(String(msg.body));
+      let req;
+      if (method !== "GET" && method !== "HEAD" && bodyBytes.length > 0) {
+        req = new Request(url, { method: method, headers: reqHeaders, body: bodyBytes });
+      } else {
+        req = new Request(url, { method: method, headers: reqHeaders });
+      }
+      const res = await handler(req);
+      const wire = await _responseToWire(res);
+      respond(connId, wire.status, wire.headers, wire.bodyBytes);
+    } catch (err) {
+      respond(connId, 500, { "content-type": "text/plain; charset=utf-8" }, new TextEncoder().encode("Internal Server Error"));
+    }
+  };
+  const tick = () => {
+    server._timer = null;
+    if (server.closed) return;
+    let served = 0;
+    let fatal = false;
+    try {
+      for (let k = 0; k < 64; k++) {
+        const rawMsg = globalThis.__vael_op(42, "tcp_accept_http_timeout", listenerId, 0);
+        if (rawMsg === null || rawMsg === undefined || rawMsg === "null") break;
+        const msg = typeof rawMsg === "string" ? JSON.parse(rawMsg) : rawMsg;
+        if (!msg || msg.connId === undefined) break;
+        served += 1;
+        handle(msg);
+      }
+    } catch (e) {
+      fatal = true;
+      server._acceptError = e;
+    }
+    if (server.closed || fatal) return;
+    server._timer = setTimeout(tick, served >= 64 ? 0 : served > 0 ? 1 : 5);
+    if (server._timer && typeof server._timer.unref === "function") {
+      try { server._timer.unref(); } catch {}
+    }
+  };
+  server._timer = setTimeout(tick, 1);
+  if (server._timer && typeof server._timer.unref === "function") {
+    try { server._timer.unref(); } catch {}
+  }
+  return server;
+}
+
+export default { fetch, Headers, Request, Response, serve, text, json, html };
 """
 
 pub const MOD_FFI_JS: str = """
