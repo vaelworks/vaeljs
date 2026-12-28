@@ -4249,7 +4249,22 @@ function _validateZstdOptions(opts, decompress) {
   }
   return base;
 }
+function _zstdChunkArray(bytes) {
+  const chunks = [];
+  for (let off = 0; off < bytes.length; off += 32768) {
+    chunks.push(_toPlainU8(bytes.subarray(off, Math.min(off + 32768, bytes.length))));
+  }
+  if (!chunks.length) chunks.push(new Uint8Array(0));
+  return chunks;
+}
+
 function _zstdCompressRaw(bytes) {
+  if (typeof globalThis.__vael_op === "function") {
+    try {
+      const out = globalThis.__vael_op(52, _zstdChunkArray(bytes));
+      return Buffer.from(out instanceof Uint8Array ? out : new Uint8Array(out));
+    } catch {}
+  }
   const parts = [];
   parts.push(new Uint8Array([0x28, 0xb5, 0x2f, 0xfd, 0xe0]));
   const fcs = new Uint8Array(8);
@@ -4364,6 +4379,24 @@ export function zstdDecompressSync(data, options) {
   const opts = _validateZstdOptions(options, true);
   const bytes = _toBytes(data);
   if (bytes.length === 0) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+  if (typeof globalThis.__vael_op === "function") {
+    let maxOutArg = 0;
+    if (opts && typeof opts.maxOutputLength === "number" && Number.isFinite(opts.maxOutputLength)) {
+      maxOutArg = Math.min(Math.max(Math.trunc(opts.maxOutputLength), 0), 134217728);
+    }
+    let hostOut = null;
+    let hostOk = false;
+    try {
+      hostOut = globalThis.__vael_op(51, _zstdChunkArray(bytes), maxOutArg);
+      hostOk = true;
+    } catch {}
+    if (hostOk) {
+      const buf = Buffer.from(hostOut instanceof Uint8Array ? hostOut : new Uint8Array(hostOut));
+      _checkMaxOutput(buf, opts);
+      if (opts && opts.info) return { buffer: buf, engine: { bytesWritten: bytes.length } };
+      return buf;
+    }
+  }
   const parsed = _zstdParse(bytes);
   const buf = Buffer.from(parsed.out);
   _checkMaxOutput(buf, opts);

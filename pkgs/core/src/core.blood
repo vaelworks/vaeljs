@@ -16,6 +16,7 @@ pub struct RuntimeOptions {
     pub manifest: vaeljs.manifest.Manifest,
     pub manifest_dir: str,
     pub local_cjs_root: str,
+    pub packages_root: str = "",
 }
 
 /// Owned V8-backed VaelJS runtime with `console`, `vael:*` built-in modules,
@@ -27,6 +28,7 @@ pub linear struct Runtime {
     priv manifest_dir: str,
     priv local_cjs_root: str,
     priv perm_slot: u64,
+    priv packages_root: str,
 }
 
 /// Returns the underlying V8 engine version string.
@@ -783,6 +785,336 @@ globalThis.__vael_op = function __vael_op_wrapper(op, a1, a2, a3, a4, a5) {
 
 // Shared attribute-module cache (static `import ... with` and dynamic `import(spec, { with })`).
 const _attrCache = _ObjectCreate(null);
+const _dynImportCache = _ObjectCreate(null);
+const _dynNL = String.fromCharCode(10);
+function _dynScanTokens(src) {
+  const toks = [];
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const code = src.charCodeAt(i);
+    if (code === 32 || code === 9 || code === 10 || code === 13) {
+      let j = i + 1;
+      while (j < n) {
+        const c2 = src.charCodeAt(j);
+        if (c2 !== 32 && c2 !== 9 && c2 !== 10 && c2 !== 13) break;
+        j++;
+      }
+      toks.push({ k: "ws", s: src.slice(i, j), a: i, b: j });
+      i = j;
+      continue;
+    }
+    if (code === 47 && src.charCodeAt(i + 1) === 47) {
+      let j = i + 2;
+      while (j < n && src.charCodeAt(j) !== 10) j++;
+      toks.push({ k: "ws", s: src.slice(i, j), a: i, b: j });
+      i = j;
+      continue;
+    }
+    if (code === 47 && src.charCodeAt(i + 1) === 42) {
+      let j = src.indexOf("*/", i + 2);
+      j = j === -1 ? n : j + 2;
+      toks.push({ k: "ws", s: src.slice(i, j), a: i, b: j });
+      i = j;
+      continue;
+    }
+    if (code === 34 || code === 39 || code === 96) {
+      const q = code;
+      let j = i + 1;
+      while (j < n) {
+        if (src.charCodeAt(j) === 92) { j += 2; continue; }
+        if (src.charCodeAt(j) === q) { j++; break; }
+        j++;
+      }
+      toks.push({ k: "str", s: src.slice(i, j), a: i, b: j });
+      i = j;
+      continue;
+    }
+    if ((code >= 65 && code <= 90) || (code >= 97 && code <= 122) || code === 95 || code === 36) {
+      let j = i + 1;
+      while (j < n) {
+        const c3 = src.charCodeAt(j);
+        if ((c3 >= 65 && c3 <= 90) || (c3 >= 97 && c3 <= 122) || (c3 >= 48 && c3 <= 57) || c3 === 95 || c3 === 36) j++;
+        else break;
+      }
+      toks.push({ k: "word", s: src.slice(i, j), a: i, b: j });
+      i = j;
+      continue;
+    }
+    toks.push({ k: "punct", s: src[i], a: i, b: i + 1 });
+    i++;
+  }
+  return toks;
+}
+function _dynStrValue(tok) {
+  const raw = tok.s;
+  if (raw.length >= 2 && raw.charCodeAt(0) === 34) {
+    try { return JSON.parse(raw); } catch {}
+  }
+  let out = "";
+  for (let i = 1; i < raw.length - 1; i++) {
+    const c = raw.charCodeAt(i);
+    if (c === 92 && i + 1 < raw.length - 1) {
+      const nx = raw[i + 1];
+      if (nx === "n") out += String.fromCharCode(10);
+      else if (nx === "t") out += String.fromCharCode(9);
+      else if (nx === "r") out += String.fromCharCode(13);
+      else out += nx;
+      i++;
+    } else {
+      out += raw[i];
+    }
+  }
+  return out;
+}
+function _dynTransform(src, refUrl) {
+  const toks = _dynScanTokens(src);
+  const sig = [];
+  for (let i = 0; i < toks.length; i++) {
+    if (toks[i].k !== "ws") sig.push(i);
+  }
+  const refLit = _JSONStringify(refUrl);
+  const edits = [];
+  const endAssigns = [];
+  let depN = 0;
+  function sigTok(si) { return toks[sig[si]]; }
+  function isWord(si, w) { const t = sigTok(si); return t !== undefined && t.k === "word" && t.s === w; }
+  function isPunct(si, p) { const t = sigTok(si); return t !== undefined && t.k === "punct" && t.s === p; }
+  function stmtEndSi(fromSi) {
+    let depth = 0;
+    for (let si = fromSi; si < sig.length; si++) {
+      const t = sigTok(si);
+      if (t.k === "punct") {
+        if (t.s === "{" || t.s === "(" || t.s === "[") depth++;
+        else if (t.s === "}" || t.s === ")" || t.s === "]") depth--;
+        else if (t.s === ";" && depth <= 0) return si + 1;
+      }
+    }
+    return sig.length;
+  }
+  function withSkipSi(si) {
+    if (isWord(si, "with")) {
+      let j = si + 1;
+      if (isPunct(j, "{")) {
+        let depth = 0;
+        while (j < sig.length) {
+          if (isPunct(j, "{")) depth++;
+          else if (isPunct(j, "}")) { depth--; if (depth === 0) { j++; break; } }
+          j++;
+        }
+        return j;
+      }
+    }
+    return si;
+  }
+  function parseNamedList(openSi) {
+    const named = [];
+    let j = openSi + 1;
+    while (j < sig.length && !isPunct(j, "}")) {
+      if (isPunct(j, ",")) { j++; continue; }
+      if (isWord(j, "type") && sigTok(j + 1) !== undefined && sigTok(j + 1).k === "word") { j++; continue; }
+      const first = sigTok(j);
+      if (first === undefined || first.k !== "word") { j++; continue; }
+      const orig = first.s;
+      let alias = orig;
+      j++;
+      if (isWord(j, "as")) {
+        j++;
+        const at = sigTok(j);
+        if (at !== undefined && at.k === "word") { alias = at.s; j++; }
+      }
+      named.push({ orig: orig, alias: alias });
+    }
+    return { named: named, closeSi: j };
+  }
+  function depAssignCode(spec, bindings, target) {
+    const dep = "__dv" + depN;
+    depN++;
+    let out = "const " + dep + " = await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(spec) + ");" + _dynNL;
+    if (bindings.def) out += "const " + bindings.def + " = " + dep + ".default;" + _dynNL;
+    if (bindings.ns) {
+      if (target === "__ns") out += target + "." + bindings.ns + " = " + dep + ";" + _dynNL;
+      else out += "const " + bindings.ns + " = " + dep + ";" + _dynNL;
+    }
+    if (bindings.named && bindings.named.length) {
+      if (target === "__ns") {
+        for (const e of bindings.named) out += "__ns." + e.alias + " = " + dep + "." + e.orig + ";" + _dynNL;
+      } else {
+        const parts = [];
+        for (const e of bindings.named) parts.push(e.orig === e.alias ? e.orig : e.orig + ": " + e.alias);
+        out += "const {" + parts.join(", ") + "} = " + dep + ";" + _dynNL;
+      }
+    }
+    return out;
+  }
+  let depth = 0;
+  for (let si = 0; si < sig.length; si++) {
+    const t = sigTok(si);
+    if (t.k === "punct") {
+      if (t.s === "{") depth++;
+      else if (t.s === "}") depth--;
+      continue;
+    }
+    if (t.k !== "word" || depth !== 0) continue;
+    const prev = si > 0 ? sigTok(si - 1) : undefined;
+    if (prev !== undefined && prev.k === "punct" && prev.s === ".") continue;
+    if (t.s === "import") {
+      const nx = sig[si + 1] !== undefined ? sigTok(si + 1) : undefined;
+      if (nx === undefined) continue;
+      if (nx.k === "punct" && nx.s === "(") {
+        edits.push({ a: t.a, b: nx.b, text: "globalThis.__vael_dyn_import(" + refLit + ", " });
+        continue;
+      }
+      if (nx.k === "punct" && nx.s === ".") {
+        let endSi = si + 2;
+        let metaText = "{ url: " + refLit + " }";
+        if (isWord(endSi + 1, "url")) { endSi = endSi + 1; metaText = refLit; }
+        edits.push({ a: t.a, b: sigTok(endSi).b, text: metaText });
+        continue;
+      }
+      if (nx.k === "str") {
+        let endSi = withSkipSi(si + 2);
+        if (isPunct(endSi, ";")) endSi++;
+        edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(nx)) + ");" });
+        continue;
+      }
+      let fromSi = si + 1;
+      while (fromSi < sig.length && !isWord(fromSi, "from") && !isPunct(fromSi, ";")) fromSi++;
+      if (fromSi >= sig.length || !isWord(fromSi, "from")) continue;
+      const specTok = sigTok(fromSi + 1);
+      if (specTok === undefined || specTok.k !== "str") continue;
+      const bindings = { def: null, ns: null, named: [] };
+      let ci = si + 1;
+      while (ci < fromSi) {
+        const ct = sigTok(ci);
+        if (ct.k === "punct" && ct.s === "*") {
+          if (isWord(ci + 1, "as") && sigTok(ci + 2) !== undefined) bindings.ns = sigTok(ci + 2).s;
+          ci += 3;
+          continue;
+        }
+        if (ct.k === "punct" && ct.s === "{") {
+          const parsed = parseNamedList(ci);
+          bindings.named = parsed.named;
+          ci = parsed.closeSi + 1;
+          continue;
+        }
+        if (ct.k === "word" && ct.s === "type" && bindings.def === null && bindings.named.length === 0) { ci++; continue; }
+        if (ct.k === "word" && bindings.def === null) { bindings.def = ct.s; ci++; continue; }
+        ci++;
+      }
+      let endSi = withSkipSi(fromSi + 2);
+      if (isPunct(endSi, ";")) endSi++;
+      edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: depAssignCode(_dynStrValue(specTok), bindings, "local") });
+      continue;
+    }
+    if (t.s === "export") {
+      const nx = sigTok(si + 1);
+      if (nx === undefined) continue;
+      if (nx.k === "word" && nx.s === "default") {
+        edits.push({ a: t.a, b: nx.b, text: "__ns.default =" });
+        continue;
+      }
+      if (nx.k === "punct" && nx.s === "{") {
+        const parsed = parseNamedList(si + 1);
+        let endSi = parsed.closeSi + 1;
+        let code = "";
+        if (isWord(endSi, "from") && sigTok(endSi + 1) !== undefined && sigTok(endSi + 1).k === "str") {
+          const specTok = sigTok(endSi + 1);
+          code = depAssignCode(_dynStrValue(specTok), { def: null, ns: null, named: parsed.named }, "__ns");
+          endSi = withSkipSi(endSi + 2);
+        } else {
+          for (const e of parsed.named) code += "__ns." + e.alias + " = " + e.orig + ";" + _dynNL;
+        }
+        if (isPunct(endSi, ";")) endSi++;
+        edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: code });
+        continue;
+      }
+      if (nx.k === "punct" && nx.s === "*") {
+        let cur = si + 2;
+        let nsName = null;
+        if (isWord(cur, "as") && sigTok(cur + 1) !== undefined && sigTok(cur + 1).k === "word") { nsName = sigTok(cur + 1).s; cur += 2; }
+        if (isWord(cur, "from") && sigTok(cur + 1) !== undefined && sigTok(cur + 1).k === "str") {
+          const specTok = sigTok(cur + 1);
+          let code;
+          if (nsName !== null) {
+            code = depAssignCode(_dynStrValue(specTok), { def: null, ns: nsName, named: [] }, "__ns");
+          } else {
+            const dep = "__dv" + depN;
+            depN++;
+            code = "const " + dep + " = await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(specTok)) + ");" + _dynNL;
+            code += 'for (const __k of Object.keys(' + dep + ')) { if (__k !== "default") __ns[__k] = ' + dep + '[__k]; }' + _dynNL;
+          }
+          let endSi = withSkipSi(cur + 2);
+          if (isPunct(endSi, ";")) endSi++;
+          edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: code });
+        }
+        continue;
+      }
+      if (nx.k === "word" && (nx.s === "const" || nx.s === "let" || nx.s === "var")) {
+        edits.push({ a: t.a, b: t.b, text: "" });
+        let d2 = 0;
+        let expectName = true;
+        for (let j = si + 2; j < sig.length; j++) {
+          const jt = sigTok(j);
+          if (d2 === 0 && jt.k === "punct" && jt.s === ";") break;
+          if (d2 === 0 && jt.k === "word" && (jt.s === "import" || jt.s === "export") && j > si + 2) break;
+          if (jt.k === "punct") {
+            if (jt.s === "{" || jt.s === "(" || jt.s === "[") d2++;
+            else if (jt.s === "}" || jt.s === ")" || jt.s === "]") d2--;
+            else if (jt.s === "," && d2 === 0) expectName = true;
+            continue;
+          }
+          if (expectName && jt.k === "word") {
+            endAssigns.push("__ns." + jt.s + " = " + jt.s + ";");
+            expectName = false;
+          }
+        }
+        continue;
+      }
+      if (nx.k === "word" && (nx.s === "function" || nx.s === "class" || nx.s === "async")) {
+        let nameSi = si + 2;
+        if (nx.s === "async") nameSi = si + 3;
+        if (isPunct(nameSi, "*")) nameSi++;
+        const nt = sigTok(nameSi);
+        if (nt !== undefined && nt.k === "word") {
+          edits.push({ a: t.a, b: t.b, text: "" });
+          endAssigns.push("__ns." + nt.s + " = " + nt.s + ";");
+        }
+        continue;
+      }
+    }
+  }
+  edits.sort(function (x, y) { return x.a - y.a; });
+  let out = "";
+  let pos = 0;
+  for (const e of edits) {
+    if (e.a < pos) continue;
+    out += src.slice(pos, e.a) + e.text;
+    pos = e.b;
+  }
+  out += src.slice(pos);
+  if (endAssigns.length) out += _dynNL + endAssigns.join(_dynNL) + _dynNL;
+  return out;
+}
+async function _evalDynModule(res) {
+  const code = '"use strict";' + _dynNL + _dynTransform(String(res.source), String(res.url || res.spec));
+  const ns = _ObjectCreate(null);
+  _ObjectDefineProperty(ns, _SymbolToStringTag, { value: "Module", enumerable: false, configurable: false, writable: false });
+  const AsyncFunctionCtor = _ObjectGetPrototypeOf(async function () {}).constructor;
+  const fn = new AsyncFunctionCtor("__ns", code);
+  await fn(ns);
+  return _ObjectFreeze(ns);
+}
+async function _loadEsmSource(res) {
+  try {
+    return await import(res.spec);
+  } catch (err) {
+    const msg = err === "dynamic import failed" ? "" : String((err && err.message) || err);
+    const notFound = err === "dynamic import failed" || msg.startsWith("could not load module '") || msg.startsWith("could not resolve module '");
+    if (!notFound) throw err;
+  }
+  return _evalDynModule(res);
+}
 function _attrGet(key, kind, payload) {
   if (_ObjectHasOwn(_attrCache, key)) {
     return _attrCache[key].default;
@@ -882,9 +1214,29 @@ _ObjectDefineProperty(globalThis, "__vael_dyn_import", {
       }
       return _attrCache[res.key];
     }
+    if (res.kind === "esm-source") {
+      const _srcKey = res.cacheKey || res.spec;
+      if (_ObjectHasOwn(_dynImportCache, _srcKey)) {
+        return _dynImportCache[_srcKey];
+      }
+      const _srcPromise = _loadEsmSource(res);
+      _dynImportCache[_srcKey] = _srcPromise;
+      _srcPromise.catch(() => { if (_dynImportCache[_srcKey] === _srcPromise) delete _dynImportCache[_srcKey]; });
+      return _srcPromise;
+    }
+    const _dynKey = res.cacheKey || res.spec;
+    if (_ObjectHasOwn(_dynImportCache, _dynKey)) {
+      return _dynImportCache[_dynKey];
+    }
+    const _dynPromise = import(res.spec).then(
+      (_ns) => _ns,
+      (err) => { throw err; },
+    );
+    _dynImportCache[_dynKey] = _dynPromise;
     try {
-      return await import(res.spec);
+      return await _dynPromise;
     } catch (err) {
+      if (_dynImportCache[_dynKey] === _dynPromise) delete _dynImportCache[_dynKey];
       if (err === "dynamic import failed") {
         const e = new _Error("Cannot find module '" + spec + "'");
         const desc = _ObjectCreate(null);
@@ -1215,7 +1567,7 @@ pub fn Runtime.with_options(opts: RuntimeOptions) -> Runtime needs { vaeljs.v8.N
     let iso = vaeljs.v8.Isolate.new() catch {
         e => fail Error.Engine { detail: std.text.show(e) },
     }
-    let perm_slot = register_perm_slot(opts.permissions, opts.local_cjs_root)
+    let perm_slot = register_perm_slot(opts.permissions, opts.local_cjs_root, opts.packages_root.clone(), opts.manifest_dir.clone())
     let boot_res = try {
         install_host_ops(iso, perm_slot)?
         let _ = iso.eval(BOOTSTRAP_OP_CHUNK_JS, "<bootstrap:op-chunk>")?
@@ -1258,6 +1610,7 @@ pub fn Runtime.with_options(opts: RuntimeOptions) -> Runtime needs { vaeljs.v8.N
         manifest_dir: opts.manifest_dir.clone(),
         local_cjs_root: opts.local_cjs_root.clone(),
         perm_slot,
+        packages_root: opts.packages_root.clone(),
     }
 }
 
@@ -1914,6 +2267,7 @@ priv fn load_npm_module(
     perms: vaeljs.module_policy.Permissions,
     from_dir: str,
     manifest_dir: str,
+    packages_root: str,
     spec: str,
 ) -> (str, str) needs { std.sys.Fs } fails { Error } {
     let parsed = vaeljs.npm.parse_npm_specifier(spec) catch {
@@ -1922,6 +2276,18 @@ priv fn load_npm_module(
     let pkg_dir_opt = find_pkg_dir_in_node_modules(perms, from_dir, parsed.name)
     if pkg_dir_opt is .None {
         pkg_dir_opt = find_pkg_dir_in_node_modules(perms, manifest_dir, parsed.name)
+    }
+    if pkg_dir_opt is .None {
+        let cas_opt = load_npm_cas_module_with_root(perms.clone(), packages_root.clone(), from_dir.clone(), manifest_dir.clone(), spec.clone())
+        if cas_opt is .Some(cas_pair) {
+            let canon = canonicalize_path(cas_pair.0.clone())
+            vaeljs.worker.check_op_permission(perms, "read", canon) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
+                }
+            }
+            return (canon, cas_pair.1.clone())
+        }
     }
     let pkg_dir = ""
     match pkg_dir_opt {
@@ -2273,7 +2639,7 @@ priv fn process_static_edge(
     }
     if spec.starts_with("npm:") {
         if !visited.contains(spec) {
-            let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, spec)?
+            let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, rt.packages_root.clone(), spec)?
             let canon = canonicalize_path(resolved_path)
             vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
                 vaeljs.worker.PermissionDenied { domain, target, .. } => {
@@ -2334,7 +2700,7 @@ priv fn process_static_edge(
             dep_path = resolve_external_module_path(rt.permissions, rt.manifest_dir, mapped)?
         } else if mapped.starts_with("npm:") {
             if !visited.contains(spec) {
-                let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, mapped)?
+                let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, rt.packages_root.clone(), mapped)?
                 let canon = canonicalize_path(resolved_path)
                 vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
                     vaeljs.worker.PermissionDenied { domain, target, .. } => {

@@ -35,7 +35,15 @@ pub extern service HostOps {
 
     priv fn ffi_cb_free_for_owner(owner_id: u64) = "vael_ffi_cb_free_for_owner"
     priv fn ffi_lib_close_for_owner(owner_id: u64) = "vael_ffi_lib_close_for_owner"
+
+    priv fn zstd_decompress(src: [u8], mut dst: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_core_zstd_decompress"
+    priv fn zstd_compress(src: [u8], mut dst: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_core_zstd_compress"
+    priv fn zstd_frame_size(src: [u8]) -> i64 = "vael_core_zstd_frame_size"
+    priv fn zstd_bound(src_len: std.ffi.CSize) -> u64 = "vael_core_zstd_bound"
+
 }
+
+
 
 priv fn encode_str_map_json(m: Map<str, str>) -> str {
     let out = std.bytes.Bytes.with_capacity(128)
@@ -151,18 +159,22 @@ priv fn encode_perm_rule_json(rule: vaeljs.module_policy.PermissionRule) -> str 
 priv struct HostSlotConfig {
     perms: vaeljs.module_policy.Permissions,
     local_cjs_root: str,
+    packages_root: str,
+    manifest_dir: str,
 }
 
 priv fn default_slot_config() -> HostSlotConfig {
     HostSlotConfig {
         perms: vaeljs.module_policy.Permissions.deny_all(),
         local_cjs_root: "",
+        packages_root: "",
+        manifest_dir: ".",
     }
 }
 
-priv fn serialize_slot_config_json(perms: vaeljs.module_policy.Permissions, local_cjs_root: str) -> str {
+priv fn serialize_slot_config_json(perms: vaeljs.module_policy.Permissions, local_cjs_root: str, packages_root: str, manifest_dir: str) -> str {
     let ffi_str = if perms.ffi { "true" } else { "false" }
-    "{\"read\":${encode_perm_rule_json(perms.read)},\"write\":${encode_perm_rule_json(perms.write)},\"env\":${encode_perm_rule_json(perms.env)},\"net\":${encode_perm_rule_json(perms.net)},\"run\":${encode_perm_rule_json(perms.run)},\"ffi\":$ffi_str,\"local_cjs_root\":${vaeljs.swc.js_string_literal(local_cjs_root)}}"
+    "{\"read\":${encode_perm_rule_json(perms.read)},\"write\":${encode_perm_rule_json(perms.write)},\"env\":${encode_perm_rule_json(perms.env)},\"net\":${encode_perm_rule_json(perms.net)},\"run\":${encode_perm_rule_json(perms.run)},\"ffi\":$ffi_str,\"local_cjs_root\":${vaeljs.swc.js_string_literal(local_cjs_root)},\"packages_root\":${vaeljs.swc.js_string_literal(packages_root)},\"manifest_dir\":${vaeljs.swc.js_string_literal(manifest_dir)}}"
 }
 
 priv fn decode_perm_rule_json(val: std.json.Value) -> vaeljs.module_policy.PermissionRule {
@@ -197,6 +209,8 @@ priv fn deserialize_slot_config_json(json: str) -> HostSlotConfig {
     let run_v = val.get("run") catch { NotFound { .. } => std.json.Value.Null }
     let ffi_v = val.get("ffi") catch { NotFound { .. } => std.json.Value.Null }
     let lcr_v = val.get("local_cjs_root") catch { NotFound { .. } => std.json.Value.Null }
+    let pkgroot_v = val.get("packages_root") catch { NotFound { .. } => std.json.Value.Null }
+    let manifest_v = val.get("manifest_dir") catch { NotFound { .. } => std.json.Value.Null }
     HostSlotConfig {
         perms: vaeljs.module_policy.Permissions {
             read: decode_perm_rule_json(read_v),
@@ -207,11 +221,13 @@ priv fn deserialize_slot_config_json(json: str) -> HostSlotConfig {
             ffi: ffi_v.as_bool() ?? false,
         },
         local_cjs_root: lcr_v.as_str() ?? "",
+        packages_root: pkgroot_v.as_str() ?? "",
+        manifest_dir: manifest_v.as_str() ?? ".",
     }
 }
 
-priv fn register_perm_slot(perms: vaeljs.module_policy.Permissions, local_cjs_root: str) -> u64 needs { HostOps } {
-    let json = serialize_slot_config_json(perms, local_cjs_root)
+priv fn register_perm_slot(perms: vaeljs.module_policy.Permissions, local_cjs_root: str, packages_root: str, manifest_dir: str) -> u64 needs { HostOps } {
+    let json = serialize_slot_config_json(perms, local_cjs_root, packages_root, manifest_dir)
     let buf = std.bytes.Bytes.with_capacity(json.len())
     buf.push_str(json)
     HostOps.perm_store_insert(buf.view_of())
@@ -969,6 +985,45 @@ priv fn canonicalize_path(path: str) -> str needs { std.sys.Fs } {
     std.sys.Fs.resolve(norm) catch {
         std.sys.IoError { .. } => norm,
     }
+}
+
+/// Canonicalizes a write target for `check_perm`: an existing path resolves
+/// fully, while a not-yet-existing target canonicalizes its parent directory
+/// and appends the final component, so a symlinked parent cannot escape an
+/// `--allow-write` allow-list.
+priv fn canonicalize_write_path(path: str) -> str needs { std.sys.Fs } {
+    let exists = std.sys.Fs.exists(path) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if exists {
+        return canonicalize_path(path)
+    }
+    let parent = "."
+    let base = path.clone()
+    let idx: u64 = 0u64
+    let found = false
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            idx = i
+            found = true
+        }
+    }
+    if found {
+        if idx == 0u64 {
+            parent = "/"
+        } else {
+            parent = slice_copy(path, 0u64, idx)
+        }
+        base = slice_copy(path, idx + 1u64, path.len())
+    }
+    if base.is_empty() || base == "." || base == ".." {
+        return canonicalize_path(path)
+    }
+    let canon_parent = canonicalize_path(parent)
+    if canon_parent == "/" {
+        return "/$base"
+    }
+    "$canon_parent/$base"
 }
 
 priv fn path_to_file_url(path: str) -> str {
@@ -2232,6 +2287,17 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_error("invalid TCP connection handle")
                             return -1i32
                         }
+                        let conn_fd: i32 = -1i32
+                        if HostOps.tcp_conn_remove(perm_slot, conn_id, mut conn_fd) != 0i32 {
+                            info.set_error("unknown or closed TCP connection handle")
+                            return -1i32
+                        }
+                        let conn_closed = false
+                        defer {
+                            if !conn_closed {
+                                vaeljs.server.close_raw_conn(conn_fd)
+                            }
+                        }
                         let .Some(status) = parse_http_status_u16(a3.as_f64()?) else {
                             info.set_error("invalid HTTP status code")
                             return -1i32
@@ -2250,11 +2316,6 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         } else {
                             ""
                         }
-                        let conn_fd: i32 = -1i32
-                        if HostOps.tcp_conn_remove(perm_slot, conn_id, mut conn_fd) != 0i32 {
-                            info.set_error("unknown or closed TCP connection handle")
-                            return -1i32
-                        }
                         let encoding = if info.argc() >= 7u32 {
                             let a6 = info.arg(6u32)?
                             defer a6.close()
@@ -2264,21 +2325,21 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         }
                         let headers = parse_headers_map_json(headers_json) catch {
                             e => {
-                                vaeljs.server.close_raw_conn(conn_fd)
                                 info.set_error(std.text.show(e))
                                 return -1i32
                             }
                         }
                         if encoding == "base64" {
                             let .Some(body_bytes) = decode_b64(body) else {
-                                vaeljs.server.close_raw_conn(conn_fd)
                                 info.set_error("invalid base64 body for TCP response")
                                 return -1i32
                             }
+                            conn_closed = true
                             vaeljs.server.respond_http_conn_bytes(conn_fd, status, headers, body_bytes.view_of()) catch {
                                 e => { info.set_error(std.text.show(e)); return -1i32 }
                             }
                         } else {
+                            conn_closed = true
                             let resp = vaeljs.server.HttpResponse { status, headers: move headers, body }
                             vaeljs.server.respond_http_conn(conn_fd, resp) catch {
                                 e => { info.set_error(std.text.show(e)); return -1i32 }
@@ -2323,6 +2384,11 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     } else {
                         info.set_error("unknown server sub-op")
                         return -1i32
+                    }
+                } else if op_id == 48 || op_id == 49 || op_id == 50 || op_id == 51 || op_id == 52 {
+                    let rc = dispatch_ext_host_ops(op_id, slot_cfg, info)
+                    if rc != 0i32 {
+                        return rc
                     }
                 } else if op_id == 43 {
                     let a1 = info.arg(1u32)?
@@ -2460,21 +2526,32 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             defer r.close()
                             info.set_return(r)
                         } else {
-                            let resolved = resolve_dyn_import_path(referrer, specifier)
-                            if vaeljs.module_policy.is_json_path(resolved) {
-                                let e = vaeljs.module_policy.missing_json_attribute()
-                                info.set_error(e.message)
+                            let (dyn_payload, dyn_err) = dyn_esm_source_json(perms, slot_cfg.packages_root.clone(), slot_cfg.manifest_dir.clone(), referrer, specifier)
+                            if dyn_err {
+                                info.set_error(dyn_payload)
                                 return -1i32
                             }
-                            let spec_out = if vaeljs.module_policy.is_path_specifier(specifier) {
-                                path_to_file_url(resolved)
+                            if !dyn_payload.is_empty() {
+                                let r = info.new_string(dyn_payload)?
+                                defer r.close()
+                                info.set_return(r)
                             } else {
-                                specifier.clone()
+                                let resolved = resolve_dyn_import_path(referrer, specifier)
+                                if vaeljs.module_policy.is_json_path(resolved) {
+                                    let e = vaeljs.module_policy.missing_json_attribute()
+                                    info.set_error(e.message)
+                                    return -1i32
+                                }
+                                let spec_out = if vaeljs.module_policy.is_path_specifier(specifier) {
+                                    path_to_file_url(resolved)
+                                } else {
+                                    specifier.clone()
+                                }
+                                let out_json = "{\"kind\":\"esm\",\"spec\":${vaeljs.swc.js_string_literal(spec_out)}}"
+                                let r = info.new_string(out_json)?
+                                defer r.close()
+                                info.set_return(r)
                             }
-                            let out_json = "{\"kind\":\"esm\",\"spec\":${vaeljs.swc.js_string_literal(spec_out)}}"
-                            let r = info.new_string(out_json)?
-                            defer r.close()
-                            info.set_return(r)
                         }
                     }
                 } else if op_id == 46 {
@@ -2771,6 +2848,866 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
             }
         }
     }
+}
+
+priv fn cas_dirname_of(p: str) -> str {
+    let idx: u64 = 0u64
+    let found = false
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            idx = i
+            found = true
+        }
+    }
+    if !found {
+        return "."
+    }
+    if idx == 0u64 {
+        return "/"
+    }
+    slice_copy(p, 0u64, idx)
+}
+
+priv fn cas_strip_bom_and_shebang(raw: str) -> str {
+    let clean = vaeljs.module_policy.strip_utf8_bom(raw)
+    if clean.starts_with("#!") {
+        for i in 0..clean.len() {
+            if clean.byte(i) == '\n' {
+                return slice_copy(clean, i + 1u64, clean.len())
+            }
+        }
+        return ""
+    }
+    clean
+}
+
+priv fn cas_is_valid_js_identifier(name: str) -> bool {
+    if name.is_empty() {
+        return false
+    }
+    let first = name.byte(0)
+    let first_ok = (first >= 'a' && first <= 'z') || (first >= 'A' && first <= 'Z') || first == '_' || first == '$'
+    if !first_ok {
+        return false
+    }
+    for i in 1..name.len() {
+        let b = name.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || b == '_' || b == '$' || (b >= '0' && b <= '9')
+        if !ok {
+            return false
+        }
+    }
+    match name {
+        "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "import" | "in" | "instanceof" | "new" | "null" | "return" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "let" | "static" | "enum" | "await" | "implements" | "package" | "protected" | "interface" | "private" | "public" | "eval" | "arguments" | "__vael_cjs_mod" => false,
+        _ => true,
+    }
+}
+
+priv fn cas_wrap_cjs_as_esm(entry_path: str, raw: str) -> str {
+    let scan = vaeljs.swc.scan_cjs_exports(raw)
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 512)
+    let path_lit = vaeljs.swc.js_string_literal(entry_path)
+    let dir_lit = vaeljs.swc.js_string_literal(cas_dirname_of(entry_path))
+    let raw_lit = vaeljs.swc.js_string_literal(raw)
+    out.push_str("const __vael_cjs_mod = globalThis.__vael_cjs_exec($path_lit, $dir_lit, $raw_lit);\nexport default __vael_cjs_mod;\n")
+    let seen = Set.new<str>()
+    for name in scan.exports.view_of() {
+        if name != "default" && name != "eval" && name != "arguments" && name != "__vael_cjs_mod" && cas_is_valid_js_identifier(name) && !seen.contains(name) {
+            let _ = seen.insert(name.clone())
+            out.push_str("export const $name = (__vael_cjs_mod != null && (typeof __vael_cjs_mod === \"object\" || typeof __vael_cjs_mod === \"function\")) ? __vael_cjs_mod.$name : undefined;\n")
+        }
+    }
+    out.to_str() ?? "export default {};\n"
+}
+
+/// Returns `true` when `digest` is exactly 64 lowercase hex characters.
+priv fn cas_is_valid_sha256_digest(digest: str) -> bool {
+    if digest.len() != 64u64 {
+        return false
+    }
+    for i in 0..digest.len() {
+        let b = digest.byte(i)
+        let ok = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+        if !ok {
+            return false
+        }
+    }
+    true
+}
+
+/// Computes the lowercase hex SHA-256 digest of `text` via `std.crypto.sha256`.
+priv fn cas_sha256_hex_of_text(text: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(text.len())
+    b.push_str(text)
+    let digest = std.crypto.sha256(b.view_of())
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32u64 {
+        let byte = digest[i]
+        out.push_byte(udp_hex_nibble(byte >> 4u8))
+        out.push_byte(udp_hex_nibble(byte & 0x0fu8))
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads `raw_path` only when its canonical form stays within the canonical
+/// `canon_root` and the `read` permission allows the canonical path.
+priv fn cas_read_checked_text(perms: vaeljs.module_policy.Permissions, canon_root: str, raw_path: str) -> Option<str> needs { std.sys.Fs } {
+    if canon_root.is_empty() {
+        return .None
+    }
+    let canon_path = canonicalize_path(raw_path)
+    if !is_within_root(canon_path.clone(), canon_root) {
+        return .None
+    }
+    if check_perm(perms, "read", canon_path.clone()) is .Some(_) {
+        return .None
+    }
+    cas_read_text(canon_path)
+}
+
+priv fn cas_read_text(path: str) -> Option<str> needs { std.sys.Fs } {
+    let t = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return .None,
+        std.Malformed { .. } => return .None,
+    }
+    .Some(t)
+}
+
+/// Finds and reads a `vael.lock` at or above `from_dir`, `manifest_dir`, or `.`.
+priv fn cas_find_lockfile_text(perms: vaeljs.module_policy.Permissions, from_dir: str, manifest_dir: str) -> Option<str> needs { std.sys.Fs } {
+    let starts: Vec<str> = [from_dir.clone(), manifest_dir.clone(), "."]
+    for start in starts.view_of() {
+        let cur = start.clone()
+        let depth: u64 = 0u64
+        while depth < 8u64 {
+            let cand = if cur == "." || cur.is_empty() { "vael.lock" } else { "$cur/vael.lock" }
+            let canon_cand = canonicalize_path(cand)
+            if check_perm(perms, "read", canon_cand.clone()) is .Some(_) {
+                // Permission denied: never read this candidate; keep walking.
+            } else if cas_read_text(canon_cand) is .Some(text) {
+                return .Some(text)
+            }
+            let parent = cas_dirname_of(cur)
+            if parent.is_empty() || parent == cur {
+                break
+            }
+            std.mem.replace(mut cur, parent)
+            depth += 1u64
+        }
+    }
+    .None
+}
+
+/// Extracts `(integrity, tarball_url)` for `name` (optionally pinned to
+/// `version_req`) from a `vael.lock` document.
+priv fn cas_lock_entry(lock_text: str, name: str, version_req: Option<str>) -> Option<(str, str, str)> {
+    let buf = std.bytes.Bytes.with_capacity(lock_text.len())
+    buf.push_str(lock_text)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let pkgs_opt = cur.opt_field("packages") catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let .Some(pkgs) = pkgs_opt else {
+        return .None
+    }
+    let scan = pkgs
+    loop {
+        let field_opt = scan.next_field() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch {
+            std.json.Bad { .. } => continue,
+        }
+        let integrity = ""
+        let tarball = ""
+        let tree_sha256 = ""
+        let entry_name = ""
+        let entry_version = ""
+        let escannable = field.value
+        let scan2 = escannable
+        loop {
+            let f2_opt = scan2.next_field() catch {
+                std.json.Bad { .. } => break,
+            }
+            let .Some(f2) = f2_opt else { break }
+            let k2 = f2.key_str() catch {
+                std.json.Bad { .. } => continue,
+            }
+            let v2 = f2.value.as_str() catch {
+                std.json.Bad { .. } => continue,
+            }
+            if k2 == "integrity" {
+                integrity = v2
+            } else if k2 == "treeSha256" || k2 == "tree_sha256" {
+                tree_sha256 = v2
+            } else if k2 == "tarballUrl" || k2 == "tarball_url" {
+                tarball = v2
+            } else if k2 == "name" {
+                entry_name = v2
+            } else if k2 == "version" {
+                entry_version = v2
+            }
+        }
+        if integrity.is_empty() {
+            continue
+        }
+        let matched = false
+        if entry_name == name && !entry_name.is_empty() {
+            if version_req is .Some(v) {
+                if entry_version == v || key == "$name@$v" {
+                    matched = true
+                }
+            } else {
+                matched = true
+            }
+        }
+        if !matched {
+            if version_req is .Some(v) {
+                if key == "$name@$v" {
+                    matched = true
+                }
+            } else if key == name || key.starts_with("$name@") {
+                matched = true
+            }
+        }
+        if matched {
+            return .Some((integrity, tarball, tree_sha256))
+        }
+    }
+    .None
+}
+
+/// Returns `scheme://host[:port]` for `url`, or an empty string.
+priv fn cas_origin_of(url: str) -> str {
+    let idx = url.find("://") catch {
+        NotFound { .. } => return "",
+    }
+    let start = idx + 3u64
+    let end = url.len()
+    let i = start
+    while i < url.len() {
+        let b = url.byte(i)
+        if b == '/' || b == '?' || b == '#' {
+            end = i
+            break
+        }
+        i += 1u64
+    }
+    slice_copy(url, 0u64, end)
+}
+
+/// Reads the lock tree JSON addressed by SRI `integrity` from the warm CAS.
+priv fn cas_tree_text(perms: vaeljs.module_policy.Permissions, canon_packages_root: str, origin_hash: str, integrity: str, tree_sha256: str) -> Option<str> needs { std.sys.Fs } {
+    let algo = if integrity.starts_with("sha512-") {
+        "sha512"
+    } else if integrity.starts_with("sha256-") {
+        "sha256"
+    } else {
+        return .None
+    }
+    let b64 = slice_copy(integrity, algo.len() + 1u64, integrity.len())
+    let .Some(decoded) = decode_b64(b64) else {
+        return .None
+    }
+    let hex = udp_bytes_to_hex(decoded.view_of())
+    let path = "$canon_packages_root/npm/$origin_hash/trees/$algo-$hex.tree"
+    let text_opt = cas_read_checked_text(perms, canon_packages_root.clone(), path)
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    if !tree_sha256.is_empty() && cas_sha256_hex_of_text(text.clone()) != tree_sha256 {
+        return .None
+    }
+    .Some(text)
+}
+
+/// Reads and SHA-256-verifies the CAS blob addressed by lowercase hex
+/// `digest`, returning `(canonical_blob_path, text)`. Fails closed on an
+/// invalid digest, a path escaping the canonical CAS root, a denied `read`
+/// permission, or a digest mismatch.
+priv fn cas_blob_checked(perms: vaeljs.module_policy.Permissions, canon_cas_root: str, digest: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    if !cas_is_valid_sha256_digest(digest.clone()) {
+        return .None
+    }
+    let ab = slice_copy(digest.clone(), 0u64, 2u64)
+    let cd = slice_copy(digest.clone(), 2u64, 4u64)
+    let raw_path = "$canon_cas_root/$ab/$cd/$digest"
+    let canon_path = canonicalize_path(raw_path)
+    if !is_within_root(canon_path.clone(), canon_cas_root) {
+        return .None
+    }
+    if check_perm(perms, "read", canon_path.clone()) is .Some(_) {
+        return .None
+    }
+    let text_opt = cas_read_text(canon_path.clone())
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    if cas_sha256_hex_of_text(text.clone()) != digest {
+        return .None
+    }
+    .Some((canon_path, text))
+}
+
+/// Reads the verified CAS blob addressed by lowercase hex `digest`.
+priv fn cas_blob_text(perms: vaeljs.module_policy.Permissions, canon_cas_root: str, digest: str) -> Option<str> needs { std.sys.Fs } {
+    if cas_blob_checked(perms, canon_cas_root, digest) is .Some(pair) {
+        return .Some(pair.1)
+    }
+    .None
+}
+
+/// Parses a CAS tree document into a `name -> sha256 digest` map.
+priv fn cas_tree_files(tree_text: str) -> Map<str, str> {
+    let files = Map.new<str, str>()
+    let buf = std.bytes.Bytes.with_capacity(tree_text.len())
+    buf.push_str(tree_text)
+    let cur = std.json.Cursor.new(buf.view_of())
+    let files_opt = cur.opt_field("files") catch {
+        std.json.Bad { .. } => return files,
+    }
+    let .Some(files_cur) = files_opt else {
+        return files
+    }
+    let scan = files_cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            std.json.Bad { .. } => return files,
+        }
+        let .Some(field) = field_opt else { break }
+        let key = field.key_str() catch {
+            std.json.Bad { .. } => continue,
+        }
+        let entry = field.value
+        let scan2 = entry
+        loop {
+            let f2_opt = scan2.next_field() catch {
+                std.json.Bad { .. } => break,
+            }
+            let .Some(f2) = f2_opt else { break }
+            let k2 = f2.key_str() catch {
+                std.json.Bad { .. } => continue,
+            }
+            if k2 == "sha256" {
+                let v2 = f2.value.as_str() catch {
+                    std.json.Bad { .. } => continue,
+                }
+                files.insert(key.clone(), v2)
+            }
+        }
+    }
+    files
+}
+
+priv fn cas_exports_dot(cur: std.json.Cursor) -> Option<str> {
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => return .None,
+    }
+    if kind == .Str {
+        let s = cur.as_str() catch {
+            std.json.Bad { .. } => return .None,
+        }
+        return .Some(s)
+    }
+    if kind != .Object {
+        return .None
+    }
+    let import_v = ""
+    let module_v = ""
+    let default_v = ""
+    let node_v = ""
+    let scan = cur
+    loop {
+        let field_opt = scan.next_field() catch {
+            std.json.Bad { .. } => break,
+        }
+        let .Some(field) = field_opt else { break }
+        let k = field.key_str() catch {
+            std.json.Bad { .. } => continue,
+        }
+        let v = field.value.as_str() catch {
+            std.json.Bad { .. } => continue,
+        }
+        if k == "import" {
+            import_v = v
+        } else if k == "module" {
+            module_v = v
+        } else if k == "default" {
+            default_v = v
+        } else if k == "node" {
+            node_v = v
+        }
+    }
+    if !import_v.is_empty() {
+        return .Some(import_v)
+    }
+    if !module_v.is_empty() {
+        return .Some(module_v)
+    }
+    if !default_v.is_empty() {
+        return .Some(default_v)
+    }
+    if !node_v.is_empty() {
+        return .Some(node_v)
+    }
+    .None
+}
+
+priv fn cas_package_entry_name(pkg_text: Option<str>, subpath: Option<str>, files: Map<str, str>) -> Option<str> {
+    if subpath is .Some(sp) {
+        if !sp.is_empty() && sp != "." {
+            let entry = sp.clone()
+            while entry.starts_with("./") {
+                entry = slice_copy(entry, 2u64, entry.len())
+            }
+            return .Some(entry)
+        }
+    }
+    if pkg_text is .Some(text) {
+        let buf = std.bytes.Bytes.with_capacity(text.len())
+        buf.push_str(text)
+        let cur = std.json.Cursor.new(buf.view_of())
+        let exports_opt = cur.opt_field("exports") catch {
+            std.json.Bad { .. } => .None,
+        }
+        if exports_opt is .Some(exports_cur) {
+            let ekind = exports_cur.kind() catch {
+                std.json.Bad { .. } => return .None,
+            }
+            if ekind == .Str {
+                let s = exports_cur.as_str() catch {
+                    std.json.Bad { .. } => return .None,
+                }
+                let entry = s
+                while entry.starts_with("./") {
+                    entry = slice_copy(entry, 2u64, entry.len())
+                }
+                return .Some(entry)
+            }
+            if ekind == .Object {
+                let scan = exports_cur
+                loop {
+                    let field_opt = scan.next_field() catch {
+                        std.json.Bad { .. } => break,
+                    }
+                    let .Some(field) = field_opt else { break }
+                    let k = field.key_str() catch {
+                        std.json.Bad { .. } => continue,
+                    }
+                    if k == "." {
+                        if cas_exports_dot(field.value) is .Some(entry) {
+                            let e2 = entry
+                            while e2.starts_with("./") {
+                                e2 = slice_copy(e2, 2u64, e2.len())
+                            }
+                            return .Some(e2)
+                        }
+                    }
+                }
+            }
+        }
+        let main_opt = cur.opt_str("main") catch {
+            std.json.Bad { .. } => .None,
+        }
+        if main_opt is .Some(m) {
+            if !m.is_empty() {
+                let entry = m
+                while entry.starts_with("./") {
+                    entry = slice_copy(entry, 2u64, entry.len())
+                }
+                return .Some(entry)
+            }
+        }
+    }
+    let probes: Vec<str> = [
+        "index.mjs",
+        "index.js",
+        "index.cjs",
+        "main.js",
+        "main.mjs",
+    ]
+    for probe in probes.view_of() {
+        if files.lookup(probe) is .Some(_) {
+            return .Some(probe.clone())
+        }
+    }
+    .None
+}
+
+/// Resolves an `npm:` specifier from a `vael.lock` plus the warm package CAS,
+/// returning `(blob_path, prepared_source)`.
+priv fn load_npm_cas_module_with_root(perms: vaeljs.module_policy.Permissions, packages_root: str, from_dir: str, manifest_dir: str, spec: str) -> Option<(str, str)> needs { std.sys.Fs } {
+    let parsed = vaeljs.npm.parse_npm_specifier(spec) catch {
+        vaeljs.npm.Error.InvalidSpecifier { .. } => return .None,
+    }
+    if packages_root.is_empty() {
+        return .None
+    }
+    let canon_packages_root = canonicalize_path(packages_root.clone())
+    let canon_cas_root = canonicalize_path("$canon_packages_root/cas/sha256")
+    let lock_text_opt = cas_find_lockfile_text(perms.clone(), from_dir, manifest_dir)
+    let .Some(lock_text) = lock_text_opt else {
+        return .None
+    }
+    let entry_opt = cas_lock_entry(lock_text, parsed.name.clone(), parsed.version_req.clone())
+    let .Some(lock_entry) = entry_opt else {
+        return .None
+    }
+    let integrity = lock_entry.0
+    let tarball = lock_entry.1
+    let tree_sha256 = lock_entry.2
+    if tarball.is_empty() {
+        return .None
+    }
+    let origin = cas_origin_of(tarball)
+    if origin.is_empty() {
+        return .None
+    }
+    let origin_hash = vaeljs.std.sha256_hex(origin)
+    if packages_root.is_empty() {
+        return .None
+    }
+    let tree_text_opt = cas_tree_text(perms.clone(), canon_packages_root.clone(), origin_hash, integrity, tree_sha256)
+    let .Some(tree_text) = tree_text_opt else {
+        return .None
+    }
+    let files = cas_tree_files(tree_text)
+    let pkg_text: Option<str> = .None
+    if files.lookup("package.json") is .Some(pj_digest) {
+        if !cas_is_valid_sha256_digest(pj_digest.clone()) {
+            return .None
+        }
+        pkg_text = cas_blob_text(perms.clone(), canon_cas_root.clone(), pj_digest.clone())
+    }
+    if pkg_text is .Some(pjt) {
+        let validation_err: Option<vaeljs.npm.NpmError> = try {
+            vaeljs.npm.validate_npm_package_dependencies(parsed.name.clone(), pjt.clone())?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        if validation_err is .Some(_) {
+            return .None
+        }
+    }
+    let entry_opt2 = cas_package_entry_name(pkg_text.clone(), parsed.subpath.clone(), files.clone())
+    let .Some(entry_name) = entry_opt2 else {
+        return .None
+    }
+    let probes: Vec<str> = [entry_name.clone()]
+    if !entry_name.contains(".") {
+        probes.push("$entry_name.mjs")
+        probes.push("$entry_name.js")
+        probes.push("$entry_name/index.mjs")
+        probes.push("$entry_name/index.js")
+    }
+    let found_entry = ""
+    let found_digest = ""
+    for probe in probes.view_of() {
+        if files.lookup(probe) is .Some(d) {
+            found_entry = probe.clone()
+            found_digest = d.clone()
+            break
+        }
+    }
+    if found_digest.is_empty() || !cas_is_valid_sha256_digest(found_digest.clone()) {
+        return .None
+    }
+    let blob_pair_opt = cas_blob_checked(perms.clone(), canon_cas_root.clone(), found_digest.clone())
+    let .Some(blob_pair) = blob_pair_opt else {
+        return .None
+    }
+    let blob_path = blob_pair.0
+    let raw_text = blob_pair.1
+    let clean = cas_strip_bom_and_shebang(raw_text)
+    if found_entry.ends_with(".json") {
+        let lit = vaeljs.swc.js_string_literal(clean)
+        return .Some((blob_path, "export default JSON.parse($lit);\n"))
+    }
+    if found_entry.ends_with(".ts") || found_entry.ends_with(".mts") {
+        let stripped = vaeljs.swc.strip_typescript(found_entry.clone(), clean) catch {
+            vaeljs.swc.StripError { .. } => return .None,
+        }
+        return .Some((blob_path, stripped))
+    }
+    if found_entry.ends_with(".cjs") {
+        return .Some((blob_path.clone(), cas_wrap_cjs_as_esm(blob_path, clean)))
+    }
+    if !found_entry.ends_with(".mjs") {
+        let pkg_type = vaeljs.module_policy.PackageType.Unspecified
+        if pkg_text is .Some(pjt) {
+            pkg_type = vaeljs.npm.parse_package_type(pjt)
+        }
+        if pkg_type != .Module && !vaeljs.swc.looks_like_esm_syntax(clean) {
+            return .Some((blob_path.clone(), cas_wrap_cjs_as_esm(blob_path, clean)))
+        }
+    }
+    .Some((blob_path, clean))
+}
+
+/// Loads and prepares a dynamically imported module file for JS-side
+/// evaluation: JSON becomes a default-export facade, TypeScript is stripped,
+/// `.cjs` and non-ESM-looking sources are wrapped as CJS facades.
+priv fn dyn_load_module_file(canon: str) -> Option<str> needs { std.sys.Fs } {
+    if canon.ends_with(".json") {
+        let raw_json = cas_read_text(canon.clone())
+        let .Some(text0) = raw_json else {
+            return .None
+        }
+        let clean_json = vaeljs.module_policy.strip_utf8_bom(text0)
+        let json_lit = vaeljs.swc.js_string_literal(clean_json)
+        return .Some("export default JSON.parse($json_lit);\n")
+    }
+    let raw_opt = cas_read_text(canon.clone())
+    let .Some(raw) = raw_opt else {
+        return .None
+    }
+    let clean = cas_strip_bom_and_shebang(raw)
+    if canon.ends_with(".cjs") {
+        return .Some(cas_wrap_cjs_as_esm(canon.clone(), clean))
+    }
+    if canon.ends_with(".ts") || canon.ends_with(".mts") {
+        let stripped = vaeljs.swc.strip_typescript(canon.clone(), clean) catch {
+            vaeljs.swc.StripError { .. } => return .None,
+        }
+        return .Some(stripped)
+    }
+    if canon.ends_with(".mjs") {
+        return .Some(clean)
+    }
+    if !vaeljs.swc.looks_like_esm_syntax(clean) {
+        return .Some(cas_wrap_cjs_as_esm(canon.clone(), clean))
+    }
+    .Some(clean)
+}
+
+/// Attempts to materialize a dynamic import as an `esm-source` payload:
+/// `npm:` specifiers resolve through the warm CAS, path/`file://` specifiers
+/// load from disk. Returns `(json, false)` on success, `(message, true)` on
+/// a permission/IO failure, and `("", false)` when not applicable.
+priv fn dyn_esm_source_json(
+    perms: vaeljs.module_policy.Permissions,
+    packages_root: str,
+    manifest_dir: str,
+    referrer: str,
+    specifier: str,
+) -> (str, bool) needs { std.sys.Fs } {
+    if specifier.starts_with("npm:") {
+        let from_dir = cas_dirname_of(file_url_to_path(referrer))
+        let cas_opt = load_npm_cas_module_with_root(perms.clone(), packages_root, from_dir, manifest_dir, specifier)
+        if cas_opt is .Some(cas_pair) {
+            let blob_path = cas_pair.0
+            let cas_src = cas_pair.1
+            if check_perm(perms, "read", blob_path) is .Some(msg) {
+                return (msg, true)
+            }
+            let out_json = "{\"kind\":\"esm-source\",\"cacheKey\":${vaeljs.swc.js_string_literal(blob_path.clone())},\"spec\":${vaeljs.swc.js_string_literal(specifier.clone())},\"url\":${vaeljs.swc.js_string_literal(specifier.clone())},\"source\":${vaeljs.swc.js_string_literal(cas_src)}}"
+            return (out_json, false)
+        }
+        return ("", false)
+    }
+    if vaeljs.module_policy.is_path_specifier(specifier) || specifier.starts_with("file://") {
+        let resolved = resolve_dyn_import_path(referrer, specifier)
+        if vaeljs.module_policy.is_json_path(resolved) {
+            return ("", false)
+        }
+        if check_perm(perms, "read", resolved) is .Some(msg) {
+            return (msg, true)
+        }
+        let src_opt = dyn_load_module_file(resolved.clone())
+        let .Some(mod_src) = src_opt else {
+            return ("I/O error reading module file", true)
+        }
+        let spec_out = path_to_file_url(resolved)
+        let out_json = "{\"kind\":\"esm-source\",\"cacheKey\":${vaeljs.swc.js_string_literal(resolved.clone())},\"spec\":${vaeljs.swc.js_string_literal(spec_out.clone())},\"url\":${vaeljs.swc.js_string_literal(spec_out.clone())},\"source\":${vaeljs.swc.js_string_literal(mod_src)}}"
+        return (out_json, false)
+    }
+    ("", false)
+}
+
+/// Routes ext host ops 48..52 (raw read/write, sha256 of joined chunks,
+/// and zstd decompress/compress) out of the `@c_fn` dispatcher.
+/// Blood 0.0.19 refuses a `@c_fn` dispatcher that calls several
+/// multi-capability helpers directly (`inconsistent instance input`),
+/// so the dispatcher delegates to this single helper instead.
+/// Returns 0 on success or -1 after setting an error on `info`.
+priv fn dispatch_ext_host_ops(op_id: u64, slot_cfg: HostSlotConfig, info: vaeljs.v8.CallInfo) -> i32 needs { vaeljs.v8.Native, HostOps, std.sys.Fs } {
+    try {
+        let perms = slot_cfg.perms
+        if op_id == 48 {
+            let a1 = info.arg(1u32)?
+            defer a1.close()
+            let p = a1.as_str()?
+            let canon_p = canonicalize_path(p.clone())
+            if check_perm(perms, "read", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
+            let bytes = std.sys.Fs.read(canon_p) catch {
+                std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }
+            }
+            let r = info.new_uint8_array(bytes.view_of())?
+            defer r.close()
+            info.set_return(r)
+            0i32
+        } else if op_id == 49 {
+            let a1 = info.arg(1u32)?
+            defer a1.close()
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            let p = a1.as_str()?
+            let canon_p = canonicalize_write_path(p.clone())
+            if check_perm(perms, "write", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
+            let raw = a2.as_bytes()?
+            let append = if info.argc() >= 4u32 {
+                let a3 = info.arg(3u32)?
+                defer a3.close()
+                a3.as_bool()?
+            } else {
+                false
+            }
+            let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+            let fd = std.sys.Fs.open(canon_p, how) catch {
+                std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+            }
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, raw.view_of()) catch {
+                std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+            }
+            0i32
+        } else if op_id == 50 {
+            let a1 = info.arg(1u32)?
+            defer a1.close()
+            let buf = host_join_chunks(a1)?
+            let digest = std.crypto.sha256(buf.view_of())
+            let dbytes = std.bytes.Bytes.with_capacity(32u64)
+            for di in 0..32u64 {
+                dbytes.push_byte(digest[di])
+            }
+            let r = info.new_uint8_array(dbytes.view_of())?
+            defer r.close()
+            info.set_return(r)
+            0i32
+        } else if op_id == 51 {
+            return host_op_zstd_decompress(info)
+        } else if op_id == 52 {
+            return host_op_zstd_compress(info)
+        } else {
+            info.set_error("unknown ext host op")
+            -1i32
+        }
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
+/// Concatenates a JS array of byte chunks (each within the 64 KiB host
+/// bridge cap) into one contiguous buffer.
+priv fn host_join_chunks(a1: vaeljs.v8.Value) -> std.bytes.Bytes needs { vaeljs.v8.Native } fails { vaeljs.v8.Error } {
+    let nchunks = a1.array_len()?
+    if nchunks > 131072u64 {
+        fail vaeljs.v8.Error.InvalidArgument { detail: "too many chunks" }
+    }
+    let buf = std.bytes.Bytes.with_capacity(65536u64)
+    for ci in 0..nchunks {
+        let chunk = a1.get_index(ci.to_u32())?
+        defer chunk.close()
+        let raw = chunk.as_bytes()?
+        if buf.len() + raw.view_of().len() > 134217728u64 {
+            fail vaeljs.v8.Error.InvalidArgument { detail: "joined chunks exceed 128 MiB" }
+        }
+        buf.push_bytes(raw.view_of())
+    }
+    buf
+}
+
+priv fn host_op_zstd_decompress(info: vaeljs.v8.CallInfo) -> i32 needs { vaeljs.v8.Native, HostOps } {
+    let a1 = info.arg(1u32) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer a1.close()
+    let buf = host_join_chunks(a1) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    let max_cap: u64 = 134217728u64
+    if info.argc() >= 3u32 {
+        let a2 = info.arg(2u32) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        defer a2.close()
+        let cap_val = a2.as_f64() catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        let .Some(parsed_cap) = parse_u64_nonneg(cap_val) else {
+            info.set_error("invalid maxOutputLength")
+            return -1i32
+        }
+        if parsed_cap > 0u64 && parsed_cap < max_cap {
+            max_cap = parsed_cap
+        }
+    }
+    let frame_size = HostOps.zstd_frame_size(buf.view_of())
+    if frame_size == -3i64 {
+        info.set_error("zstd decompress failed")
+        return -1i32
+    }
+    let cap: u64 = if frame_size >= 0i64 { frame_size.to_u64() } else if buf.len() > 16769024u64 { max_cap } else { buf.len() * 8u64 + 65536u64 }
+    if cap == 0u64 {
+        cap = 65536u64
+    }
+    if cap > 134217728u64 {
+        info.set_error("zstd decompress failed")
+        return -1i32
+    }
+    if cap > max_cap {
+        cap = max_cap
+    }
+    let dst = std.bytes.Bytes.zeroed(cap)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let rc = HostOps.zstd_decompress(buf.view_of(), mut dst.slice_mut(0, cap), mut out_len)
+    if rc != 0i32 {
+        info.set_error("zstd decompress failed")
+        return -1i32
+    }
+    let r = info.new_uint8_array(dst.view_of()[0..out_len.to_u64()]) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer r.close()
+    info.set_return(r)
+    0i32
+}
+
+priv fn host_op_zstd_compress(info: vaeljs.v8.CallInfo) -> i32 needs { vaeljs.v8.Native, HostOps } {
+    let a1 = info.arg(1u32) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer a1.close()
+    let buf = host_join_chunks(a1) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    let bound = HostOps.zstd_bound(std.ffi.CSize.from_u64(buf.len()))
+    if bound == 0u64 {
+        info.set_error("zstd unavailable")
+        return -1i32
+    }
+    if bound > 134217728u64 {
+        info.set_error("zstd compress failed")
+        return -1i32
+    }
+    let dst = std.bytes.Bytes.zeroed(bound)
+    let out_len = std.ffi.CSize.from_u64(0u64)
+    let rc = HostOps.zstd_compress(buf.view_of(), mut dst.slice_mut(0, bound), mut out_len)
+    if rc != 0i32 {
+        info.set_error("zstd compress failed")
+        return -1i32
+    }
+    let r = info.new_uint8_array(dst.view_of()[0..out_len.to_u64()]) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    defer r.close()
+    info.set_return(r)
+    0i32
 }
 
 priv fn install_host_ops(
