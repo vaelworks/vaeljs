@@ -2179,9 +2179,9 @@ dependencies = [
 
 [[package]]
 name = "neotales-age"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2dacff6169b83be8652c43436099cd30acce33aa1997cdb264f323da3fbf59d7"
+checksum = "0783d58077bad5b0e6f81a4f8f853cfb262fe65753c82a2ed97a3bdbf0d6b6ba"
 dependencies = [
  "aes",
  "base64 0.23.1",
@@ -2195,7 +2195,7 @@ dependencies = [
  "hmac",
  "hpke",
  "md-5",
- "neotales-x509",
+ "neotales-x509 0.2.0",
  "p256",
  "rsa",
  "scrypt",
@@ -2390,7 +2390,7 @@ dependencies = [
  "hmac",
  "ml-dsa",
  "ml-kem",
- "neotales-x509",
+ "neotales-x509 0.1.0",
  "p256",
  "p384",
  "p521",
@@ -2420,6 +2420,17 @@ dependencies = [
  "rsa",
  "sha2",
  "subtle",
+ "zeroize",
+]
+
+[[package]]
+name = "neotales-x509"
+version = "0.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "611248c29bffb793237a7f6e7152c16788c5b756570ae65070ac2433d83bc991"
+dependencies = [
+ "blowfish",
+ "sha2",
  "zeroize",
 ]
 
