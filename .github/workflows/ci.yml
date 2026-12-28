@@ -455,7 +455,7 @@ jobs:
           cache-key-prefix: linux-v8
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -608,7 +608,7 @@ jobs:
           cache-key-prefix: linux-v8
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -676,7 +676,7 @@ jobs:
           cache-key-prefix: linux-v8
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -745,7 +745,7 @@ jobs:
           cache-key-prefix: linux-v8
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -805,7 +805,7 @@ jobs:
           cache-key-prefix: linux-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -917,7 +917,7 @@ jobs:
           cache-key-prefix: linux-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -979,7 +979,7 @@ jobs:
           cache-key-prefix: linux-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1044,7 +1044,7 @@ jobs:
           cache-key-prefix: linux-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1100,7 +1100,7 @@ jobs:
           cache-key-prefix: linux-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -1518,7 +1518,7 @@ jobs:
           cache-key-prefix: win-v8
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2068,7 +2068,7 @@ jobs:
           cache-key-prefix: win-v8
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
       - name: Load MSVC developer environment (Windows)
@@ -2346,7 +2346,7 @@ jobs:
           cache-key-prefix: win-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2436,7 +2436,7 @@ jobs:
           cache-key-prefix: win-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2582,7 +2582,7 @@ jobs:
           cache-key-prefix: macos-v8
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2724,7 +2724,7 @@ jobs:
           cache-key-prefix: macos-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
@@ -2782,7 +2782,7 @@ jobs:
           cache-key-prefix: macos-lite
 
       - name: Install pinned cargo-nextest
-        uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: cargo-nextest@0.9.152
 
