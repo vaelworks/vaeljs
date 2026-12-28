@@ -6351,7 +6351,12 @@ export default { Interface, Readline, createInterface, emitKeypressEvents, curso
 """
 
 pub const MOD_NODE_ASYNC_HOOKS_JS: str = """
-import _processMod from "node:process";
+// NOTE: node:process is intentionally NOT imported eagerly here. process
+// imports this module, so an eager import back created a live cycle that
+// broke lazy loading in both orders (the second module saw an empty
+// namespace). The process object is resolved lazily (see _resolveProcessMod)
+// and node:process calls the "vael.async_hooks.wireProcess" hook when it
+// finishes evaluating, whichever module finishes second.
 
 const _ReflectApply = Reflect.apply;
 const _ObjectCreate = Object.create;
@@ -7091,30 +7096,69 @@ function _installTimerWraps() {
   wrapTimerFn("setImmediate");
 }
 
+let _processModCache = null;
+const _nextTickWrappedMarker = Symbol.for("vael.async_hooks.nextTickWrapped");
+function _resolveProcessMod() {
+  if (_processModCache !== null) return _processModCache;
+  try {
+    const _lazyLoadNs = globalThis.__vael_lazy_load_ns;
+    if (typeof _lazyLoadNs === "function") {
+      const _ns = _lazyLoadNs("node:process");
+      const _cand = _ns && _ns.default !== undefined ? _ns.default : _ns;
+      if (_cand && typeof _cand === "object" && typeof _cand.nextTick === "function") {
+        _processModCache = _cand;
+        return _cand;
+      }
+    }
+  } catch {}
+  if (globalThis.process && typeof globalThis.process.nextTick === "function") {
+    _processModCache = globalThis.process;
+    return _processModCache;
+  }
+  return null;
+}
 function _installNextTickWrap() {
   const wrapTarget = (obj) => {
     try {
       if (!obj || typeof obj !== "object" || typeof obj.nextTick !== "function") return;
       const orig = obj.nextTick;
+      if (orig[_nextTickWrappedMarker]) return;
+      const wrapped = function () {
+        const len = arguments.length;
+        const args = new Array(len);
+        for (let i = 0; i < len; i++) args[i] = arguments[i];
+        if (len > 0 && typeof args[0] === "function") {
+          args[0] = _wrapCallbackWithContext(args[0], false);
+        }
+        return _ReflectApply(orig, this, args);
+      };
+      try { _ObjectDefineProperty(wrapped, _nextTickWrappedMarker, { value: true }); } catch {}
       _ObjectDefineProperty(obj, "nextTick", {
-        value: function () {
-          const len = arguments.length;
-          const args = new Array(len);
-          for (let i = 0; i < len; i++) args[i] = arguments[i];
-          if (len > 0 && typeof args[0] === "function") {
-            args[0] = _wrapCallbackWithContext(args[0], false);
-          }
-          return _ReflectApply(orig, this, args);
-        },
+        value: wrapped,
         writable: true,
         enumerable: true,
         configurable: true,
       });
     } catch {}
   };
-  wrapTarget(_processMod);
-  if (globalThis.process && globalThis.process !== _processMod) wrapTarget(globalThis.process);
+  const _resolved = _resolveProcessMod();
+  if (_resolved) wrapTarget(_resolved);
+  if (globalThis.process && globalThis.process !== _resolved) wrapTarget(globalThis.process);
 }
+// Post-evaluation wiring hook: node:process calls this with its process
+// object when it finishes evaluating, so `process.nextTick` gets wrapped
+// even when node:async_hooks evaluated (and installed) first.
+try {
+  _ObjectDefineProperty(globalThis, Symbol.for("vael.async_hooks.wireProcess"), {
+    value: function (_proc) {
+      if (_proc && typeof _proc === "object") _processModCache = _proc;
+      _installNextTickWrap();
+    },
+    writable: true,
+    enumerable: false,
+    configurable: true,
+  });
+} catch {}
 
 let _patchedPromiseThen = null;
 function _installPromiseHooksNow() {

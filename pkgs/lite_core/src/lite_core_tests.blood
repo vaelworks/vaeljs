@@ -609,3 +609,180 @@ test "lite_core executes CommonJS with require, circular require, json, createRe
     }
 }
 
+
+test "lite_core runtime node_globals defaults off and lazy getBuiltInModule caches identity" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+        })?
+        defer rt.close()
+        let out = rt.eval_script(
+            "typeof process + ',' + typeof Buffer + ',' + typeof globalThis.global + ',' + typeof setImmediate + ',' + typeof clearImmediate",
+            "node-globals-off.js",
+        )?
+        assert(out == "undefined,undefined,undefined,undefined,undefined")
+        let same = rt.eval_script(
+            "Vael.getBuiltInModule('vael:path') === Vael.getBuiltInModule('vael:path') && Vael.getBuiltInModulesList().length > 100",
+            "lazy-builtin-identity.js",
+        )?
+        assert(same == "true")
+    }
+}
+
+test "lite_core runtime with node_globals true exposes process, Buffer, global, setImmediate, clearImmediate" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+            node_globals: true,
+        })?
+        defer rt.close()
+        let out = rt.eval_script(
+            "typeof process + ',' + typeof Buffer + ',' + (global === globalThis) + ',' + typeof setImmediate + ',' + typeof clearImmediate",
+            "node-globals-on.js",
+        )?
+        assert(out == "object,function,true,function,function")
+    }
+}
+
+test "lazy node:fs/promises named imports and getBuiltInModule expose all exports" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+        })?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { readFile, writeFile, stat, mkdir, constants } from "node:fs/promises";
+            export const out = [typeof readFile, typeof writeFile, typeof stat, typeof mkdir, typeof constants].join(",");
+            """,
+            "fs-promises.mjs",
+        )?
+        assert(ns == "{\"out\":\"function,function,function,function,object\"}")
+        let b = rt.eval_script(
+            "typeof Vael.getBuiltInModule('node:fs/promises').readFile + ',' + typeof Vael.getBuiltInModule('node:fs/promises').writeFile + ',' + typeof Vael.getBuiltInModule('node:fs/promises').constants",
+            "fs-promises-builtin.js",
+        )?
+        assert(b == "function,function,object")
+    }
+}
+
+test "lazy node:process before node:async_hooks keeps async context through nextTick wiring" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+        })?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import * as proc from "node:process";
+            import { executionAsyncId, AsyncLocalStorage } from "node:async_hooks";
+            const als = new AsyncLocalStorage();
+            export const out = [typeof proc.default.nextTick, typeof executionAsyncId, als.run("x", () => als.getStore())].join(",");
+            """,
+            "proc-first.mjs",
+        )?
+        assert(ns == "{\"out\":\"function,function,x\"}")
+    }
+}
+
+test "lazy node:async_hooks before node:process keeps async context and nextTick" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+        })?
+        defer rt.close()
+        let out = rt.eval_script(
+            "(() => { const ah = Vael.getBuiltInModule('node:async_hooks'); const p = Vael.getBuiltInModule('node:process'); const als = new ah.AsyncLocalStorage(); return [typeof ah.executionAsyncId, typeof p.nextTick, als.run('y', () => als.getStore())].join(','); })()",
+            "ah-first.js",
+        )?
+        assert(out == "function,function,y")
+    }
+}
+
+test "deferred web globals keep enumerability before first access and hide installer hooks" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+        })?
+        defer rt.close()
+        let before = rt.eval_script(
+            "Object.keys(globalThis).includes('crypto') + ',' + Object.keys(globalThis).includes('structuredClone') + ',' + Object.keys(globalThis).includes('navigator') + ',' + Object.keys(globalThis).includes('reportError') + ',' + Object.keys(globalThis).includes('__vael_web_install_deferred') + ',' + Object.keys(globalThis).includes('__vael_web_eval_deferred')",
+            "web-enum-before.js",
+        )?
+        assert(before == "true,true,true,true,false,false")
+        let after = rt.eval_script(
+            "[typeof crypto, typeof structuredClone, typeof navigator, typeof reportError, Object.getOwnPropertyDescriptor(globalThis, 'crypto').enumerable, Object.getOwnPropertyDescriptor(globalThis, 'Blob').enumerable].join(',')",
+            "web-enum-after.js",
+        )?
+        assert(after == "object,function,object,function,true,false")
+    }
+}
+
+test "vael:path SEPARATOR_PATTERN is a fresh RegExp per getBuiltInModule access" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+        })?
+        defer rt.close()
+        let s = rt.eval_script(
+            "(() => { const p = Vael.getBuiltInModule('vael:path'); const a = p.SEPARATOR_PATTERN; const b = p.SEPARATOR_PATTERN; return [a !== b, a instanceof RegExp, b instanceof RegExp].join(','); })()",
+            "sep-pattern.js",
+        )?
+        assert(s == "true,true,true")
+        let ns = rt.eval_module(
+            """
+            import { SEPARATOR_PATTERN } from "vael:path";
+            export const out = SEPARATOR_PATTERN instanceof RegExp;
+            """,
+            "sep-import.mjs",
+        )?
+        assert(ns == "{\"out\":true}")
+    }
+}
+
+test "live export let updates are visible through lazy builtins" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.with_options(RuntimeOptions {
+            permissions: vaeljs.module_policy.Permissions.allow_all(),
+            manifest: vaeljs.manifest.Manifest.empty(),
+            manifest_dir: ".",
+            local_cjs_root: "",
+        })?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { setMaxListeners, EventEmitter } from "node:events";
+            setMaxListeners(7);
+            export const out = EventEmitter.defaultMaxListeners;
+            """,
+            "live-events.mjs",
+        )?
+        assert(ns == "{\"out\":7}")
+        let d = rt.eval_script(
+            "(() => { const p = Vael.getBuiltInModule('node:process'); const before = p.debugPort; p.debugPort = 1234; return before + ',' + p.debugPort; })()",
+            "live-debugport.js",
+        )?
+        assert(d == "9229,1234")
+    }
+}

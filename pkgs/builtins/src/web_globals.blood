@@ -3256,7 +3256,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       return _httpModPromiseF;
     };
-    try { _loadHttpModuleF(); } catch {}
+    try { if (!globalThis[Symbol.for("vael.web.deferredInstalling")]) _loadHttpModuleF(); } catch {}
     let _netConnectFnF = null;
     let _netModPromiseF = null;
     const _loadNetModuleF = () => {
@@ -3278,7 +3278,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       }
       return _netModPromiseF;
     };
-    try { _loadNetModuleF(); } catch {}
+    try { if (!globalThis[Symbol.for("vael.web.deferredInstalling")]) _loadNetModuleF(); } catch {}
     const _isLoopbackFetchHost = (hostname) => {
       let h = String(hostname).toLowerCase();
       if (h.startsWith("[") && h.endsWith("]")) h = h.slice(1, -1);
@@ -5556,16 +5556,13 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         if (_reportProcessCache !== null) return;
         if (_reportProcessRetries >= 512) return;
         _reportProcessRetries += 1;
-        // Macrotask retry (not microtask): module registration may not
-        // have happened yet when the bootstrap runs, and a bounded
-        // microtask retry chain exhausts long before user modules
-        // load, leaving reportError with no synchronous process cache.
-        try {
-            if (typeof timerSetTimeout === "function") {
-                timerSetTimeout(() => _ensureReportProcess(), 1);
-                return;
-            }
-        } catch (_err) {}
+        // Microtask retry (not macrotask): module registration may not
+        // have happened yet when the bootstrap runs, but a 1ms macrotask
+        // retry chain is consumed synchronously by the timer pump during
+        // eval's microtask drain, stalling startup by ~600ms (512 retries).
+        // Exhausting these retries is harmless: later callers re-enter
+        // _ensureReportProcess, whose synchronous Vael.getBuiltInModule
+        // lookup populates the cache once the bootstrap has finished.
         try { queueMicrotask(() => _ensureReportProcess()); } catch (_err) {}
     }
     function _ensureReportProcess() {
@@ -11567,3 +11564,129 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   }
 })();
 """
+
+/// Returns the eager core slice of `BOOTSTRAP_WEB_GLOBALS_JS` (everything
+/// before the WHATWG Streams marker), with the deferred-eval hook appended
+/// so the lazy tail can be evaluated later inside this IIFE's scope.
+pub fn bootstrap_web_globals_core_js() -> str {
+    let src = BOOTSTRAP_WEB_GLOBALS_JS
+    let marker = "// === WHATWG Streams"
+    let idx = src.find(marker) catch {
+        NotFound { .. } => return src.clone(),
+    }
+    let out = std.bytes.Bytes.with_capacity(idx + 512u64)
+    out.push_str(src[0..idx])
+    out.push_str("""
+  // Deferred tail (streams/DOM/fetch/etc.) installs lazily on first access
+  // to one of its globals: parsing the full web-globals bootstrap at
+  // startup costs tens of milliseconds on QuickJS. The lazy installer
+  // (BOOTSTRAP_WEB_GLOBALS_LAZY_JS) captures this direct-eval helper into a
+  // private closure and deletes the global property immediately, keeping
+  // this IIFE's scope visible to the tail without exposing `eval`.
+  Object.defineProperty(globalThis, "__vael_web_eval_deferred", {
+    value: function (code) { return eval(code); },
+    enumerable: false, configurable: true, writable: false,
+  });
+})();
+""")
+    out.to_str() ?? src.clone()
+}
+
+/// Returns the deferred tail of `BOOTSTRAP_WEB_GLOBALS_JS` (WHATWG Streams
+/// onward, without the outer IIFE wrapper), evaluated lazily on first
+/// access to one of its globals via host op 53 (`"__web_deferred__"`) and
+/// the core part's direct-eval helper.
+pub fn bootstrap_web_globals_deferred_js() -> str {
+    let src = BOOTSTRAP_WEB_GLOBALS_JS
+    let marker = "// === WHATWG Streams"
+    let idx = src.find(marker) catch {
+        NotFound { .. } => return src[0..0].clone(),
+    }
+    let end = src.len()
+    if src.ends_with("})();\n") {
+        end = end - 6u64
+    } else if src.ends_with("})();") {
+        end = end - 5u64
+    }
+    src[idx..end].clone()
+}
+
+/// Lazy installer snippet evaluated after the core part: defines
+/// accessors for not-yet-installed deferred globals that install the
+/// deferred tail on first access, then delegate to the real properties.
+pub const BOOTSTRAP_WEB_GLOBALS_LAZY_JS: str = """
+(function () {
+  var _g = globalThis;
+  var _defineProperty = Object.defineProperty;
+  var _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var _op = _g.__vael_op;
+  var _evalDeferred = _g.__vael_web_eval_deferred;
+  var _deferredFlag = Symbol.for("vael.web.deferredInstalling");
+  try { delete _g.__vael_web_eval_deferred; } catch (e) {}
+  var _enumerable = {
+    __proto__: null,
+    crypto: true, fetch: true, Headers: true, navigator: true,
+    reportError: true, Request: true, Response: true, structuredClone: true,
+  };
+  var _names = ["AbortController", "AbortSignal", "Blob", "BroadcastChannel", "ByteLengthQueuingStrategy", "CloseEvent", "CompressionStream", "CountQueuingStrategy", "Crypto", "CryptoKey", "CustomEvent", "DOMException", "DecompressionStream", "ErrorEvent", "Event", "EventTarget", "File", "FormData", "Headers", "MessageChannel", "MessageEvent", "MessagePort", "Navigator", "ReadableByteStreamController", "ReadableStream", "ReadableStreamBYOBRequest", "ReadableStreamDefaultController", "ReadableStreamDefaultReader", "Request", "Response", "SubtleCrypto", "TransformStream", "TransformStreamDefaultController", "URLPattern", "WebSocket", "WritableStream", "WritableStreamDefaultController", "WritableStreamDefaultWriter", "crypto", "fetch", "navigator", "reportError", "structuredClone"];
+  var _installed = false;
+  var _installing = false;
+  var _hasFailure = false;
+  var _failedError = null;
+  function install() {
+    if (_installed || _installing) return;
+    if (_hasFailure) throw _failedError;
+    _installing = true;
+    try {
+      var src = _op(53, "__web_deferred__");
+      var run = function () { _evalDeferred(src); };
+      _g[_deferredFlag] = true;
+      try {
+        // `__vael_with_restored_intrinsics` is installed by the bootstrap
+        // module with a locked (non-writable, non-configurable)
+        // descriptor, so reading it here at install time is safe from
+        // guest poisoning even though it did not exist yet when this
+        // installer was bootstrapped.
+        var _wr = _g.__vael_with_restored_intrinsics;
+        if (typeof _wr === "function") _wr(run);
+        else run();
+      } finally {
+        try { delete _g[_deferredFlag]; } catch (e) {}
+      }
+      _installed = true;
+    } catch (e) {
+      _hasFailure = true;
+      _failedError = e;
+      throw e;
+    } finally {
+      _installing = false;
+    }
+  }
+  for (var i = 0; i < _names.length; i++) {
+    (function (nm) {
+      try {
+        if (_getOwnPropertyDescriptor(_g, nm)) return;
+        var _enum = _enumerable[nm] === true;
+        var _getter = function () {
+          if (_installing) return undefined;
+          install();
+          var d = _getOwnPropertyDescriptor(_g, nm);
+          if (!d) return undefined;
+          if ("value" in d) return d.value;
+          if (d.get && d.get !== _getter) return d.get.call(_g);
+          try { delete _g[nm]; } catch (e) {}
+          return undefined;
+        };
+        _defineProperty(_g, nm, {
+          configurable: true,
+          enumerable: _enum,
+          get: _getter,
+          set: function (v) {
+            _defineProperty(_g, nm, { value: v, writable: true, enumerable: _enum, configurable: true });
+          },
+        });
+      } catch (e) {}
+    })(_names[i]);
+  }
+})();
+""";
