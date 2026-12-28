@@ -212,7 +212,7 @@ neotales-sprig = "0.1.0"
 neotales-resilience = "0.1.0"
 neotales-retry = "0.1.0"
 # Pure environment and dotenv primitives used by `vael:os/env` and `vael:dotenv`.
-neotales-dotenv = "0.1.0"
+neotales-dotenv = "0.2.0"
 neotales-env = "0.1.0"
 # Layered configuration core for `vael:config` (published 0.1.1, MSRV 1.100).
 # Default features stay off: each provider is forwarded by its own
