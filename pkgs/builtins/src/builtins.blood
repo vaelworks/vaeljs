@@ -26,6 +26,51 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
 // published non-enumerable and non-writable, and `vael:test` deletes the
 // global slot immediately after reading it, so guest code cannot
 // discover, clear, or replace the tracker through `globalThis`.
+// Proxy tracker, installed eagerly for the same reason: pure JS cannot
+// detect a forwarding Proxy, so every `_isProxy` helper consults the
+// host/trackers above. Before lazy boot the tracker rode along with
+// the eagerly evaluated `vael:log` module; with lazy facades that
+// module may never load, leaving proxies created by guest code
+// untracked (and plain-object validation accepting them). This is the
+// same WeakSet wrapper `vael:log` installs, published under the
+// `__vael_is_proxy` / `__vaelConsoleIsProxy` globals the helpers read
+// first; the telemetry module's own marker is deliberately not set, so
+// it wraps this tracker again (chain) when it eventually loads.
+(() => {
+  try {
+    const _OrigProxy = globalThis.Proxy;
+    if (typeof _OrigProxy !== "function") return;
+    const _knownProxies = new WeakSet();
+    const _proxyWeakAdd = Function.prototype.call.bind(WeakSet.prototype.add);
+    const _proxyWeakHas = Function.prototype.call.bind(WeakSet.prototype.has);
+    const _proxyReflectConstruct = Reflect.construct;
+    const _origRevocable = _OrigProxy.revocable;
+    if (typeof _origRevocable === "function") {
+      Object.defineProperty(_OrigProxy, "revocable", {
+        value: function revocable(target, handler) {
+          const res = _origRevocable(target, handler);
+          if (res && res.proxy) { try { _proxyWeakAdd(_knownProxies, res.proxy); } catch {} }
+          return res;
+        },
+        writable: true, enumerable: false, configurable: true,
+      });
+    }
+    const _TrackedProxy = new _OrigProxy(_OrigProxy, {
+      construct(target, args, newTarget) {
+        const p = _proxyReflectConstruct(target, args, newTarget);
+        try { _proxyWeakAdd(_knownProxies, p); } catch {}
+        return p;
+      },
+    });
+    const _isProxyFn = function (v) {
+      if (v === null || (typeof v !== "object" && typeof v !== "function")) return false;
+      try { return _proxyWeakHas(_knownProxies, v) === true; } catch { return false; }
+    };
+    Object.defineProperty(globalThis, "__vael_is_proxy", { value: _isProxyFn, writable: true, enumerable: false, configurable: true });
+    Object.defineProperty(globalThis, "__vaelConsoleIsProxy", { value: _isProxyFn, writable: true, enumerable: false, configurable: true });
+    globalThis.Proxy = _TrackedProxy;
+  } catch {}
+})();
 (() => {
   try {
     const _sym = Symbol.for("vael.internal.rejectionTracker");
@@ -60,6 +105,83 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     const _observedSet = new _WeakSetCtor();
     const _state = { pending: _pending, handler: null, origThen: _origThen, origFinally: _origFinally, origReject: _P.reject, hooked: new _SetCtor([_P]), wrappedThen: null, wrappedFinally: null, makeReject: null, wrap: null, intrinsics: { __proto__: null, fnCall: _fnCall, reflectApply: _reflectApply, objectCreate: _objCreate, objectDefineProperty: _objDefineProperty, mapGet: _mapGet, mapSet: _mapSet, mapHas: _mapHas, mapDelete: _mapDelete, mapClear: _mapClear, mapForEach: _mapForEach, weakMapGet: _weakMapGet, weakMapSet: _weakMapSet, setHas: _setHas, setAdd: _setAdd } };
     const _isObj = (v) => v !== null && (typeof v === "object" || typeof v === "function");
+    const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const _speciesSym = Symbol.species;
+    // Species-neutralized registration, mirroring the telemetry
+    // module's `withSafeSpecies`: the engine consults
+    // `receiver.constructor[Symbol.species]` to create the derived
+    // promise for `.then`, so a guest-poisoned `Promise[Symbol.species]`
+    // or `Promise.prototype.constructor` must not hijack or break
+    // registration through the tracked `then`. Before lazy boot this
+    // neutralization rode along with the eagerly evaluated telemetry
+    // `then` patch; with lazy facades that patch may never install.
+    // Swap the species on the intrinsic, the current global Promise,
+    // and the prototype's constructor (deduped) for the synchronous
+    // registration only, restoring each own descriptor afterwards.
+    // Restores build a fresh null-prototype descriptor copying only
+    // own fields, so a polluted `Object.prototype.value` cannot turn
+    // an accessor restore into an invalid-descriptor throw. A
+    // non-extensible target rejects the swap outright (caught), which
+    // preserves the fail-closed missing-species behavior.
+    function _withSafeSpecies(fn) {
+      if (!_speciesSym || typeof _P !== "function") return fn();
+      const _targets = [];
+      const _seen = new _SetCtor();
+      const _addTarget = (candidate) => {
+        if ((typeof candidate !== "function" && typeof candidate !== "object") || candidate === null) return;
+        try {
+          if (_reflectApply(_setHas, _seen, [candidate])) return;
+          _reflectApply(_setAdd, _seen, [candidate]);
+        } catch { return; }
+        _targets[_targets.length] = candidate;
+      };
+      _addTarget(_P);
+      try { _addTarget(globalThis.Promise); } catch {}
+      try {
+        const _proto = _P.prototype;
+        if (_proto) _addTarget(_proto.constructor);
+      } catch {}
+      const _installed = [];
+      for (let _i = 0; _i < _targets.length; _i++) {
+        const _target = _targets[_i];
+        let _saved = null;
+        let _ok = false;
+        try {
+          _saved = _reflectApply(_fnCall, _getOwnPropertyDescriptor, [_target, _speciesSym]);
+          _objDefineProperty(_target, _speciesSym, { __proto__: null, value: _P, writable: true, enumerable: false, configurable: true });
+          _ok = true;
+        } catch {}
+        if (_ok) _installed[_installed.length] = [_target, _saved];
+      }
+      try {
+        return fn();
+      } finally {
+        for (let _ri = _installed.length - 1; _ri >= 0; _ri--) {
+          const _entry = _installed[_ri];
+          try {
+            const _savedDesc = _entry[1];
+            if (!_savedDesc) {
+              delete _entry[0][_speciesSym];
+            } else {
+              const _valueDesc = _reflectApply(_fnCall, _getOwnPropertyDescriptor, [_savedDesc, "value"]);
+              const _copy = _objCreate(null);
+              if (_valueDesc) {
+                _copy.value = _savedDesc.value;
+                _copy.writable = _savedDesc.writable;
+              } else {
+                _copy.get = _savedDesc.get;
+                _copy.set = _savedDesc.set;
+              }
+              _copy.enumerable = _savedDesc.enumerable;
+              _copy.configurable = _savedDesc.configurable;
+              _objDefineProperty(_entry[0], _speciesSym, _copy);
+            }
+          } catch {}
+        }
+      }
+    }
+    const _callOrigThen = (thisArg, onFulfilled, onRejected) => _withSafeSpecies(() => _reflectApply(_fnCall, _origThen, [thisArg, onFulfilled, onRejected]));
+    const _callOrigFinally = (thisArg, onFinally) => _withSafeSpecies(() => _reflectApply(_fnCall, _origFinally, [thisArg, onFinally]));
     // Wrap a promise derived from an already-tracked rejection. Unlike
     // `_wrap` (whose reason is known synchronously), a derived promise's
     // rejection reason is only known once it settles: a passthrough
@@ -75,13 +197,13 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     function _wrapDerived(_native) {
       const _w = _objCreate(_P.prototype);
       _reflectApply(_weakMapSet, _nativeOf, [_w, _native]);
-      _reflectApply(_fnCall, _origThen, [_native, undefined, (err) => {
+      _callOrigThen(_native, undefined, (err) => {
         if (_reflectApply(_weakSetHas, _observedSet, [_w]) !== true && _state.handler !== null) _reflectApply(_mapSet, _pending, [_w, err]);
-      }]);
+      });
       _objDefineProperty(_w, "then", {
         __proto__: null,
         value: function then(onFulfilled, onRejected) {
-          const _derived = _reflectApply(_fnCall, _origThen, [_native, onFulfilled, onRejected]);
+          const _derived = _callOrigThen(_native, onFulfilled, onRejected);
           _reflectApply(_weakSetAdd, _observedSet, [this]);
           _reflectApply(_mapDelete, _pending, [_w]);
           if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
@@ -102,7 +224,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
           value: function fin(onFinally) {
             _reflectApply(_weakSetAdd, _observedSet, [this]);
             _reflectApply(_mapDelete, _pending, [_w]);
-            const _derived = _reflectApply(_fnCall, _origFinally, [_native, onFinally]);
+            const _derived = _callOrigFinally(_native, onFinally);
             if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
             return _derived;
           },
@@ -118,7 +240,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       _objDefineProperty(_w, "then", {
         __proto__: null,
         value: function then(onFulfilled, onRejected) {
-          const _derived = _reflectApply(_fnCall, _origThen, [_native, onFulfilled, onRejected]);
+          const _derived = _callOrigThen(_native, onFulfilled, onRejected);
           _reflectApply(_mapDelete, _pending, [_w]);
           if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
           return _derived;
@@ -137,7 +259,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
           __proto__: null,
           value: function fin(onFinally) {
             _reflectApply(_mapDelete, _pending, [_w]);
-            const _derived = _reflectApply(_fnCall, _origFinally, [_native, onFinally]);
+            const _derived = _callOrigFinally(_native, onFinally);
             if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
             return _derived;
           },
@@ -151,7 +273,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       const _nativeThis = _isObj(this) ? (_reflectApply(_weakMapGet, _nativeOf, [this]) || this) : this;
       const _isTracked = _isObj(this) && _reflectApply(_weakMapGet, _nativeOf, [this]) !== undefined;
       if (_isTracked) _reflectApply(_weakSetAdd, _observedSet, [this]);
-      const _derived = _reflectApply(_fnCall, _origThen, [_nativeThis, onFulfilled, onRejected]);
+      const _derived = _callOrigThen(_nativeThis, onFulfilled, onRejected);
       if (_isTracked) {
         _reflectApply(_mapDelete, _pending, [this]);
         if (_state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
@@ -160,7 +282,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     }
     function _makeReject(_prev) {
       return function reject(reason) {
-        const _p = _reflectApply(_fnCall, _prev, [this, reason]);
+        const _p = _withSafeSpecies(() => _reflectApply(_fnCall, _prev, [this, reason]));
         if (_state.handler !== null && _isObj(_p)) return _wrap(_p, reason);
         return _p;
       };
@@ -187,7 +309,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
         const _isTracked = _isObj(this) && _reflectApply(_weakMapGet, _nativeOf, [this]) !== undefined;
         if (_isTracked) _reflectApply(_weakSetAdd, _observedSet, [this]);
         if (_isTracked) _reflectApply(_mapDelete, _pending, [this]);
-        const _derived = _reflectApply(_fnCall, _origFinally, [_nativeThis, onFinally]);
+        const _derived = _callOrigFinally(_nativeThis, onFinally);
         if (_isTracked && _state.handler !== null && _isObj(_derived)) return _wrapDerived(_derived);
         return _derived;
       }
