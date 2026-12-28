@@ -36,6 +36,7 @@
 #include <sys/stat.h>
 #else
 #include <arpa/inet.h>
+#include <dirent.h>
 #include <ifaddrs.h>
 #include <net/if.h>
 #include <netdb.h>
@@ -612,6 +613,171 @@ int32_t vael_os_chmod(
         return -1;
     }
     return 0;
+#endif
+}
+
+/* Compact stat: "<kind>,<size>,<mode>,<ino>,<dev>,<mtime_ms>" with kind
+ * F (regular file), D (directory), L (symlink), or O (other). Returns 0 on
+ * success, -1 on error, or VAEL_ERR_BUF_TOO_SMALL (-2) with *out_len set to
+ * the needed size. Follows symbolic links, matching Node's fs.statSync. */
+int32_t vael_os_stat_compact(
+    const uint8_t *path,
+    size_t path_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0;
+    if (!path || path_len == 0 || path_len > VAEL_MAX_PATH_LEN ||
+        memchr(path, '\0', path_len) != NULL || !out_buf || out_cap == 0) {
+        return -1;
+    }
+    char cpath[VAEL_MAX_PATH_LEN + 1];
+    memcpy(cpath, path, path_len);
+    cpath[path_len] = '\0';
+
+#ifdef _WIN32
+    struct _stat64 st;
+    if (_stat64(cpath, &st) != 0) {
+        return -1;
+    }
+    int64_t mtime_ms = (int64_t)st.st_mtime * 1000LL;
+    uint64_t fsize = st.st_size < 0 ? 0 : (uint64_t)st.st_size;
+    uint64_t fino = (uint64_t)st.st_ino;
+    uint64_t fdev = (uint64_t)st.st_dev;
+    uint32_t fmode = (uint32_t)st.st_mode;
+#else
+    struct stat st;
+    if (stat(cpath, &st) != 0) {
+        return -1;
+    }
+#if defined(__linux__)
+    int64_t mtime_ms = (int64_t)st.st_mtim.tv_sec * 1000LL + (int64_t)(st.st_mtim.tv_nsec / 1000000);
+#elif defined(__APPLE__)
+    int64_t mtime_ms = (int64_t)st.st_mtimespec.tv_sec * 1000LL + (int64_t)(st.st_mtimespec.tv_nsec / 1000000);
+#else
+    int64_t mtime_ms = (int64_t)st.st_mtime * 1000LL;
+#endif
+    uint64_t fsize = st.st_size < 0 ? 0 : (uint64_t)st.st_size;
+    uint64_t fino = (uint64_t)st.st_ino;
+    uint64_t fdev = (uint64_t)st.st_dev;
+    uint32_t fmode = (uint32_t)st.st_mode;
+#endif
+
+    char kind = 'O';
+    if (S_ISREG(fmode)) {
+        kind = 'F';
+    } else if (S_ISDIR(fmode)) {
+        kind = 'D';
+#ifdef S_ISLNK
+    } else if (S_ISLNK(fmode)) {
+        kind = 'L';
+#endif
+    }
+
+    char tmp[128];
+    int n = snprintf(
+        tmp,
+        sizeof(tmp),
+        "%c,%" PRIu64 ",%" PRIu32 ",%" PRIu64 ",%" PRIu64 ",%" PRId64,
+        kind,
+        fsize,
+        fmode,
+        fino,
+        fdev,
+        mtime_ms
+    );
+    if (n < 0) {
+        return -1;
+    }
+    if ((size_t)n >= out_cap) {
+        if (out_len) *out_len = (size_t)n;
+        return VAEL_ERR_BUF_TOO_SMALL;
+    }
+    memcpy(out_buf, tmp, (size_t)n);
+    if (out_len) *out_len = (size_t)n;
+    return 0;
+}
+
+/* Fast readdir: writes "N" followed by newline-separated entry names (no
+ * trailing newline, "." and ".." skipped) into the output buffer. Returns 0
+ * on success, -1 on error, -2 when the caller must fall back (an entry
+ * contains '\n', or on Windows), and -3 with *out_len set to the needed
+ * size when the output buffer is too small. */
+int32_t vael_os_readdir_fast(
+    const uint8_t *path,
+    size_t path_len,
+    uint8_t *out_buf,
+    size_t out_cap,
+    size_t *out_len
+) {
+    if (out_len) *out_len = 0;
+#ifdef _WIN32
+    (void)path;
+    (void)path_len;
+    (void)out_buf;
+    (void)out_cap;
+    return -2;
+#else
+    if (!path || path_len == 0 || path_len > VAEL_MAX_PATH_LEN ||
+        memchr(path, '\0', path_len) != NULL) {
+        return -1;
+    }
+    char cpath[VAEL_MAX_PATH_LEN + 1];
+    memcpy(cpath, path, path_len);
+    cpath[path_len] = '\0';
+
+    DIR *dir = opendir(cpath);
+    if (!dir) {
+        return -1;
+    }
+
+    size_t needed = 1;
+    int overflow = 0;
+    int bad_name = 0;
+    if (out_buf && out_cap > 0) {
+        out_buf[0] = 'N';
+    } else {
+        overflow = 1;
+    }
+
+    errno = 0;
+    struct dirent *ent;
+    while ((ent = readdir(dir)) != NULL) {
+        const char *name = ent->d_name;
+        if (strcmp(name, ".") == 0 || strcmp(name, "..") == 0) {
+            continue;
+        }
+        if (strchr(name, '\n') != NULL) {
+            bad_name = 1;
+            break;
+        }
+        size_t nl = strlen(name);
+        size_t add = (needed > 1 ? 1u : 0u) + nl;
+        if (!overflow && needed + add <= out_cap) {
+            if (needed > 1) {
+                out_buf[needed++] = '\n';
+            }
+            memcpy(out_buf + needed, name, nl);
+            needed += nl;
+        } else {
+            overflow = 1;
+            needed += add;
+        }
+    }
+    int read_err = errno;
+    closedir(dir);
+
+    if (bad_name) {
+        if (out_len) *out_len = 0;
+        return -2;
+    }
+    if (read_err != 0) {
+        if (out_len) *out_len = 0;
+        return -1;
+    }
+    if (out_len) *out_len = needed;
+    return overflow ? -3 : 0;
 #endif
 }
 
