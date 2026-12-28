@@ -73,7 +73,7 @@ cbc = { version = "0.2.1", default-features = false, features = ["block-padding"
 bcrypt = { version = "0.19.3" }
 deno_ast = { version = "0.54.0", default-features = false, features = ["type_strip"] }
 # Uses `deno_v8` 0.6.0 / `v8` 158.1.0.
-deno_core = "0.414.0"
+deno_core = "0.415.0"
 # Floor stays 0.7; keep aligned with `deno_core`'s `deno_error` pin to avoid a duplicate version.
 deno_error = "0.7"
 vaeljs-napi = { version = "=0.0.0-alpha.28", path = "vaeljs-napi" }
