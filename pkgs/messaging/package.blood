@@ -2,9 +2,9 @@
 /// and subject/queue/key validation) built over `neotales.nats` and `neotales.amqp`.
 Package {
     name: "vaeljs.messaging"
-    caps: []
+    caps: [.Fs]
     deps: [
-        Dep { name: "neotales.nats", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/nats" } }
-        Dep { name: "neotales.amqp", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/amqp" } }
+        Dep { name: "neotales.nats", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/nats" }, caps: [.Fs] }
+        Dep { name: "neotales.amqp", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/amqp" }, caps: [.Fs] }
     ]
 }

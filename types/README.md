@@ -83,7 +83,7 @@ To build the generator binary from this repo with the pinned Blood
 toolchain instead of using an installed `vjs`:
 
 ```bash
-export BLOOD=/home/dev/.blood/toolchains/v0.0.19/blood
+export BLOOD=/home/dev/.blood/toolchains/v0.0.26/blood
 "$BLOOD" build pkgs/vjs_lite -o /tmp/vjs-lite
 /tmp/vjs-lite types --out types/
 ```

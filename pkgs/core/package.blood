@@ -38,13 +38,13 @@ Package {
         Dep { name: "vaeljs.std", caps: [.Clock, .Random] }
         Dep { name: "vaeljs.sqlite", caps: [.Clock, .Fs, .Stdio] }
         Dep { name: "vaeljs.dbapi" }
-        Dep { name: "vaeljs.messaging" }
+        Dep { name: "vaeljs.messaging", caps: [.Fs] }
         Dep { name: "vaeljs.npm", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "vaeljs.ecosystem", caps: [.Env, .Random] }
         Dep { name: "vaeljs.server", allow_ffi: true, caps: [.Clock, .Net, .Scheduler] }
         Dep { name: "vaeljs.napi", allow_ffi: true }
         Dep { name: "vaeljs.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/exec" }, caps: [.Process] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/exec" }, caps: [.Process] }
     ]
 }

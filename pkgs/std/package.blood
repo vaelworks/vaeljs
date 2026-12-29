@@ -1,6 +1,6 @@
 /// `vaeljs.std`: VaelJS standard library facade backed by upstream Blood packages
 /// (`semver`, `regex`, `csv`, `toml`, `yaml`, `lz4`, `brotli`) and
-/// `github:neotales/blood@v0.0.3` (`neotales.uuid`, `neotales.dotenv`,
+/// `github:neotales/blood@v0.0.5` (`neotales.uuid`, `neotales.dotenv`,
 /// `neotales.crypto`). Compression beyond
 /// `lz4`/`brotli` (`deflate`/`inflate`/`gzip`/`crc32`) uses the Blood standard
 /// library (`std.compress.deflate`, `std.compress.gzip`, `std.hash`).
@@ -15,8 +15,8 @@ Package {
         Dep { name: "yaml", source: .Blood }
         Dep { name: "lz4", source: .Blood }
         Dep { name: "brotli", source: .Blood }
-        Dep { name: "neotales.uuid", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/uuid" }, caps: [.Clock, .Random] }
-        Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/dotenv" } }
-        Dep { name: "neotales.crypto", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.3", path: "lib/crypto" } }
+        Dep { name: "neotales.uuid", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/uuid" }, caps: [.Clock, .Random] }
+        Dep { name: "neotales.dotenv", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/dotenv" } }
+        Dep { name: "neotales.crypto", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/crypto" } }
     ]
 }
