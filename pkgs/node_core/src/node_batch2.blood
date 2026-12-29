@@ -7824,6 +7824,31 @@ function _registerConfinedCjsFile(filename) {
   } catch {}
 }
 
+function _execEsmInCjs(filename, dirname, source, localRequire, cjsProcess, cjsBuffer, mod, preTransformed) {
+  const esmTransform = globalThis[Symbol.for("__vael_cjs_esm_transform__")];
+  if (typeof esmTransform !== "function") throw null;
+  const transformed = preTransformed !== undefined ? preTransformed : esmTransform(source, filename, dirname);
+  const ns = Object.create(null);
+  _ObjectDefineProperty(ns, Symbol.toStringTag, { value: "Module" });
+  const esmDefault = (m) => {
+    if (m && (m.__esModule || m[Symbol.toStringTag] === "Module")) return m.default;
+    return m;
+  };
+  const esmStar = (m) => {
+    if (m && m[Symbol.toStringTag] === "Module") return m;
+    const out = Object.create(null);
+    _ObjectDefineProperty(out, Symbol.toStringTag, { value: "Module" });
+    if (m && (typeof m === "object" || typeof m === "function")) {
+      for (const k of Object.keys(m)) out[k] = m[k];
+    }
+    out.default = m;
+    return out;
+  };
+  if (mod) mod.exports = ns;
+  new _Function("process", "Buffer", "global", "__ns", "__cjsReq", "__esmDefault", "__esmStar", transformed + "\\n//# sourceURL=" + filename)(cjsProcess, cjsBuffer, globalThis, ns, localRequire, esmDefault, esmStar);
+  return ns;
+}
+
 function _modCjsExec(filename, dirname, source) {
   if (_ObjectHasOwn.call(_realCache, filename)) return _realCache[filename].exports;
   _registerConfinedCjsFile(filename);
@@ -7834,12 +7859,46 @@ function _modCjsExec(filename, dirname, source) {
   const cjsProcess = _modGetBuiltin("node:process");
   const cjsBufMod = _modGetBuiltin("node:buffer");
   const cjsBuffer = (cjsBufMod && cjsBufMod.Buffer) || undefined;
+  if (_strEndsWith.call(filename, ".mjs")) {
+    try {
+      const ns = _execEsmInCjs(filename, dirname, source, localRequire, cjsProcess, cjsBuffer, mod);
+      mod.exports = ns;
+      mod.loaded = true;
+      return mod.exports;
+    } catch (e) {
+      delete _realCache[filename];
+      throw e;
+    }
+  }
   try {
     new _Function(
-      "exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "global",
-      source + "\\n//# sourceURL=" + filename
-    ).call(mod.exports, mod.exports, localRequire, mod, filename, dirname, cjsProcess, cjsBuffer, globalThis);
+      "process", "Buffer", "global",
+      "return function(exports, require, module, __filename, __dirname) {\\n" + source + "\\n//# sourceURL=" + filename + "\\n}"
+    )(cjsProcess, cjsBuffer, globalThis).call(mod.exports, mod.exports, localRequire, mod, filename, dirname);
   } catch (e) {
+    const msg = e && e.message ? String(e.message) : String(e || "");
+    const lowerMsg = msg.toLowerCase();
+    const isSyntax = (e instanceof SyntaxError) || (e && e.name === "SyntaxError");
+    const mentionsEsm = lowerMsg.indexOf("import") !== -1 || lowerMsg.indexOf("export") !== -1;
+    const isUnexpectedToken = lowerMsg.indexOf("unexpected ") !== -1;
+    if (isSyntax && (mentionsEsm || isUnexpectedToken || lowerMsg.indexOf("unsupported keyword") !== -1)) {
+      const esmTransform = globalThis[Symbol.for("__vael_cjs_esm_transform__")];
+      let transformed = source;
+      if (typeof esmTransform === "function") {
+        try { transformed = esmTransform(source, filename, dirname); } catch { transformed = source; }
+      }
+      if (transformed !== source) {
+        try {
+          const ns = _execEsmInCjs(filename, dirname, source, localRequire, cjsProcess, cjsBuffer, mod, transformed);
+          mod.exports = ns;
+          mod.loaded = true;
+          return mod.exports;
+        } catch (esmErr) {
+          delete _realCache[filename];
+          throw esmErr === null || esmErr === undefined ? e : esmErr;
+        }
+      }
+    }
     delete _realCache[filename];
     throw e;
   }
@@ -7849,7 +7908,10 @@ function _modCjsExec(filename, dirname, source) {
 
 function _modResolveRaw(fromPath, spec, resolveOnly) {
   try {
-    return _JSONParse(_modRawOp(46, String(fromPath || ""), String(spec), resolveOnly));
+    let specStr = String(spec);
+    if (specStr === ".") specStr = "./";
+    else if (specStr === "..") specStr = "../";
+    return _JSONParse(_modRawOp(46, String(fromPath || ""), specStr, resolveOnly));
   } catch (e) {
     if (e && typeof e === "object" && !e.code) {
       try { e.code = "MODULE_NOT_FOUND"; } catch {}
@@ -7903,6 +7965,146 @@ function _makeOpRequire(fname) {
   return req;
 }
 
+function _findNodeModulesCallerPath() {
+  let stk;
+  try {
+    const _hadPrep = _ObjectHasOwn.call(Error, "prepareStackTrace");
+    const _prevPrep = Error.prepareStackTrace;
+    try {
+      if (_hadPrep) delete Error.prepareStackTrace;
+      else Error.prepareStackTrace = undefined;
+      stk = new Error().stack;
+    } finally {
+      if (_hadPrep) Error.prepareStackTrace = _prevPrep;
+      else delete Error.prepareStackTrace;
+    }
+  } catch {
+    return null;
+  }
+  if (typeof stk !== "string" || stk.length === 0) return null;
+  // V8 prepends an "Error" header line to new Error().stack, QuickJS omits
+  // it, so the caller frame is not at a fixed line index. Iterate from
+  // line 0, skipping empty lines and any leading non-frame header line (a
+  // trimmed line that does not start with "at "), then skip the first two
+  // stack frames (_findNodeModulesCallerPath and createRequire) and take
+  // the third — the immediate caller of createRequire.
+  let callerLine = null;
+  let lineStart = 0;
+  let framesSeen = 0;
+  for (let i = 0; i <= stk.length; i++) {
+    if (i === stk.length || _cjsStrCharCodeAt(stk, i) === 10) {
+      let trimStart = lineStart;
+      let trimEnd = i;
+      while (trimStart < trimEnd) {
+        const c = _cjsStrCharCodeAt(stk, trimStart);
+        if (c !== 32 && c !== 9 && c !== 13) break;
+        trimStart++;
+      }
+      while (trimEnd > trimStart) {
+        const c = _cjsStrCharCodeAt(stk, trimEnd - 1);
+        if (c !== 32 && c !== 9 && c !== 13) break;
+        trimEnd--;
+      }
+      if (trimStart < trimEnd) {
+        const isFrame =
+          trimEnd - trimStart >= 3 &&
+          _cjsStrCharCodeAt(stk, trimStart) === 97 &&
+          _cjsStrCharCodeAt(stk, trimStart + 1) === 116 &&
+          _cjsStrCharCodeAt(stk, trimStart + 2) === 32;
+        if (isFrame) {
+          framesSeen++;
+          if (framesSeen === 3) {
+            callerLine = _strSlice.call(stk, lineStart, i);
+            break;
+          }
+        }
+      }
+      lineStart = i + 1;
+    }
+  }
+  if (callerLine === null) return null;
+  let start = 0;
+  let end = callerLine.length;
+  while (start < end) {
+    const c = _cjsStrCharCodeAt(callerLine, start);
+    if (c !== 32 && c !== 9 && c !== 13) break;
+    start++;
+  }
+  while (end > start) {
+    const c = _cjsStrCharCodeAt(callerLine, end - 1);
+    if (c !== 32 && c !== 9 && c !== 13) break;
+    end--;
+  }
+  let loc = _strSlice.call(callerLine, start, end);
+  if (loc.length === 0) return null;
+  const openParen = _cjsStrIndexOf(loc, "(");
+  const closeParen = _strLastIndexOf.call(loc, ")");
+  if (openParen !== -1 && closeParen === loc.length - 1 && closeParen > openParen) {
+    loc = _strSlice.call(loc, openParen + 1, closeParen);
+  } else if (_strStartsWith.call(loc, "at ")) {
+    loc = _strSlice.call(loc, 3);
+  }
+  start = 0;
+  end = loc.length;
+  while (start < end) {
+    const c = _cjsStrCharCodeAt(loc, start);
+    if (c !== 32 && c !== 9 && c !== 13) break;
+    start++;
+  }
+  while (end > start) {
+    const c = _cjsStrCharCodeAt(loc, end - 1);
+    if (c !== 32 && c !== 9 && c !== 13) break;
+    end--;
+  }
+  if (start !== 0 || end !== loc.length) loc = _strSlice.call(loc, start, end);
+  if (loc.length === 0) return null;
+  if (!_strStartsWith.call(loc, "/") && !_strStartsWith.call(loc, "file://")) {
+    const atPos = _strLastIndexOf.call(loc, "@");
+    if (atPos !== -1 && atPos + 1 < loc.length) {
+      const afterAt = _strSlice.call(loc, atPos + 1);
+      if (_strStartsWith.call(afterAt, "/") || _strStartsWith.call(afterAt, "file://") || (_cjsStrCharCodeAt(afterAt, 1) === 58)) loc = afterAt;
+    }
+  }
+  for (let n = 0; n < 2; n++) {
+    const colon = _strLastIndexOf.call(loc, ":");
+    if (colon <= 0 || colon === loc.length - 1) break;
+    let allDigits = true;
+    for (let i = colon + 1; i < loc.length; i++) {
+      const c = _cjsStrCharCodeAt(loc, i);
+      if (c < 48 || c > 57) { allDigits = false; break; }
+    }
+    if (!allDigits) break;
+    loc = _strSlice.call(loc, 0, colon);
+  }
+  let callerPath = loc;
+  if (_strStartsWith.call(callerPath, "file://")) {
+    try {
+      callerPath = decodeURIComponent(new URL(callerPath).pathname);
+    } catch {
+      try {
+        callerPath = decodeURIComponent(_strSlice.call(callerPath, 7));
+      } catch {
+        return null;
+      }
+    }
+  }
+  return _isNodeModulesPath(callerPath) ? callerPath : null;
+}
+
+function _isNodeModulesPath(p) {
+  if (typeof p !== "string" || p.length === 0) return false;
+  const isAbs = _cjsStrCharCodeAt(p, 0) === 47 || (p.length >= 3 && _cjsStrCharCodeAt(p, 1) === 58 && (_cjsStrCharCodeAt(p, 2) === 92 || _cjsStrCharCodeAt(p, 2) === 47));
+  if (!isAbs) return false;
+  let segStart = 0;
+  for (let i = 0; i <= p.length; i++) {
+    if (i === p.length || _cjsStrCharCodeAt(p, i) === 47 || _cjsStrCharCodeAt(p, i) === 92) {
+      if (i - segStart === 2 && _cjsStrCharCodeAt(p, segStart) === 46 && _cjsStrCharCodeAt(p, segStart + 1) === 46) return false;
+      segStart = i + 1;
+    }
+  }
+  return _cjsStrIndexOf(p, "/node_modules/") !== -1 || _cjsStrIndexOf(p, "\\\\node_modules\\\\") !== -1;
+}
+
 export function createRequire(filename) {
   if (_isConfinedVmCaller()) {
     throw _err(Error, "createRequire is not supported in this context", "ERR_UNSUPPORTED");
@@ -7918,7 +8120,7 @@ export function createRequire(filename) {
     if (root && typeof root.createRequire === "function") hostFn = root.createRequire;
   }
   if (typeof hostFn === "function") return hostFn(filename);
-  if (typeof _modRawOp === "function" && _hasLocalCjsRoot) {
+  if (typeof _modRawOp === "function") {
     let fname;
     if (filename instanceof URL || (filename && typeof filename === "object" && typeof filename.href === "string" && typeof filename.protocol === "string")) {
       if (filename.protocol !== "file:") {
@@ -7937,7 +8139,11 @@ export function createRequire(filename) {
     if (fname.length > 0 && fname[fname.length - 1] === "/") {
       fname = fname + "__anchor__.js";
     }
-    return _makeOpRequire(fname);
+    if (_hasLocalCjsRoot || _isNodeModulesPath(fname)) {
+      return _makeOpRequire(fname);
+    }
+    const callerNmPath = _findNodeModulesCallerPath();
+    if (callerNmPath !== null) return _makeOpRequire(callerNmPath);
   }
   throw _err(Error, "createRequire is not supported in this context", "ERR_UNSUPPORTED");
 }

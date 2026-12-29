@@ -11574,9 +11574,96 @@ pub fn bootstrap_web_globals_core_js() -> str {
     let idx = src.find(marker) catch {
         NotFound { .. } => return src.clone(),
     }
-    let out = std.bytes.Bytes.with_capacity(idx + 512u64)
+    let out = std.bytes.Bytes.with_capacity(idx + 4096u64)
     out.push_str(src[0..idx])
     out.push_str("""
+  // Work around V8 top-level-await starvation: WebAssembly.compile /
+  // instantiate compile on a background thread and post a foreground task,
+  // but during top-level await the module evaluation returns PendingPromise
+  // after draining only microtasks and non-blocking platform tasks, before
+  // that background task runs (e.g. hash-wasm hangs). Route through the
+  // synchronous Module/Instance constructors on a microtask instead. Guarded
+  // so QuickJS/vjs-lite, where WebAssembly is undefined, stays undefined.
+  if (typeof globalThis.WebAssembly === "object" && globalThis.WebAssembly !== null) {
+    const _Wasm = globalThis.WebAssembly;
+    const _WasmModule = _Wasm.Module;
+    const _WasmInstance = _Wasm.Instance;
+    if (typeof _WasmModule === "function" && typeof _WasmInstance === "function") {
+      const _wasmCopyBytes = (src) => {
+        if (ArrayBuffer.isView(src)) {
+          return new Uint8Array(src.buffer, src.byteOffset, src.byteLength).slice();
+        }
+        if (src instanceof ArrayBuffer) {
+          return new Uint8Array(src).slice();
+        }
+        return src;
+      };
+      _Wasm.compile = function compile(bytes) {
+        let copy;
+        try { copy = _wasmCopyBytes(bytes); } catch (e) { return Promise.reject(e); }
+        return Promise.resolve().then(() => new _WasmModule(copy));
+      };
+      _Wasm.instantiate = function instantiate(target, importObject) {
+        if (target instanceof _WasmModule) {
+          return Promise.resolve().then(() => new _WasmInstance(target, importObject));
+        }
+        let copy;
+        try { copy = _wasmCopyBytes(target); } catch (e) { return Promise.reject(e); }
+        return Promise.resolve().then(() => {
+          const module = new _WasmModule(copy);
+          const instance = new _WasmInstance(module, importObject);
+          return { module, instance };
+        });
+      };
+      if (typeof _Wasm.compileStreaming === "function") {
+        _Wasm.compileStreaming = function compileStreaming(source) {
+          return Promise.resolve(source).then((r) => r.arrayBuffer()).then((b) => new _WasmModule(b));
+        };
+      }
+      if (typeof _Wasm.instantiateStreaming === "function") {
+        _Wasm.instantiateStreaming = function instantiateStreaming(source, importObject) {
+          return Promise.resolve(source).then((r) => r.arrayBuffer()).then((b) => {
+            const module = new _WasmModule(b);
+            const instance = new _WasmInstance(module, importObject);
+            return { module, instance };
+          });
+        };
+      }
+    }
+  }
+  // QuickJS provides native Error.captureStackTrace / CallSite objects but omits
+  // several V8 CallSite.prototype methods (notably isEval / getEvalOrigin used by depd).
+  // Patch only missing methods on CallSite.prototype (no-op on V8).
+  if (typeof Error.captureStackTrace === "function") {
+    try {
+      const _hadPrep = Object.prototype.hasOwnProperty.call(Error, "prepareStackTrace");
+      const _prevPrep = Error.prepareStackTrace;
+      const _probe = {};
+      let _sampleSite = null;
+      try {
+        Error.prepareStackTrace = (_, sites) => {
+          if (Array.isArray(sites) && sites.length > 0) _sampleSite = sites[0];
+          return "";
+        };
+        Error.captureStackTrace(_probe);
+        void _probe.stack;
+      } finally {
+        if (_hadPrep) Error.prepareStackTrace = _prevPrep;
+        else delete Error.prepareStackTrace;
+      }
+      if (_sampleSite && typeof _sampleSite === "object") {
+        const _csProto = Object.getPrototypeOf(_sampleSite);
+        if (_csProto && Object.isExtensible(_csProto)) {
+          if (typeof _csProto.isEval !== "function") Object.defineProperty(_csProto, "isEval", { value: function isEval() { return false; }, writable: true, configurable: true, enumerable: false });
+          if (typeof _csProto.getEvalOrigin !== "function") Object.defineProperty(_csProto, "getEvalOrigin", { value: function getEvalOrigin() { return undefined; }, writable: true, configurable: true, enumerable: false });
+          if (typeof _csProto.isToplevel !== "function") Object.defineProperty(_csProto, "isToplevel", { value: function isToplevel() { return this.getFunctionName() === null; }, writable: true, configurable: true, enumerable: false });
+          if (typeof _csProto.getTypeName !== "function") Object.defineProperty(_csProto, "getTypeName", { value: function getTypeName() { return null; }, writable: true, configurable: true, enumerable: false });
+          if (typeof _csProto.getMethodName !== "function") Object.defineProperty(_csProto, "getMethodName", { value: function getMethodName() { return null; }, writable: true, configurable: true, enumerable: false });
+          if (typeof _csProto.getThis !== "function") Object.defineProperty(_csProto, "getThis", { value: function getThis() { return undefined; }, writable: true, configurable: true, enumerable: false });
+        }
+      }
+    } catch {}
+  }
   // Deferred tail (streams/DOM/fetch/etc.) installs lazily on first access
   // to one of its globals: parsing the full web-globals bootstrap at
   // startup costs tens of milliseconds on QuickJS. The lazy installer

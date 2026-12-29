@@ -818,6 +818,70 @@ priv fn version_string_is_greater(candidate: str, current: str) -> bool {
     cv.cmp_precedence(uv) == .Greater
 }
 
+/// Normalizes one `||` branch of an npm semver range into a comma-separated
+/// form `semver.VersionReq.parse` accepts: `x`/`X` wildcards become `*`,
+/// hyphen ranges (`1.0.0 - 1.5.0`) become `>=1.0.0, <=1.5.0`, and
+/// whitespace-separated comparators (`>= 1.5.0 < 2`) have spaces after
+/// operators collapsed and are joined with `", "`.
+priv fn normalize_npm_range_branch(branch: str) -> str {
+    let trimmed = branch.trim().clone().replace("\t", " ").replace("x", "*").replace("X", "*")
+    if trimmed.is_empty() {
+        return trimmed
+    }
+    let hyphen_idx = trimmed.find(" - ") catch { NotFound { .. } => trimmed.len() }
+    if hyphen_idx < trimmed.len() {
+        let left = export_slice_owned(trimmed, 0, hyphen_idx).trim().clone()
+        let right = export_slice_owned(trimmed, hyphen_idx + 3, trimmed.len()).trim().clone()
+        let b = std.bytes.Bytes.with_capacity(left.len() + right.len() + 7)
+        b.push_str(">=")
+        b.push_str(left)
+        b.push_str(", <=")
+        b.push_str(right)
+        return b.to_str() ?? ""
+    }
+    let comparators: Vec<str> = []
+    let pending_op: Option<str> = .None
+    for raw in trimmed.split(" ") {
+        let tok = raw.trim().clone()
+        if tok.ends_with(",") && tok.len() > 1 {
+            tok = export_slice_owned(tok, 0, tok.len() - 1)
+        }
+        if tok.is_empty() || tok == "," {
+            continue
+        }
+        if tok == ">=" || tok == "<=" || tok == ">" || tok == "<" || tok == "=" || tok == "^" || tok == "~" {
+            if pending_op is .Some(prev) {
+                comparators.push(prev.clone())
+            }
+            pending_op = .Some(tok.clone())
+            continue
+        }
+        if pending_op is .Some(op) {
+            let merged_op = op.clone()
+            pending_op = .None
+            let merged_b = std.bytes.Bytes.with_capacity(merged_op.len() + tok.len())
+            merged_b.push_str(merged_op)
+            merged_b.push_str(tok)
+            comparators.push(merged_b.to_str() ?? tok.clone())
+        } else {
+            comparators.push(tok.clone())
+        }
+    }
+    if pending_op is .Some(op) {
+        comparators.push(op.clone())
+    }
+    let b = std.bytes.Bytes.with_capacity(trimmed.len() + 32)
+    let first = true
+    for comp in comparators {
+        if !first {
+            b.push_str(", ")
+        }
+        first = false
+        b.push_str(comp)
+    }
+    b.to_str() ?? trimmed
+}
+
 priv fn select_highest_with_fallbacks(keys: Vec<str>, req: str) -> (bool, Option<str>) {
     let parsed_any = false
     let best: Option<str> = .None
@@ -833,7 +897,8 @@ priv fn select_highest_with_fallbacks(keys: Vec<str>, req: str) -> (bool, Option
     for branch in req.split("||") {
         let trimmed = branch.trim().clone()
         let replaced = trimmed.replace("x", "*").replace("X", "*")
-        let candidates: Vec<str> = [trimmed, replaced]
+        let normalized = normalize_npm_range_branch(trimmed)
+        let candidates: Vec<str> = [trimmed, replaced, normalized]
         for cand in candidates {
             if cand.is_empty() {
                 continue
@@ -868,7 +933,8 @@ priv fn select_highest_with_fallbacks(keys: Vec<str>, req: str) -> (bool, Option
 /// When `version_req` is `.None`, `""`, `"*"`, or `"latest"`, picks `dist-tags.latest`.
 /// A dist-tag name picks its tagged version; an exact version key wins next; otherwise
 /// the highest version matching the semver requirement is selected, with simple `||`
-/// branch and `x`/`X`-wildcard normalizations tried before falling back to
+/// branch, `x`/`X`-wildcard, whitespace-separated comparator-set, and hyphen-range
+/// normalizations tried before falling back to
 /// `dist-tags.latest`. Extracts `dist.tarball` (required), `dist.integrity`
 /// (optional, default `""`), and the `dependencies` name/range pairs.
 pub fn parse_packument_version(packument_json: str, version_req: Option<str>) -> Option<PackumentVersion> {

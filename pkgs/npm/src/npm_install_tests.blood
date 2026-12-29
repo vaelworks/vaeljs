@@ -124,6 +124,47 @@ priv fn str_to_vec(s: str) -> Vec<u8> {
     v
 }
 
+priv fn make_pax_record(key: str, value: str) -> Vec<u8> {
+    // PAX record: `<len> <key>=<value>` + newline, where len counts itself.
+    let digits: u64 = 1
+    let total_len: u64 = 0
+    let done = false
+    while done == false {
+        total_len = digits + 1u64 + key.len() + 1u64 + value.len() + 1u64
+        let d: u64 = 1
+        let t = total_len
+        while t >= 10u64 {
+            t = t / 10u64
+            d += 1
+        }
+        if d == digits {
+            done = true
+        } else {
+            digits = d
+        }
+    }
+    let out = str_to_vec("${total_len} ${key}=${value}")
+    out.push(10u8)
+    out
+}
+
+priv fn concat_bytes(a: [u8], b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(a.len() + b.len())
+    for i in 0..a.len() {
+        out.push(a[i])
+    }
+    for i in 0..b.len() {
+        out.push(b[i])
+    }
+    out
+}
+
+priv fn gnu_long_data(name: str) -> Vec<u8> {
+    let out = str_to_vec(name)
+    out.push(0u8)
+    out
+}
+
 priv fn build_tgz(files: [SyntheticTarFile]) -> Vec<u8> {
     let tar = build_tar(files)
     std.compress.gzip.compress(tar.view_of())
@@ -856,8 +897,8 @@ test "tarball edge cases: checksum, truncation, non-zero dir, disallowed typefla
     }
     assert(!r_dir)
 
-    // Disallowed typeflags: '3' (char), '4' (block), '6' (FIFO), 'L' (GNU longname), 'x' (PAX), 'g' (PAX global)
-    let bad_flags: Vec<u8> = ['3', '4', '6', 'L', 'x', 'g']
+    // Disallowed typeflags: '3' (char), '4' (block), '6' (FIFO), 'K' (GNU longlink target)
+    let bad_flags: Vec<u8> = ['3', '4', '6', 'K']
     for tf in bad_flags {
         let t = build_tar([
             SyntheticTarFile {
@@ -945,7 +986,9 @@ test "tarball edge cases: checksum, truncation, non-zero dir, disallowed typefla
         assert(!r_bp)
     }
 
-    // Embedded NUL byte in tar header name field (non-zero byte after NUL)
+    // Non-zero trailing bytes after the first NUL in a header name field are
+    // padding after the C string terminator: `"package/a.js\0x"` truncates
+    // cleanly at the first NUL and extracts as `"a.js"`.
     let nul_hdr = build_ustar_header("package/a.js", "", 1u64, '0')
     nul_hdr[12] = 0u8
     nul_hdr[13] = 'x'
@@ -960,11 +1003,120 @@ test "tarball edge cases: checksum, truncation, non-zero dir, disallowed typefla
     nul_tar.push('a')
     for _ in 0..511 { nul_tar.push(0u8) }
     for _ in 0..1024 { nul_tar.push(0u8) }
-    let r_nul = try { let _ = extract_tar(nul_tar.view_of())?; true } catch {
+    let nul_entries = extract_tar(nul_tar.view_of())?
+    assert(nul_entries.len() == 1)
+    assert(nul_entries[0].path == "a.js")
+    assert(nul_entries[0].data.len() == 1 && nul_entries[0].data[0] == 'a')
+}
+
+test "extract_tar supports PAX x/g and GNU L headers with sanitized overrides" {
+    // (a) Benign PAX metadata is ignored and the header path is used.
+    let mtime_rec = make_pax_record("mtime", "1700000000")
+    let lib_rec = make_pax_record("LIBARCHIVE.creationtime", "1700000000.0")
+    let benign_pax = concat_bytes(mtime_rec.view_of(), lib_rec.view_of())
+    let benign_tar = build_tar([
+        SyntheticTarFile { path: "package/pax-header", prefix: "", typeflag: 'x', size_override: .None, data: benign_pax },
+        SyntheticTarFile { path: "package/benign.js", prefix: "", typeflag: '0', size_override: .None, data: str_to_vec("benign") },
+    ])
+    let benign_entries = extract_tar(benign_tar.view_of())?
+    assert(benign_entries.len() == 1)
+    assert(benign_entries[0].path == "benign.js")
+    assert(benign_entries[0].data.len() == 6 && benign_entries[0].data[0] == 'b')
+
+    // (a) PAX `path=` overrides the (possibly truncated) header name.
+    let path_rec = make_pax_record("path", "package/real.js")
+    let override_tar = build_tar([
+        SyntheticTarFile { path: "package/pax-header", prefix: "", typeflag: 'x', size_override: .None, data: path_rec },
+        SyntheticTarFile { path: "package/truncated.js", prefix: "", typeflag: '0', size_override: .None, data: str_to_vec("real") },
+    ])
+    let override_entries = extract_tar(override_tar.view_of())?
+    assert(override_entries.len() == 1)
+    assert(override_entries[0].path == "real.js")
+    assert(override_entries[0].data.len() == 4 && override_entries[0].data[0] == 'r')
+
+    // (a) PAX `path=` also applies under strip-first extraction.
+    let sf_rec = make_pax_record("path", "topdir/real.js")
+    let sf_tar = build_tar([
+        SyntheticTarFile { path: "pax", prefix: "", typeflag: 'x', size_override: .None, data: sf_rec },
+        SyntheticTarFile { path: "truncated.js", prefix: "", typeflag: '0', size_override: .None, data: str_to_vec("real") },
+    ])
+    let sf_entries = extract_tar_strip_first(sf_tar.view_of())?
+    assert(sf_entries.len() == 1 && sf_entries[0].path == "real.js")
+
+    // (a) PAX `size=` overrides a placeholder (0) header size. Built manually
+    // because build_tar only writes payloads when no size override is set.
+    let size_rec = make_pax_record("size", "5")
+    let size_tar: Vec<u8> = []
+    let size_x_hdr = build_ustar_header("package/pax", "", size_rec.len(), 'x')
+    for i in 0..size_x_hdr.len() { size_tar.push(size_x_hdr[i]) }
+    for i in 0..size_rec.len() { size_tar.push(size_rec[i]) }
+    let size_rem = size_rec.len() % 512
+    if size_rem != 0 {
+        let pad = 512 - size_rem
+        for _ in 0..pad { size_tar.push(0u8) }
+    }
+    let size_f_hdr = build_ustar_header("package/sized.js", "", 0u64, '0')
+    for i in 0..512 { size_tar.push(size_f_hdr[i]) }
+    let sized_data = str_to_vec("sized")
+    for i in 0..sized_data.len() { size_tar.push(sized_data[i]) }
+    for _ in 0..507 { size_tar.push(0u8) }
+    for _ in 0..1024 { size_tar.push(0u8) }
+    let size_entries = extract_tar(size_tar.view_of())?
+    assert(size_entries.len() == 1 && size_entries[0].path == "sized.js")
+    assert(size_entries[0].data.len() == 5 && size_entries[0].data[0] == 's' && size_entries[0].data[4] == 'd')
+
+    // (b) PAX `path=` traversal is still rejected in both modes.
+    let evil_rec = make_pax_record("path", "../evil.js")
+    let evil_tar = build_tar([
+        SyntheticTarFile { path: "package/pax-header", prefix: "", typeflag: 'x', size_override: .None, data: evil_rec },
+        SyntheticTarFile { path: "package/ok.js", prefix: "", typeflag: '0', size_override: .None, data: str_to_vec("evil") },
+    ])
+    let r_evil = try { let _ = extract_tar(evil_tar.view_of())?; true } catch {
         NpmError.UnsafePath { .. } => false,
         _ => ?,
     }
-    assert(!r_nul)
+    assert(!r_evil)
+    let r_evil_sf = try { let _ = extract_tar_strip_first(evil_tar.view_of())?; true } catch {
+        NpmError.UnsafePath { .. } => false,
+        _ => ?,
+    }
+    assert(!r_evil_sf)
+
+    // (c) PAX global header `g` is skipped cleanly in both modes.
+    let global_tar = build_tar([
+        SyntheticTarFile { path: "package/pax-global", prefix: "", typeflag: 'g', size_override: .None, data: str_to_vec("global metadata") },
+        SyntheticTarFile { path: "package/after.js", prefix: "", typeflag: '0', size_override: .None, data: str_to_vec("after") },
+    ])
+    let global_entries = extract_tar(global_tar.view_of())?
+    assert(global_entries.len() == 1 && global_entries[0].path == "after.js")
+    let global_sf_entries = extract_tar_strip_first(global_tar.view_of())?
+    assert(global_sf_entries.len() == 1 && global_sf_entries[0].path == "after.js")
+
+    // (d) GNU LongLink `L` supplies the next entry's (long) path.
+    let long_tar = build_tar([
+        SyntheticTarFile { path: "././@LongLink", prefix: "", typeflag: 'L', size_override: .None, data: gnu_long_data("package/deep/nested/long-name.js") },
+        SyntheticTarFile { path: "package/truncated.js", prefix: "", typeflag: '0', size_override: .None, data: str_to_vec("long") },
+    ])
+    let long_entries = extract_tar(long_tar.view_of())?
+    assert(long_entries.len() == 1 && long_entries[0].path == "deep/nested/long-name.js")
+    let long_sf_entries = extract_tar_strip_first(long_tar.view_of())?
+    assert(long_sf_entries.len() == 1 && long_sf_entries[0].path == "deep/nested/long-name.js")
+
+    // (d) GNU LongLink traversal is still rejected in both modes.
+    let gnu_evil_tar = build_tar([
+        SyntheticTarFile { path: "././@LongLink", prefix: "", typeflag: 'L', size_override: .None, data: gnu_long_data("../evil.js") },
+        SyntheticTarFile { path: "package/ok.js", prefix: "", typeflag: '0', size_override: .None, data: str_to_vec("evil") },
+    ])
+    let r_gnu_evil = try { let _ = extract_tar(gnu_evil_tar.view_of())?; true } catch {
+        NpmError.UnsafePath { .. } => false,
+        _ => ?,
+    }
+    assert(!r_gnu_evil)
+    let r_gnu_evil_sf = try { let _ = extract_tar_strip_first(gnu_evil_tar.view_of())?; true } catch {
+        NpmError.UnsafePath { .. } => false,
+        _ => ?,
+    }
+    assert(!r_gnu_evil_sf)
 }
 
 test "integrity edge cases and weak sha1 rejected by extract_tarball_to_cas" {

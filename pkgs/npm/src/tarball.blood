@@ -161,17 +161,13 @@ priv fn verify_tar_header_checksum(header: [u8]) fails { NpmError } {
 }
 
 priv fn extract_tar_cstring(field: [u8]) -> str fails { NpmError } {
+    // Fixed-width USTAR string fields are NUL-terminated C strings: stop at
+    // the first NUL byte and ignore any (possibly non-zero) trailer padding.
     let end: u64 = field.len()
-    let saw_nul = false
     for i in 0..field.len() {
-        let b = field[i]
-        if !saw_nul {
-            if b == 0u8 {
-                end = i
-                saw_nul = true
-            }
-        } else if b != 0u8 {
-            fail NpmError.UnsafePath { path: "", reason: "embedded NUL byte in tar path field" }
+        if field[i] == 0u8 {
+            end = i
+            break
         }
     }
     if end == 0 {
@@ -370,6 +366,9 @@ priv fn extract_tar_impl(tar_bytes: [u8], strip_first: bool) -> Vec<TarEntry> fa
     let entry_count: u64 = 0
     let offset: u64 = 0
     let saw_eof = false
+    let pax_next_path: Option<str> = .None
+    let pax_next_size: Option<u64> = .None
+    let gnu_long_path: Option<str> = .None
 
     while offset < tar_bytes.len() {
         let header = tar_bytes[offset..(offset + 512)]
@@ -403,11 +402,11 @@ priv fn extract_tar_impl(tar_bytes: [u8], strip_first: bool) -> Vec<TarEntry> fa
         let size = parse_tar_octal(header[124..136], "size")?
         let typeflag = header[156]
 
-        if strip_first && typeflag == 'x' {
-            fail NpmError.UnsupportedEntryType { path: raw_path.clone(), typeflag }
-        }
-        let is_pax = strip_first && typeflag == 'g'
-        if is_pax {
+        if typeflag == 'g' {
+            // PAX global header: skip its padded payload (no per-file effect).
+            if size > MAX_TARBALL_FILE_BYTES {
+                fail NpmError.SizeLimitExceeded { reason: "PAX global header exceeds file size limit" }
+            }
             offset += 512
             let pax_padded_size = ((size + 511) / 512) * 512
             if tar_bytes.len() - offset < pax_padded_size {
@@ -417,11 +416,149 @@ priv fn extract_tar_impl(tar_bytes: [u8], strip_first: bool) -> Vec<TarEntry> fa
             continue
         }
 
+        if typeflag == 'x' {
+            // PAX per-file extended header: parse `<len> <key>=<value>` records
+            // (the length includes the digits, space, and trailing newline).
+            // Only `path` and `size` override the next entry; other benign
+            // metadata (`mtime`, `atime`, `LIBARCHIVE.*`, ...) is ignored.
+            if size > 65536u64 {
+                fail NpmError.SizeLimitExceeded { reason: "PAX extended header exceeds 64 KiB metadata limit" }
+            }
+            offset += 512
+            let pax_padded_size = ((size + 511) / 512) * 512
+            if tar_bytes.len() - offset < pax_padded_size {
+                fail NpmError.InvalidTarball { reason: "truncated tar entry payload" }
+            }
+            let payload_b = std.bytes.Bytes.with_capacity(size)
+            if size > 0 {
+                payload_b.push_bytes(tar_bytes[offset..(offset + size)])
+            }
+            let payload = payload_b.to_str() catch {
+                _ => fail NpmError.InvalidTarball { reason: "PAX extended header is not valid UTF-8" },
+            }
+            let pos: u64 = 0
+            while pos < payload.len() {
+                let space_idx: u64 = payload.len()
+                for i in pos..payload.len() {
+                    if payload.byte(i) == ' ' {
+                        space_idx = i
+                        break
+                    }
+                }
+                if space_idx >= payload.len() || space_idx == pos {
+                    fail NpmError.InvalidTarball { reason: "malformed PAX extended header record" }
+                }
+                let rec_len: u64 = 0
+                for i in pos..space_idx {
+                    let b = payload.byte(i)
+                    if b < '0' || b > '9' {
+                        fail NpmError.InvalidTarball { reason: "malformed PAX record length" }
+                    }
+                    let digit = (b - '0').to_u64()
+                    if rec_len > (18_446_744_073_709_551_615u64 - digit) / 10u64 {
+                        fail NpmError.SizeLimitExceeded { reason: "PAX record length overflow" }
+                    }
+                    rec_len = rec_len * 10u64 + digit
+                }
+                if rec_len == 0 || rec_len > payload.len() - pos {
+                    fail NpmError.InvalidTarball { reason: "malformed PAX record length" }
+                }
+                let rec_end = pos + rec_len
+                if payload.byte(rec_end - 1) != 10u8 {
+                    fail NpmError.InvalidTarball { reason: "malformed PAX record terminator" }
+                }
+                let content_start = space_idx + 1
+                let content_end = rec_end - 1
+                if content_end < content_start {
+                    fail NpmError.InvalidTarball { reason: "malformed PAX record" }
+                }
+                let eq_idx: u64 = content_end
+                for i in content_start..content_end {
+                    if payload.byte(i) == '=' {
+                        eq_idx = i
+                        break
+                    }
+                }
+                if eq_idx < content_end {
+                    let key_b = std.bytes.Bytes.with_capacity(eq_idx - content_start)
+                    key_b.push_str(payload[content_start..eq_idx])
+                    let key = key_b.to_str() ?? ""
+                    let value_b = std.bytes.Bytes.with_capacity(content_end - eq_idx - 1)
+                    value_b.push_str(payload[(eq_idx + 1)..content_end])
+                    let value = value_b.to_str() ?? ""
+                    if key == "path" {
+                        pax_next_path = .Some(value)
+                    } else if key == "size" {
+                        if value.is_empty() {
+                            fail NpmError.InvalidTarball { reason: "empty PAX size value" }
+                        }
+                        let parsed: u64 = 0
+                        for i in 0..value.len() {
+                            let b = value.byte(i)
+                            if b < '0' || b > '9' {
+                                fail NpmError.InvalidTarball { reason: "invalid PAX size value" }
+                            }
+                            let digit = (b - '0').to_u64()
+                            if parsed > (18_446_744_073_709_551_615u64 - digit) / 10u64 {
+                                fail NpmError.SizeLimitExceeded { reason: "PAX size overflow" }
+                            }
+                            parsed = parsed * 10u64 + digit
+                        }
+                        pax_next_size = .Some(parsed)
+                    }
+                }
+                pos = rec_end
+            }
+            offset += pax_padded_size
+            continue
+        }
+
+        if typeflag == 'L' {
+            // GNU LongLink: payload is the next entry's full path, NUL-terminated.
+            if size > 65536u64 {
+                fail NpmError.SizeLimitExceeded { reason: "GNU longlink path exceeds 64 KiB limit" }
+            }
+            offset += 512
+            let long_padded_size = ((size + 511) / 512) * 512
+            if tar_bytes.len() - offset < long_padded_size {
+                fail NpmError.InvalidTarball { reason: "truncated tar entry payload" }
+            }
+            let end: u64 = size
+            while end > 0 && tar_bytes[offset + end - 1] == 0u8 {
+                end -= 1
+            }
+            let long_b = std.bytes.Bytes.with_capacity(end)
+            if end > 0 {
+                long_b.push_bytes(tar_bytes[offset..(offset + end)])
+            }
+            let long_name = long_b.to_str() catch {
+                _ => fail NpmError.UnsafePath { path: "", reason: "GNU longlink path is not valid UTF-8" },
+            }
+            gnu_long_path = .Some(long_name)
+            offset += long_padded_size
+            continue
+        }
+
         let is_file = typeflag == '0' || typeflag == 0u8
         let is_dir = typeflag == '5'
         if !is_file && !is_dir {
             fail NpmError.UnsupportedEntryType { path: raw_path, typeflag }
         }
+
+        // Apply pending PAX/GNU overrides (PAX path wins over GNU longlink).
+        // The overridden path still passes through sanitization below.
+        if gnu_long_path is .Some(gp) {
+            raw_path = gp
+        }
+        if pax_next_path is .Some(pp) {
+            raw_path = pp
+        }
+        if pax_next_size is .Some(ps) {
+            size = ps
+        }
+        pax_next_path = .None
+        pax_next_size = .None
+        gnu_long_path = .None
 
         if size > MAX_TARBALL_FILE_BYTES {
             fail NpmError.SizeLimitExceeded { reason: "tar entry `$raw_path` exceeds 16 MiB file size limit" }
@@ -491,18 +628,19 @@ priv fn extract_tar_impl(tar_bytes: [u8], strip_first: bool) -> Vec<TarEntry> fa
 /// rejects path traversal/absolute paths/backslashes/control characters/NULs,
 /// strips leading `package/` (and `./package/`), rejects duplicate file paths
 /// and file-vs-directory collisions, and enforces per-file (16 MiB), total
-/// (64 MiB), and entry count (8192) caps.
+/// (64 MiB), and entry count (8192) caps. PAX extended/global headers (`x`/`g`)
+/// and GNU longlink names (`L`) are supported, with any overridden path or
+/// size still subject to the same sanitization and caps.
 pub fn extract_tar(tar_bytes: [u8]) -> Vec<TarEntry> fails { NpmError } {
     extract_tar_impl(tar_bytes, false)?
 }
 
 /// Parses a USTAR tar archive (e.g. a GitHub codeload tarball) and returns all
 /// extracted regular file entries, applying the same security checks and caps
-/// as [[extract_tar]] except that PAX global header entries (typeflag `g`)
-/// are skipped cleanly, PAX per-file extended headers (typeflag `x`) fail
-/// closed with `UnsupportedEntryType`, and the first path component of
-/// every entry is stripped (entries that are just the top-level directory
-/// itself are skipped).
+/// as [[extract_tar]] except that the first path component of every entry is
+/// stripped (entries that are just the top-level directory itself are
+/// skipped). PAX global/extended headers (`g`/`x`) and GNU longlink names
+/// (`L`) are supported here as well, with overridden paths still sanitized.
 pub fn extract_tar_strip_first(tar_bytes: [u8]) -> Vec<TarEntry> fails { NpmError } {
     extract_tar_impl(tar_bytes, true)?
 }
