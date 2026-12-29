@@ -1,0 +1,1360 @@
+#!/usr/bin/env vjs
+// Install VaelJS editor integrations (VaelJS — runs on vjs and vjs-lite).
+//
+// Mirrors install.sh, install.ps1, and install.vsh: same CLI, same safety
+// guarantees, same 14-editor coverage. Never assumes the current working
+// directory: sources are resolved relative to this script.
+
+import * as fs from "node:fs";
+import * as path from "node:path";
+import * as os from "node:os";
+import * as cp from "node:child_process";
+import * as process from "node:process";
+import { fileURLToPath } from "node:url";
+
+const ALL_EDITORS: string[] = [
+  "bat",
+  "emacs",
+  "fresh",
+  "helix",
+  "jetbrains",
+  "nano",
+  "neovim",
+  "openidea",
+  "ttt",
+  "vi",
+  "vim",
+  "visual-studio",
+  "vscode",
+  "zed",
+];
+
+const USAGE = `Usage: install.vts [--editor <name[,name...]>] [<name>...] [options]
+
+Install VaelJS editor integrations for one or more editors.
+
+Editors (exact lowercase names):
+  bat emacs fresh helix jetbrains nano neovim openidea ttt vi vim visual-studio vscode zed
+  all            target all 14 editors
+
+Options:
+  --editor <name>   editor to install/uninstall; repeatable and
+                    comma-separated (also --editor=<name>, and bare
+                    positional <name> arguments are accepted)
+  --list            list the supported editors and their resolved
+                    target paths, then exit without modifying anything
+  --dry-run         print every action without modifying anything
+  --uninstall       remove installed files/dirs and managed config blocks
+  --force           overwrite existing non-managed files/dirs if needed
+                    (also passed to \`code --install-extension\`)
+  --help, -h        show this help and exit
+
+Examples:
+  vjs --allow-all ./editors/install.vts --editor all
+  vjs-lite ./editors/install.vts --editor all
+  vjs --allow-all ./editors/install.vts --editor nano,vi --editor helix
+  vjs --allow-all ./editors/install.vts nano vim
+  vjs --allow-all ./editors/install.vts --list
+  vjs --allow-all ./editors/install.vts --dry-run --editor all
+  vjs --allow-all ./editors/install.vts --uninstall --editor nano
+
+With \`vjs\` pass --allow-all (e.g. \`vjs --allow-all ./editors/install.vts ...\`);
+with \`vjs-lite\` no --allow-all is needed (\`vjs-lite ./editors/install.vts ...\`).
+`;
+
+// Reading an env var can throw on runtimes where env permission was not
+// granted (e.g. bare `vjs editors/install.vts`); treat that as unset so
+// --help/--list still work and path resolution reports a clean error.
+function envGet(key: string): string | undefined {
+  try {
+    return process.env[key];
+  } catch {
+    return undefined;
+  }
+}
+
+// Platform detection.
+const IS_WINDOWS: boolean =
+  os.platform() === "win32" || envGet("OS") === "Windows_NT";
+const IS_MACOS: boolean = !IS_WINDOWS && os.platform() === "darwin";
+
+// Source directory: resolved relative to this script, never the CWD.
+// NOTE: import.meta.dirname/filename are undefined on vjs-lite, while
+// import.meta.url is a file:// string, so derive the dir from the URL
+// (falling back to argv[1]).
+const SRC_DIR: string = resolveSrcDir();
+
+function resolveSrcDir(): string {
+  try {
+    const url: string = import.meta.url;
+    if (typeof url === "string" && url.startsWith("file:")) {
+      return path.dirname(fileURLToPath(url));
+    }
+  } catch {
+    // fall through to argv[1]
+  }
+  const argv = procArgv();
+  if (argv[1]) {
+    return path.dirname(path.resolve(argv[1]));
+  }
+  const envArgv = argvFromEnv();
+  if (envArgv !== null && envArgv.length >= 2) {
+    return path.dirname(path.resolve(envArgv[1]));
+  }
+  return process.cwd();
+}
+
+// Some vjs-lite builds only deliver the script argv through the
+// VAEL_ARGV_JSON environment variable (injected by the supervisor when it
+// relaunches the engine); read it as a fallback when process.argv carries
+// no script entry. Accepts both a bare array and {argv:[...],execArgv:[...]}.
+function argvFromEnv(): string[] | null {
+  const raw = envGet("VAEL_ARGV_JSON");
+  if (!raw) {
+    return null;
+  }
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (Array.isArray(parsed)) {
+      return parsed.map((entry) => String(entry));
+    }
+    if (
+      parsed !== null &&
+      typeof parsed === "object" &&
+      Array.isArray((parsed as { argv?: unknown }).argv)
+    ) {
+      return (parsed as { argv: unknown[] }).argv.map((entry) => String(entry));
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
+
+// process.argv itself can be undefined when argv permission is withheld
+// (bare `vjs` without --allow-all); treat that as "no arguments".
+function procArgv(): string[] {
+  try {
+    const argv: unknown = process.argv;
+    return Array.isArray(argv) ? argv.map((entry) => String(entry)) : [];
+  } catch {
+    return [];
+  }
+}
+
+function scriptArgs(): string[] {
+  const argv = procArgv();
+  if (argv.length >= 2) {
+    return argv.slice(2);
+  }
+  const envArgv = argvFromEnv();
+  if (envArgv !== null && envArgv.length >= 2) {
+    return envArgv.slice(2);
+  }
+  return [];
+}
+
+let dryRun = false;
+let uninstall = false;
+let force = false;
+let listOnly = false;
+let help = false;
+const selected: string[] = [];
+
+// Resolved in resolvePaths() after --help handling.
+let HOME_DIR = "";
+let CONFIG_DIR = "";
+let DATA_DIR = "";
+
+function resolvePaths(): void {
+  if (IS_WINDOWS) {
+    HOME_DIR = envGet("USERPROFILE") || envGet("HOME") || "";
+    CONFIG_DIR = envGet("XDG_CONFIG_HOME")
+      ? envGet("XDG_CONFIG_HOME")!
+      : path.join(envGet("APPDATA") || path.join(HOME_DIR, "AppData", "Roaming"));
+    DATA_DIR = envGet("XDG_DATA_HOME")
+      ? envGet("XDG_DATA_HOME")!
+      : path.join(envGet("LOCALAPPDATA") || path.join(HOME_DIR, "AppData", "Local"));
+  } else {
+    HOME_DIR = envGet("HOME") || envGet("USERPROFILE") || "";
+    CONFIG_DIR = envGet("XDG_CONFIG_HOME") || path.join(HOME_DIR, ".config");
+    DATA_DIR = envGet("XDG_DATA_HOME") || path.join(HOME_DIR, ".local", "share");
+  }
+  if (!HOME_DIR) {
+    try {
+      HOME_DIR = os.homedir();
+    } catch {
+      // leave empty; reported below
+    }
+  }
+  if (!HOME_DIR) {
+    process.stderr.write(
+      "error: cannot determine home directory (HOME/USERPROFILE unset)\n",
+    );
+    process.exit(2);
+  }
+}
+
+function usageError(message: string): never {
+  process.stderr.write(`error: ${message}\n`);
+  process.stderr.write(USAGE);
+  process.exit(2);
+}
+
+function fatal(message: string): never {
+  process.stderr.write(`error: ${message}\n`);
+  process.exit(1);
+}
+
+// Refuse to clobber, with a clear message, unless --force was given.
+function clobberError(message: string): never {
+  process.stderr.write(`error: ${message}\n`);
+  process.stderr.write("error: refusing to overwrite it; pass --force to overwrite\n");
+  process.exit(1);
+}
+
+function isSupportedEditor(name: string): boolean {
+  return ALL_EDITORS.includes(name);
+}
+
+function addEditor(name: string): void {
+  if (!selected.includes(name)) {
+    selected.push(name);
+  }
+}
+
+function addEditorsCsv(csv: string): void {
+  for (const rawToken of csv.split(",")) {
+    const token = rawToken.replace(/[ \t\r\n]/g, "").toLowerCase();
+    if (token.length === 0) {
+      usageError(`empty editor name in: ${csv}`);
+    }
+    if (token === "all") {
+      for (const name of ALL_EDITORS) {
+        addEditor(name);
+      }
+    } else if (isSupportedEditor(token)) {
+      addEditor(token);
+    } else {
+      usageError(
+        `unknown editor: ${token} (supported: ${ALL_EDITORS.join(" ")} all)`,
+      );
+    }
+  }
+}
+
+// --- Target path helpers ---------------------------------------------------
+
+function batConfigDir(): string {
+  return envGet("BAT_CONFIG_DIR") || path.join(CONFIG_DIR, "bat");
+}
+
+function neovimTarget(): string {
+  return IS_WINDOWS
+    ? path.join(DATA_DIR, "nvim-data", "site", "pack", "vaeljs", "start", "vaeljs.nvim")
+    : path.join(DATA_DIR, "nvim", "site", "pack", "vaeljs", "start", "vaeljs.nvim");
+}
+
+function vimTarget(): string {
+  return IS_WINDOWS
+    ? path.join(HOME_DIR, "vimfiles", "pack", "vaeljs", "start", "vaeljs-vim")
+    : path.join(HOME_DIR, ".vim", "pack", "vaeljs", "start", "vaeljs-vim");
+}
+
+function visualStudioTarget(): string {
+  return path.join(HOME_DIR, ".vs", "Extensions", "vaeljs");
+}
+
+function zedTarget(): string {
+  if (IS_WINDOWS) {
+    return path.join(DATA_DIR, "Zed", "extensions", "dev", "vaeljs");
+  }
+  if (IS_MACOS && !envGet("XDG_DATA_HOME")) {
+    return path.join(
+      HOME_DIR,
+      "Library",
+      "Application Support",
+      "Zed",
+      "extensions",
+      "dev",
+      "vaeljs",
+    );
+  }
+  return path.join(DATA_DIR, "zed", "extensions", "dev", "vaeljs");
+}
+
+function editorTargetPath(name: string): string {
+  switch (name) {
+    case "bat":
+      return path.join(batConfigDir(), "syntaxes", "VaelJS.sublime-syntax");
+    case "emacs":
+      return path.join(CONFIG_DIR, "emacs", "site-lisp", "vaeljs-mode.el");
+    case "fresh":
+      return path.join(CONFIG_DIR, "fresh", "packages", "vaeljs-fresh");
+    case "helix":
+      return path.join(CONFIG_DIR, "helix", "languages.toml");
+    case "jetbrains":
+      return path.join(CONFIG_DIR, "vaeljs-textmate-bundle");
+    case "nano":
+      return `${path.join(HOME_DIR, ".nanorc")} (syntax: ${path.join(HOME_DIR, ".nano", "vaeljs.nanorc")})`;
+    case "neovim":
+      return neovimTarget();
+    case "openidea":
+      return path.join(CONFIG_DIR, "openidea", "vaeljs");
+    case "ttt":
+      return path.join(CONFIG_DIR, "ttt", "grammars", "vaeljs.tmLanguage.json");
+    case "vi":
+      return path.join(HOME_DIR, ".exrc");
+    case "vim":
+      return vimTarget();
+    case "visual-studio":
+      return visualStudioTarget();
+    case "vscode":
+      return `${path.join(SRC_DIR, "vscode")} (via: code --install-extension vaelworks.vaeljs)`;
+    case "zed":
+      return zedTarget();
+    default:
+      return "";
+  }
+}
+
+function printList(): void {
+  for (const name of ALL_EDITORS) {
+    console.log(`${name}: ${editorTargetPath(name)}`);
+  }
+}
+
+// --- Logging / filesystem helpers ------------------------------------------
+
+function logLine(message: string): void {
+  console.log(message);
+}
+
+function dryLog(message: string): void {
+  console.log(`[dry-run] ${message}`);
+}
+
+function lstatOrNull(p: string): fs.Stats | null {
+  try {
+    return fs.lstatSync(p);
+  } catch {
+    return null;
+  }
+}
+
+// statSync follows symlinks, so a symlinked source file still counts as
+// a file. Used for sources; destinations keep lstat semantics above.
+function statOrNull(p: string): fs.Stats | null {
+  try {
+    return fs.statSync(p);
+  } catch {
+    return null;
+  }
+}
+
+// True when p is a dangling symlink: the link itself exists but its
+// target does not. Runtimes differ here (vjs-lite's lstatSync follows
+// stat and throws ENOENT for a dangling link, and its existsSync
+// returns true for one), so combine checks: a symlink whose statSync
+// (following) fails is dangling; when lstat itself fails, fall back to
+// whether the basename appears in its parent directory listing while
+// statSync still fails (distinguishing dangling from truly missing).
+function isDanglingSymlink(p: string): boolean {
+  const st = lstatOrNull(p);
+  if (st !== null) {
+    return st.isSymbolicLink() && statOrNull(p) === null;
+  }
+  if (statOrNull(p) !== null) {
+    return false;
+  }
+  try {
+    return fs.readdirSync(path.dirname(p)).includes(path.basename(p));
+  } catch {
+    return false;
+  }
+}
+
+// Unlink a path itself (never its target). unlinkSync removes a
+// symlink directly on runtimes where rmSync would stat-follow first.
+function unlinkPath(p: string): void {
+  try {
+    fs.unlinkSync(p);
+    return;
+  } catch {
+    // fall through to rmSync
+  }
+  try {
+    fs.rmSync(p, { force: true });
+  } catch {
+    // already gone
+  }
+}
+
+// Read an existing managed-block file, treating a missing file or a
+// dangling symlink (existsSync is false for those) as empty instead of
+// crashing in readFileSync with ENOENT.
+function readExistingText(file: string): string {
+  if (!fs.existsSync(file)) {
+    return "";
+  }
+  try {
+    return fs.readFileSync(file, "utf8");
+  } catch {
+    return "";
+  }
+}
+
+function ensureParentDir(filePath: string): void {
+  const dirPath = path.dirname(filePath);
+  if (dryRun) {
+    dryLog(`mkdir -p ${dirPath}`);
+  } else {
+    fs.mkdirSync(dirPath, { recursive: true });
+  }
+}
+
+// copyFile: a managed copy (inside a .vaeljs-managed dir) may overwrite
+// freely; a standalone copy must be identical or --force must be set.
+function copyFile(src: string, dest: string, managed = false): void {
+  const srcStat = statOrNull(src);
+  if (srcStat === null || !srcStat.isFile()) {
+    fatal(`source not found: ${src}`);
+  }
+  if (dryRun) {
+    dryLog(`copy ${src} -> ${dest}`);
+    return;
+  }
+  if (isDanglingSymlink(dest)) {
+    unlinkPath(dest);
+  }
+  const destStat = lstatOrNull(dest);
+  if (destStat !== null && destStat.isSymbolicLink()) {
+    // Never follow a symlink when writing: replace the link itself.
+    unlinkPath(dest);
+  } else if (destStat !== null && destStat.isDirectory()) {
+    if (force) {
+      fs.rmSync(dest, { recursive: true, force: true });
+    } else {
+      clobberError(`target is a directory: ${dest}`);
+    }
+  } else if (destStat !== null && destStat.isFile() && !managed && !force) {
+    if (fs.readFileSync(src).equals(fs.readFileSync(dest))) {
+      logLine(`already up to date: ${dest}`);
+      return;
+    }
+    clobberError(`target exists with different content: ${dest}`);
+  }
+  ensureParentDir(dest);
+  fs.copyFileSync(src, dest);
+  logLine(`copy ${src} -> ${dest}`);
+}
+
+// copyTree: recursive, never copies .git.
+function copyTree(srcDir: string, destDir: string): void {
+  const srcStat = statOrNull(srcDir);
+  if (srcStat === null || !srcStat.isDirectory()) {
+    fatal(`source directory not found: ${srcDir}`);
+  }
+  if (dryRun) {
+    dryLog(`copy directory ${srcDir} -> ${destDir} (excluding .git)`);
+    return;
+  }
+  fs.mkdirSync(destDir, { recursive: true });
+  copyTreeInto(srcDir, destDir);
+  logLine(`copy directory ${srcDir} -> ${destDir}`);
+}
+
+function copyTreeInto(srcDir: string, destDir: string): void {
+  for (const entry of fs.readdirSync(srcDir)) {
+    if (entry === ".git") {
+      continue;
+    }
+    const srcPath = path.join(srcDir, entry);
+    const destPath = path.join(destDir, entry);
+    const st = fs.lstatSync(srcPath);
+    if (st.isDirectory()) {
+      fs.mkdirSync(destPath, { recursive: true });
+      copyTreeInto(srcPath, destPath);
+    } else if (st.isSymbolicLink() && isDirectoryPath(srcPath)) {
+      // Copy the linked tree's contents in place of the link.
+      fs.mkdirSync(destPath, { recursive: true });
+      copyTreeInto(srcPath, destPath);
+    } else {
+      ensureParentDir(destPath);
+      const destStat = lstatOrNull(destPath);
+      if (destStat !== null && destStat.isSymbolicLink()) {
+        fs.rmSync(destPath, { force: true });
+      }
+      fs.copyFileSync(srcPath, destPath);
+    }
+  }
+}
+
+function isDirectoryPath(p: string): boolean {
+  try {
+    return fs.readdirSync(p).length >= 0 && (lstatOrNull(p)?.isSymbolicLink() ?? false);
+  } catch {
+    return false;
+  }
+}
+
+function checkManagedDir(target: string): void {
+  if (dryRun) {
+    return;
+  }
+  const st = lstatOrNull(target);
+  if (st !== null && st.isSymbolicLink()) {
+    if (force) {
+      fs.rmSync(target, { force: true });
+      return;
+    }
+    clobberError(`target is a symlink: ${target}`);
+  }
+  if (st !== null && !st.isDirectory()) {
+    if (force) {
+      fs.rmSync(target, { force: true });
+      return;
+    }
+    clobberError(`target exists and is not a directory: ${target}`);
+  }
+  if (
+    st !== null &&
+    st.isDirectory() &&
+    lstatOrNull(path.join(target, ".vaeljs-managed")) === null &&
+    !force
+  ) {
+    if (fs.readdirSync(target).length > 0) {
+      clobberError(
+        `target directory exists and is not managed by vaeljs (no .vaeljs-managed marker): ${target}`,
+      );
+    }
+  }
+}
+
+function writeMarker(target: string): void {
+  if (dryRun) {
+    dryLog(`write marker ${path.join(target, ".vaeljs-managed")}`);
+    return;
+  }
+  fs.mkdirSync(target, { recursive: true });
+  fs.writeFileSync(
+    path.join(target, ".vaeljs-managed"),
+    "managed by vaeljs editor installers\n",
+  );
+}
+
+function removeFileTarget(target: string): void {
+  if (dryRun) {
+    dryLog(`remove file ${target}`);
+    return;
+  }
+  const st = lstatOrNull(target);
+  if (st !== null && (st.isSymbolicLink() || st.isFile())) {
+    fs.rmSync(target, { force: true });
+    logLine(`removed: ${target}`);
+  } else if (st !== null && st.isDirectory()) {
+    process.stderr.write(`skip: ${target} is a directory (not removing)\n`);
+  } else {
+    logLine(`not installed: ${target}`);
+  }
+}
+
+function removeManagedDir(editorName: string, target: string): void {
+  if (dryRun) {
+    dryLog(`remove directory ${target}`);
+    return;
+  }
+  const st = lstatOrNull(target);
+  if (st !== null && st.isSymbolicLink()) {
+    fs.rmSync(target, { force: true });
+    logLine(`removed: ${target}`);
+    return;
+  }
+  if (st === null) {
+    logLine(`not installed: ${target}`);
+    return;
+  }
+  if (!st.isDirectory()) {
+    if (force) {
+      fs.rmSync(target, { force: true });
+      logLine(`removed: ${target}`);
+    } else {
+      process.stderr.write(
+        `skip: ${editorName} (${target} is not a managed directory; pass --force to remove)\n`,
+      );
+    }
+    return;
+  }
+  if (target === HOME_DIR || target === "/" || target === "") {
+    fatal(`refusing to remove unsafe path: ${target}`);
+  }
+  if (lstatOrNull(path.join(target, ".vaeljs-managed")) === null && !force) {
+    process.stderr.write(
+      `skip: ${editorName} (${target} has no .vaeljs-managed marker; pass --force to remove)\n`,
+    );
+    return;
+  }
+  fs.rmSync(target, { recursive: true, force: true });
+  logLine(`removed: ${target}`);
+}
+
+// --- Managed config blocks -------------------------------------------------
+// installManagedBlock replaces the block in place if the markers exist,
+// otherwise appends it (with a blank-line separator). User lines outside
+// the block are kept, so running this twice yields a byte-identical file
+// with one block.
+
+function splitLines(text: string): string[] {
+  if (text === "") {
+    return [];
+  }
+  const lines = text.split("\n");
+  if (text.endsWith("\n")) {
+    lines.pop();
+  }
+  return lines;
+}
+
+function readBodyFile(bodyFile: string): string {
+  const srcStat = statOrNull(bodyFile);
+  if (srcStat === null || !srcStat.isFile()) {
+    fatal(`source not found: ${bodyFile}`);
+  }
+  return fs.readFileSync(bodyFile, "utf8");
+}
+
+function writeFileReplacingSymlink(file: string, content: string): void {
+  const st = lstatOrNull(file);
+  if ((st !== null && st.isSymbolicLink()) || isDanglingSymlink(file)) {
+    unlinkPath(file);
+  }
+  fs.writeFileSync(file, content);
+}
+
+function installManagedBlock(
+  file: string,
+  startMarker: string,
+  endMarker: string,
+  bodyText: string,
+  bodyLabel: string,
+): void {
+  if (dryRun) {
+    dryLog(`update managed block in ${file} (from ${bodyLabel})`);
+    return;
+  }
+  ensureParentDir(file);
+  const bodyLines = splitLines(bodyText);
+  // existsSync/catch ENOENT: a dangling symlink reads as empty here and
+  // is unlinked by writeFileReplacingSymlink before writing.
+  const existing = readExistingText(file);
+  const lines = splitLines(existing);
+  const startIndex = lines.indexOf(startMarker);
+  const endAfterIndex =
+    startIndex >= 0 ? lines.indexOf(endMarker, startIndex + 1) : -1;
+  const endAnyIndex = lines.indexOf(endMarker);
+  const hasStart = startIndex >= 0;
+  const hasEnd = endAnyIndex >= 0;
+  // The end marker must come strictly after the start marker.
+  const validBlock = hasStart && endAfterIndex > startIndex;
+
+  let out: string[];
+  if (validBlock) {
+    out = [];
+    let inBlock = false;
+    let done = false;
+    for (const line of lines) {
+      if (line === startMarker) {
+        if (!done) {
+          out.push(startMarker);
+          for (const bodyLine of bodyLines) {
+            out.push(bodyLine);
+          }
+          out.push(endMarker);
+          done = true;
+        }
+        inBlock = true;
+        continue;
+      }
+      if (inBlock) {
+        if (line === endMarker) {
+          inBlock = false;
+        }
+        continue;
+      }
+      out.push(line);
+    }
+  } else if (!hasStart && !hasEnd) {
+    out = [...lines];
+    if (lines.length > 0) {
+      out.push("");
+    }
+    out.push(startMarker, ...bodyLines, endMarker);
+  } else {
+    if (!force) {
+      clobberError(
+        `managed block markers in ${file} are incomplete (found only one of start/end markers)`,
+      );
+    }
+    // --force: remove ONLY the orphaned/dangling marker line(s), never
+    // user lines. An end-only marker loses just that end line (all user
+    // lines before/after it are preserved); a dangling start marker
+    // loses just that start line. Then append a fresh block.
+    const skipEndIndex =
+      endAnyIndex >= 0 && (startIndex < 0 || endAnyIndex < startIndex)
+        ? endAnyIndex
+        : -1;
+    out = lines.filter(
+      (_line, idx) => idx !== startIndex && idx !== skipEndIndex,
+    );
+    if (out.length > 0) {
+      out.push("");
+    }
+    out.push(startMarker, ...bodyLines, endMarker);
+  }
+
+  writeFileReplacingSymlink(file, out.length > 0 ? `${out.join("\n")}\n` : "");
+  logLine(`update managed block in ${file}`);
+}
+
+// removeManagedBlock removes the block (and the blank-line separator before
+// it); user lines are preserved. Deletes the file if nothing but whitespace
+// remains.
+function removeManagedBlock(file: string, startMarker: string, endMarker: string): void {
+  if (dryRun) {
+    dryLog(`remove managed block from ${file}`);
+    return;
+  }
+  if (isDanglingSymlink(file)) {
+    // Dangling symlink: unlink the link itself, never read through it.
+    unlinkPath(file);
+    logLine(`not installed: ${file}`);
+    return;
+  }
+  const fileStat = lstatOrNull(file);
+  if (fileStat === null) {
+    logLine(`not installed: ${file}`);
+    return;
+  }
+  const lines = splitLines(readExistingText(file));
+  const startIndex = lines.indexOf(startMarker);
+  if (startIndex < 0) {
+    logLine(`no managed block in ${file}`);
+    return;
+  }
+  // The end marker must come strictly after the start marker.
+  const endAfterIndex = lines.indexOf(endMarker, startIndex + 1);
+  if (endAfterIndex < 0) {
+    if (!force) {
+      process.stderr.write(
+        `error: managed block in ${file} has a start marker with no matching end marker after it; refusing to remove it; pass --force to remove only the dangling start marker\n`,
+      );
+      process.exit(1);
+    }
+    // --force: remove ONLY the dangling start-marker line; never delete
+    // user lines after it (to EOF).
+    const forcedOut = lines.filter((_line, idx) => idx !== startIndex);
+    if (forcedOut.some((line) => line.trim().length > 0)) {
+      writeFileReplacingSymlink(file, `${forcedOut.join("\n")}\n`);
+    } else {
+      fs.rmSync(file, { force: true });
+    }
+    logLine(`remove managed block from ${file}`);
+    return;
+  }
+  ensureParentDir(file);
+  const out: string[] = [];
+  let inBlock = false;
+  let pendingBlank = false;
+  for (const line of lines) {
+    if (inBlock) {
+      if (line === endMarker) {
+        inBlock = false;
+      }
+      continue;
+    }
+    if (line === startMarker) {
+      inBlock = true;
+      pendingBlank = false;
+      continue;
+    }
+    if (pendingBlank) {
+      out.push("");
+      pendingBlank = false;
+    }
+    if (line === "") {
+      pendingBlank = true;
+      continue;
+    }
+    out.push(line);
+  }
+  if (pendingBlank) {
+    out.push("");
+  }
+
+  const hasContent = out.some((line) => line.trim().length > 0);
+  if (hasContent) {
+    writeFileReplacingSymlink(file, `${out.join("\n")}\n`);
+  } else {
+    fs.rmSync(file, { force: true });
+  }
+  logLine(`remove managed block from ${file}`);
+}
+
+// --- External commands -----------------------------------------------------
+
+// Resolve a command on PATH, honouring PATHEXT on Windows (at least
+// .exe/.cmd/.bat, e.g. pnpm.cmd / code.cmd shims). Returns the full
+// path of the first match, or null.
+function resolveCmd(name: string): string | null {
+  const pathEnv = envGet("PATH") || "";
+  let candidates: string[];
+  if (IS_WINDOWS) {
+    const pathextEnv = envGet("PATHEXT") || ".EXE;.CMD;.BAT";
+    const extensions = pathextEnv
+      .split(";")
+      .map((ext) => ext.trim().toLowerCase())
+      .filter((ext) => ext.length > 0);
+    for (const required of [".exe", ".cmd", ".bat"]) {
+      if (!extensions.includes(required)) {
+        extensions.push(required);
+      }
+    }
+    const lowerName = name.toLowerCase();
+    const alreadyHasExt = extensions.some((ext) => lowerName.endsWith(ext));
+    candidates = alreadyHasExt
+      ? [name]
+      : [name, ...extensions.map((ext) => `${name}${ext}`)];
+  } else {
+    candidates = [name];
+  }
+  for (const rawDir of pathEnv.split(path.delimiter)) {
+    const dir = rawDir === "" ? "." : rawDir;
+    for (const candidate of candidates) {
+      const candidatePath = path.join(dir, candidate);
+      const st = lstatOrNull(candidatePath);
+      if (st !== null && (st.isFile() || st.isSymbolicLink())) {
+        return candidatePath;
+      }
+    }
+  }
+  return null;
+}
+
+function hasCmd(name: string): boolean {
+  return resolveCmd(name) !== null;
+}
+
+interface RunOptions {
+  cwd?: string;
+  env?: Record<string, string>;
+  inherit?: boolean;
+}
+
+function runCommand(cmd: string, args: string[], opts: RunOptions = {}): number {
+  let spawnEnv: Record<string, string | undefined>;
+  try {
+    spawnEnv = opts.env ? { ...process.env, ...opts.env } : process.env;
+  } catch {
+    spawnEnv = { ...(opts.env ?? {}) };
+  }
+  // Spawn the resolved executable path; .cmd/.bat shims on Windows can
+  // only be launched through a shell.
+  const resolvedCmd = resolveCmd(cmd) ?? cmd;
+  const needsShell =
+    IS_WINDOWS && /\.(cmd|bat)$/i.test(resolvedCmd);
+  const res = cp.spawnSync(resolvedCmd, args, {
+    cwd: opts.cwd,
+    env: spawnEnv,
+    stdio: opts.inherit === false ? "ignore" : "inherit",
+    ...(needsShell ? { shell: true } : {}),
+  });
+  return typeof res.status === "number" ? res.status : 1;
+}
+
+function runCommandOrExit(cmd: string, args: string[], opts: RunOptions = {}): void {
+  const status = runCommand(cmd, args, opts);
+  if (status !== 0) {
+    process.exit(status);
+  }
+}
+
+function rebuildBatCache(): void {
+  const cfgDir = batConfigDir();
+  if (dryRun) {
+    dryLog(`BAT_CONFIG_DIR=${cfgDir} bat cache --build`);
+    return;
+  }
+  if (hasCmd("bat")) {
+    runCommand("bat", ["cache", "--build"], {
+      env: { BAT_CONFIG_DIR: cfgDir },
+      inherit: false,
+    });
+    logLine(`bat cache --build (BAT_CONFIG_DIR=${cfgDir})`);
+  }
+}
+
+// --- Per-editor install/uninstall ------------------------------------------
+
+function installBat(): void {
+  copyFile(
+    path.join(SRC_DIR, "bat", "VaelJS.sublime-syntax"),
+    path.join(batConfigDir(), "syntaxes", "VaelJS.sublime-syntax"),
+  );
+  rebuildBatCache();
+}
+
+function uninstallBat(): void {
+  removeFileTarget(path.join(batConfigDir(), "syntaxes", "VaelJS.sublime-syntax"));
+  rebuildBatCache();
+}
+
+function installEmacs(): void {
+  copyFile(
+    path.join(SRC_DIR, "emacs", "vaeljs-mode.el"),
+    path.join(CONFIG_DIR, "emacs", "site-lisp", "vaeljs-mode.el"),
+  );
+}
+
+function uninstallEmacs(): void {
+  removeFileTarget(path.join(CONFIG_DIR, "emacs", "site-lisp", "vaeljs-mode.el"));
+}
+
+function installFresh(): void {
+  const target = path.join(CONFIG_DIR, "fresh", "packages", "vaeljs-fresh");
+  checkManagedDir(target);
+  copyFile(path.join(SRC_DIR, "fresh", "package.json"), path.join(target, "package.json"), true);
+  copyTree(path.join(SRC_DIR, "fresh", "grammars"), path.join(target, "grammars"));
+  writeMarker(target);
+}
+
+function uninstallFresh(): void {
+  removeManagedDir("fresh", path.join(CONFIG_DIR, "fresh", "packages", "vaeljs-fresh"));
+}
+
+function installHelix(): void {
+  const bodyFile = path.join(SRC_DIR, "helix", "languages.toml");
+  installManagedBlock(
+    path.join(CONFIG_DIR, "helix", "languages.toml"),
+    "# >>> vaeljs >>>",
+    "# <<< vaeljs <<<",
+    readBodyFile(bodyFile),
+    bodyFile,
+  );
+}
+
+function uninstallHelix(): void {
+  removeManagedBlock(
+    path.join(CONFIG_DIR, "helix", "languages.toml"),
+    "# >>> vaeljs >>>",
+    "# <<< vaeljs <<<",
+  );
+}
+
+function installJetbrains(): void {
+  const target = path.join(CONFIG_DIR, "vaeljs-textmate-bundle");
+  checkManagedDir(target);
+  copyFile(path.join(SRC_DIR, "jetbrains", "package.json"), path.join(target, "package.json"), true);
+  copyFile(
+    path.join(SRC_DIR, "jetbrains", "syntaxes", "vaeljs.tmLanguage.json"),
+    path.join(target, "syntaxes", "vaeljs.tmLanguage.json"),
+    true,
+  );
+  writeMarker(target);
+}
+
+function uninstallJetbrains(): void {
+  removeManagedDir("jetbrains", path.join(CONFIG_DIR, "vaeljs-textmate-bundle"));
+}
+
+function installNano(): void {
+  copyFile(
+    path.join(SRC_DIR, "nano", "vaeljs.nanorc"),
+    path.join(HOME_DIR, ".nano", "vaeljs.nanorc"),
+  );
+  installManagedBlock(
+    path.join(HOME_DIR, ".nanorc"),
+    "# >>> vaeljs >>>",
+    "# <<< vaeljs <<<",
+    'include "~/.nano/vaeljs.nanorc"\n',
+    "nano include",
+  );
+}
+
+function uninstallNano(): void {
+  removeFileTarget(path.join(HOME_DIR, ".nano", "vaeljs.nanorc"));
+  removeManagedBlock(path.join(HOME_DIR, ".nanorc"), "# >>> vaeljs >>>", "# <<< vaeljs <<<");
+}
+
+function installNeovim(): void {
+  const target = neovimTarget();
+  checkManagedDir(target);
+  for (const sub of ["after", "ftdetect", "lua", "plugin", "syntax"]) {
+    const subSrc = path.join(SRC_DIR, "neovim", sub);
+    const subStat = lstatOrNull(subSrc);
+    if (subStat !== null && subStat.isDirectory()) {
+      copyTree(subSrc, path.join(target, sub));
+    }
+  }
+  writeMarker(target);
+}
+
+function uninstallNeovim(): void {
+  removeManagedDir("neovim", neovimTarget());
+}
+
+function installOpenidea(): void {
+  const target = path.join(CONFIG_DIR, "openidea", "vaeljs");
+  checkManagedDir(target);
+  copyFile(path.join(SRC_DIR, "openidea", "vaeljs.json"), path.join(target, "vaeljs.json"), true);
+  copyFile(
+    path.join(SRC_DIR, "openidea", "syntaxes", "vaeljs.tmLanguage.json"),
+    path.join(target, "syntaxes", "vaeljs.tmLanguage.json"),
+    true,
+  );
+  writeMarker(target);
+}
+
+function uninstallOpenidea(): void {
+  removeManagedDir("openidea", path.join(CONFIG_DIR, "openidea", "vaeljs"));
+}
+
+function installTtt(): void {
+  copyFile(
+    path.join(SRC_DIR, "ttt", "vaeljs.tmLanguage.json"),
+    path.join(CONFIG_DIR, "ttt", "grammars", "vaeljs.tmLanguage.json"),
+  );
+}
+
+function uninstallTtt(): void {
+  removeFileTarget(path.join(CONFIG_DIR, "ttt", "grammars", "vaeljs.tmLanguage.json"));
+}
+
+function installVi(): void {
+  const bodyFile = path.join(SRC_DIR, "vi", "vaeljs.exrc");
+  installManagedBlock(
+    path.join(HOME_DIR, ".exrc"),
+    '" # >>> vaeljs >>>',
+    '" # <<< vaeljs <<<',
+    readBodyFile(bodyFile),
+    bodyFile,
+  );
+}
+
+function uninstallVi(): void {
+  removeManagedBlock(path.join(HOME_DIR, ".exrc"), '" # >>> vaeljs >>>', '" # <<< vaeljs <<<');
+}
+
+function installVim(): void {
+  const target = vimTarget();
+  checkManagedDir(target);
+  copyFile(
+    path.join(SRC_DIR, "vim", "ftdetect", "vaeljs.vim"),
+    path.join(target, "ftdetect", "vaeljs.vim"),
+    true,
+  );
+  copyFile(
+    path.join(SRC_DIR, "vim", "syntax", "vaeljs.vim"),
+    path.join(target, "syntax", "vaeljs.vim"),
+    true,
+  );
+  writeMarker(target);
+}
+
+function uninstallVim(): void {
+  removeManagedDir("vim", vimTarget());
+}
+
+function installVisualStudio(): void {
+  if (!IS_WINDOWS) {
+    logLine("skip: visual-studio (Windows only)");
+    return;
+  }
+  const target = visualStudioTarget();
+  checkManagedDir(target);
+  copyFile(
+    path.join(SRC_DIR, "visual-studio", "Grammars", "vaeljs.tmLanguage.json"),
+    path.join(target, "Grammars", "vaeljs.tmLanguage.json"),
+    true,
+  );
+  copyFile(
+    path.join(SRC_DIR, "visual-studio", "Grammars", "language-configuration.json"),
+    path.join(target, "Grammars", "language-configuration.json"),
+    true,
+  );
+  writeMarker(target);
+}
+
+function uninstallVisualStudio(): void {
+  if (!IS_WINDOWS) {
+    logLine("skip: visual-studio (Windows only)");
+    return;
+  }
+  removeManagedDir("visual-studio", visualStudioTarget());
+}
+
+function installVscode(): void {
+  const vscodeDir = path.join(SRC_DIR, "vscode");
+  if (
+    !hasCmd("pnpm") ||
+    !hasCmd("code") ||
+    lstatOrNull(path.join(vscodeDir, "package.json")) === null
+  ) {
+    logLine("skip: vscode (requires pnpm and code on PATH)");
+    return;
+  }
+  if (dryRun) {
+    dryLog(`cd ${vscodeDir} && pnpm install && pnpm package`);
+    dryLog(`code --install-extension <vsix>${force ? " --force" : ""}`);
+    return;
+  }
+  runCommandOrExit("pnpm", ["install"], { cwd: vscodeDir });
+  runCommandOrExit("pnpm", ["package"], { cwd: vscodeDir });
+  let vsix = "";
+  let newestMtime = -1;
+  for (const entry of fs.readdirSync(vscodeDir)) {
+    if (!entry.endsWith(".vsix")) {
+      continue;
+    }
+    const candidate = path.join(vscodeDir, entry);
+    const st = lstatOrNull(candidate);
+    const mtime = st !== null ? st.mtimeMs : 0;
+    if (mtime >= newestMtime) {
+      newestMtime = mtime;
+      vsix = candidate;
+    }
+  }
+  if (vsix === "" || lstatOrNull(vsix) === null) {
+    fatal(`vscode package produced no .vsix in ${vscodeDir}`);
+  }
+  const codeArgs = ["--install-extension", vsix];
+  if (force) {
+    codeArgs.push("--force");
+  }
+  runCommandOrExit("code", codeArgs);
+  logLine(`copy ${vscodeDir} -> vscode extension vaelworks.vaeljs (${vsix})`);
+}
+
+function uninstallVscode(): void {
+  if (!hasCmd("code")) {
+    logLine("skip: vscode (requires code on PATH)");
+    return;
+  }
+  if (dryRun) {
+    dryLog("code --uninstall-extension vaelworks.vaeljs");
+    return;
+  }
+  runCommand("code", ["--uninstall-extension", "vaelworks.vaeljs"]);
+  logLine("removed: vscode extension vaelworks.vaeljs");
+}
+
+function installZed(): void {
+  const target = zedTarget();
+  checkManagedDir(target);
+  copyFile(path.join(SRC_DIR, "zed", "extension.toml"), path.join(target, "extension.toml"), true);
+  copyTree(path.join(SRC_DIR, "zed", "languages"), path.join(target, "languages"));
+  writeMarker(target);
+}
+
+function uninstallZed(): void {
+  removeManagedDir("zed", zedTarget());
+}
+
+function installEditor(name: string): void {
+  switch (name) {
+    case "bat":
+      installBat();
+      break;
+    case "emacs":
+      installEmacs();
+      break;
+    case "fresh":
+      installFresh();
+      break;
+    case "helix":
+      installHelix();
+      break;
+    case "jetbrains":
+      installJetbrains();
+      break;
+    case "nano":
+      installNano();
+      break;
+    case "neovim":
+      installNeovim();
+      break;
+    case "openidea":
+      installOpenidea();
+      break;
+    case "ttt":
+      installTtt();
+      break;
+    case "vi":
+      installVi();
+      break;
+    case "vim":
+      installVim();
+      break;
+    case "visual-studio":
+      installVisualStudio();
+      break;
+    case "vscode":
+      installVscode();
+      break;
+    case "zed":
+      installZed();
+      break;
+    default:
+      usageError(`unknown editor: ${name}`);
+  }
+}
+
+function uninstallEditor(name: string): void {
+  switch (name) {
+    case "bat":
+      uninstallBat();
+      break;
+    case "emacs":
+      uninstallEmacs();
+      break;
+    case "fresh":
+      uninstallFresh();
+      break;
+    case "helix":
+      uninstallHelix();
+      break;
+    case "jetbrains":
+      uninstallJetbrains();
+      break;
+    case "nano":
+      uninstallNano();
+      break;
+    case "neovim":
+      uninstallNeovim();
+      break;
+    case "openidea":
+      uninstallOpenidea();
+      break;
+    case "ttt":
+      uninstallTtt();
+      break;
+    case "vi":
+      uninstallVi();
+      break;
+    case "vim":
+      uninstallVim();
+      break;
+    case "visual-studio":
+      uninstallVisualStudio();
+      break;
+    case "vscode":
+      uninstallVscode();
+      break;
+    case "zed":
+      uninstallZed();
+      break;
+    default:
+      usageError(`unknown editor: ${name}`);
+  }
+}
+
+// --- Argument parsing ------------------------------------------------------
+
+function parseArgs(argv: string[]): void {
+  let i = 0;
+  while (i < argv.length) {
+    const arg = argv[i];
+    if (arg === "--help" || arg === "-h") {
+      help = true;
+      i += 1;
+    } else if (arg === "--list") {
+      listOnly = true;
+      i += 1;
+    } else if (arg === "--dry-run") {
+      dryRun = true;
+      i += 1;
+    } else if (arg === "--uninstall") {
+      uninstall = true;
+      i += 1;
+    } else if (arg === "--force") {
+      force = true;
+      i += 1;
+    } else if (arg === "--editor") {
+      if (i + 1 >= argv.length) {
+        usageError("--editor requires a value");
+      }
+      addEditorsCsv(argv[i + 1]);
+      i += 2;
+    } else if (arg.startsWith("--editor=")) {
+      const editorValue = arg.slice("--editor=".length);
+      if (editorValue === "") {
+        usageError("--editor requires a value");
+      }
+      addEditorsCsv(editorValue);
+      i += 1;
+    } else if (arg === "--") {
+      i += 1;
+      while (i < argv.length) {
+        addEditorsCsv(argv[i]);
+        i += 1;
+      }
+    } else if (arg.startsWith("-")) {
+      usageError(`unknown flag: ${arg}`);
+    } else {
+      addEditorsCsv(arg);
+      i += 1;
+    }
+  }
+}
+
+const initialArgs = scriptArgs();
+
+// Permission-withheld invocation: with no script args visible AND no
+// HOME/USERPROFILE readable (e.g. bare `./editors/install.vts --help`
+// or `vjs editors/install.vts --help` without --allow-all, where argv
+// and env access are both denied), we cannot even tell whether --help
+// was asked for. Say so clearly instead of the misleading
+// "cannot determine home directory" error.
+const homeMissing = !envGet("HOME") && !envGet("USERPROFILE");
+if (initialArgs.length === 0 && homeMissing) {
+  process.stderr.write(
+    "error: cannot read arguments or environment (permission withheld?)\n",
+  );
+  process.stderr.write(
+    "hint: run with full permissions: vjs --allow-all ./editors/install.vts ...\n",
+  );
+  process.stderr.write(
+    "hint: or with vjs-lite, which needs no --allow-all: vjs-lite ./editors/install.vts ...\n",
+  );
+  process.exit(2);
+}
+
+parseArgs(initialArgs);
+
+// --help is handled BEFORE resolvePaths() so it works even when
+// HOME/USERPROFILE are unset (as long as the args themselves are
+// readable, e.g. via --allow-all or VAEL_ARGV_JSON).
+if (help) {
+  process.stdout.write(USAGE);
+  process.exit(0);
+}
+
+resolvePaths();
+
+if (listOnly) {
+  printList();
+  process.exit(0);
+}
+
+if (selected.length === 0) {
+  usageError(
+    "no editor specified (use --editor <name>, a positional <name>, or --editor all)",
+  );
+}
+
+for (const editorName of selected) {
+  if (uninstall) {
+    uninstallEditor(editorName);
+  } else {
+    installEditor(editorName);
+  }
+}
