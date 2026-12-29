@@ -6,7 +6,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 
 export function createLocalMessageChannel() {
     const source = readFileSync(fileURLToPath(new URL(
-        "../../../vaeljs-node-core/src/js/channels.js", import.meta.url,
+        "./node-core-js/channels.js", import.meta.url,
     )), "utf8");
     const bindings = {
         fnCallBind: (fn) => Function.prototype.call.bind(fn),
@@ -36,7 +36,7 @@ export function createLocalMessageChannel() {
         measureWorkerValue: () => 16,
     });
     const workerSource = readFileSync(fileURLToPath(new URL(
-        "../../../vaeljs-node-core/src/js/worker_threads.js", import.meta.url,
+        "./node-core-js/worker_threads.js", import.meta.url,
     )), "utf8");
     const receiveSource = workerSource.slice(
         workerSource.indexOf("    function receiveMessageOnPort("),
