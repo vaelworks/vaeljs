@@ -1132,6 +1132,15 @@ void *vael_qjs_call_ctx(void *info_ptr) {
     return info ? (void *)info->ctx : NULL;
 }
 
+void *vael_qjs_call_new_uint8_array_ptr(void *info_ptr, uint64_t data_ptr, size_t len) {
+    VaelQjsCallInfo *info = (VaelQjsCallInfo *)info_ptr;
+    if (!info || !info->ctx) return NULL;
+    if (len > 0 && data_ptr == 0) return NULL;
+    JSValue arr = JS_NewUint8ArrayCopy(info->ctx, data_ptr ? (const uint8_t *)(uintptr_t)data_ptr : (const uint8_t *)"", len);
+    if (JS_IsException(arr)) return NULL;
+    return box_js_val(info->ctx, arr);
+}
+
 void vael_qjs_call_set_return(void *info_ptr, void *val_ptr) {
     VaelQjsCallInfo *info = (VaelQjsCallInfo *)info_ptr;
     VaelQjsVal *v = (VaelQjsVal *)val_ptr;
@@ -1282,6 +1291,45 @@ int32_t vael_qjs_val_as_str(void *val_ptr,
     return rc;
 }
 
+int32_t vael_qjs_val_bytes_ptr(void *val_ptr, uint64_t *out_ptr, size_t *out_len) {
+    VaelQjsVal *box = (VaelQjsVal *)val_ptr;
+    if (!box || !out_ptr || !out_len) return VAEL_QJS_ERR_INVALID;
+    size_t byte_offset = 0, byte_len = 0, bytes_per_elem = 0;
+    JSValue ab = JS_GetTypedArrayBuffer(box->ctx, box->val, &byte_offset, &byte_len, &bytes_per_elem);
+    if (!JS_IsException(ab)) {
+        size_t ab_size = 0;
+        uint8_t *ptr = JS_GetArrayBuffer(box->ctx, &ab_size, ab);
+        JS_FreeValue(box->ctx, ab);
+        if (!ptr) {
+            /* JS_GetArrayBuffer throws (TypeError on a detached buffer)
+               and returns NULL with the exception still pending on the
+               context: clear it so it cannot leak into the next JS call.
+               A genuinely empty buffer may also yield NULL with no
+               exception pending; that stays a valid zero-length view. */
+            if (JS_HasException(box->ctx)) {
+                JS_FreeValue(box->ctx, JS_GetException(box->ctx));
+                return VAEL_QJS_ERR_INVALID;
+            }
+            if (byte_len > 0) return VAEL_QJS_ERR_INVALID;
+        }
+        *out_ptr = (ptr && byte_len > 0) ? (uint64_t)(uintptr_t)(ptr + byte_offset) : 0;
+        *out_len = byte_len;
+        return VAEL_QJS_OK;
+    }
+    JS_FreeValue(box->ctx, JS_GetException(box->ctx));
+    size_t ab_size = 0;
+    uint8_t *ptr = JS_GetArrayBuffer(box->ctx, &ab_size, box->val);
+    if (!ptr) {
+        /* Same detached/invalid-class failure as above: JS_GetArrayBuffer
+           leaves a pending TypeError that must be cleared here. */
+        if (JS_HasException(box->ctx)) JS_FreeValue(box->ctx, JS_GetException(box->ctx));
+        return VAEL_QJS_ERR_INVALID;
+    }
+    *out_ptr = ab_size > 0 ? (uint64_t)(uintptr_t)ptr : 0;
+    *out_len = ab_size;
+    return VAEL_QJS_OK;
+}
+
 int32_t vael_qjs_val_as_bytes(void *val_ptr,
                               uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     VaelQjsVal *box = (VaelQjsVal *)val_ptr;
@@ -1292,13 +1340,19 @@ int32_t vael_qjs_val_as_bytes(void *val_ptr,
         size_t ab_size = 0;
         uint8_t *ptr = JS_GetArrayBuffer(box->ctx, &ab_size, ab);
         JS_FreeValue(box->ctx, ab);
-        if (!ptr) return VAEL_QJS_ERR_INVALID;
+        if (!ptr) {
+            if (JS_HasException(box->ctx)) JS_FreeValue(box->ctx, JS_GetException(box->ctx));
+            return VAEL_QJS_ERR_INVALID;
+        }
         return write_bytes((const char *)(ptr + byte_offset), byte_len, out_buf, out_cap, out_len);
     }
     JS_FreeValue(box->ctx, JS_GetException(box->ctx));
     size_t ab_size = 0;
     uint8_t *ptr = JS_GetArrayBuffer(box->ctx, &ab_size, box->val);
-    if (!ptr) return VAEL_QJS_ERR_INVALID;
+    if (!ptr) {
+        if (JS_HasException(box->ctx)) JS_FreeValue(box->ctx, JS_GetException(box->ctx));
+        return VAEL_QJS_ERR_INVALID;
+    }
     return write_bytes((const char *)ptr, ab_size, out_buf, out_cap, out_len);
 }
 

@@ -8,6 +8,12 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdio.h>
+#if !defined(_WIN32)
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#endif
 #if !defined(_WIN32)
 #include <dlfcn.h>
 #endif
@@ -369,6 +375,27 @@ static VaelZlibEndFn vael_zlib_inflate_end_fn = NULL;
 static VaelZlibEndFn vael_zlib_inflate_reset_fn = NULL;
 static VaelZlibEndFn vael_zlib_deflate_reset_fn = NULL;
 
+/* zlib-ng native zng_stream: same field offsets as stock z_stream for
+   every field this file touches (next_in/avail_in/total_in/next_out/
+   avail_out/total_out), but total_* are size_t and adler is uint32_t,
+   so sizeof(zng_stream) is 104 bytes on LP64, not the stock 112. */
+typedef struct VaelZngStream {
+    const uint8_t *next_in;
+    uint32_t avail_in;
+    size_t total_in;
+    uint8_t *next_out;
+    uint32_t avail_out;
+    size_t total_out;
+    const char *msg;
+    void *state;
+    void *zalloc;
+    void *zfree;
+    void *opaque;
+    int data_type;
+    uint32_t adler;
+    unsigned long reserved;
+} VaelZngStream;
+
 /* Reusable cached z_streams (one deflate, one inflate), touched only
    under lock_store(). A matching (wbits[, level]) stream is rewound with
    deflateReset/inflateReset instead of Init2_/End per call, avoiding a
@@ -382,17 +409,41 @@ static int32_t g_deflate_level = 0;
 static VaelZStream g_inflate_strm;
 static int g_inflate_inited = 0;
 static int32_t g_inflate_wbits = 0;
+static int32_t g_zlib_stream_size = (int32_t)sizeof(VaelZStream);
+static int g_zlib_is_ng = 0;
 
+static int vael_zlib_sym_via_ng = 0;
 static void *vael_zlib_resolve_sym(void *h, const char *name) {
     if (h == NULL) return NULL;
+    void *sym;
 #if defined(_WIN32)
-    return (void *)GetProcAddress((HMODULE)h, name);
+    sym = (void *)GetProcAddress((HMODULE)h, name);
 #else
-    return dlsym(h, name);
+    sym = dlsym(h, name);
 #endif
+    if (sym != NULL) return sym;
+    /* zlib-ng native library exports the same ABI under zng_-prefixed
+       names (and zlibng_version for zlibVersion). Its zng_stream is
+       layout-compatible with VaelZStream for every field touched here,
+       but sizeof(VaelZngStream) (104 on LP64) must be passed to the
+       Init2_ entry points instead of sizeof(VaelZStream). */
+    char ngname[64];
+    if (strcmp(name, "zlibVersion") == 0) {
+        snprintf(ngname, sizeof(ngname), "zlibng_version");
+    } else {
+        snprintf(ngname, sizeof(ngname), "zng_%s", name);
+    }
+#if defined(_WIN32)
+    sym = (void *)GetProcAddress((HMODULE)h, ngname);
+#else
+    sym = dlsym(h, ngname);
+#endif
+    if (sym != NULL) vael_zlib_sym_via_ng = 1;
+    return sym;
 }
 
 static void vael_zlib_resolve_all(void *h) {
+    vael_zlib_sym_via_ng = 0;
     vael_zlib_version_fn = (VaelZlibVersionFn)vael_zlib_resolve_sym(h, "zlibVersion");
     vael_zlib_deflate_init2_fn = (VaelZlibDeflateInit2Fn)vael_zlib_resolve_sym(h, "deflateInit2_");
     vael_zlib_deflate_fn = (VaelZlibDeflateFn)vael_zlib_resolve_sym(h, "deflate");
@@ -404,6 +455,19 @@ static void vael_zlib_resolve_all(void *h) {
     vael_zlib_inflate_reset_fn = (VaelZlibEndFn)vael_zlib_resolve_sym(h, "inflateReset");
     vael_zlib_deflate_reset_fn = (VaelZlibEndFn)vael_zlib_resolve_sym(h, "deflateReset");
     if (vael_zlib_version_fn != NULL) (void)vael_zlib_version_fn();
+    g_zlib_is_ng = vael_zlib_sym_via_ng;
+    g_zlib_stream_size = g_zlib_is_ng ? (int32_t)sizeof(VaelZngStream) : (int32_t)sizeof(VaelZStream);
+}
+
+/* Required entry points: without all of these the loaded library cannot
+   serve compress or decompress, so the loader must keep trying the next
+   candidate in names[] (e.g. fall back from a partial libz-ng to libz.so.1)
+   instead of settling for a half-resolved handle. Optional symbols
+   (deflateBound, *Reset) are deliberately not required here. */
+static int vael_zlib_symbols_ok(void) {
+    return vael_zlib_deflate_init2_fn != NULL && vael_zlib_deflate_fn != NULL
+        && vael_zlib_deflate_end_fn != NULL && vael_zlib_inflate_init2_fn != NULL
+        && vael_zlib_inflate_fn != NULL && vael_zlib_inflate_end_fn != NULL;
 }
 
 #if defined(_WIN32)
@@ -416,9 +480,13 @@ static BOOL CALLBACK vael_zlib_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx)
     static const char *names[] = { "zlib1.dll", "zlib.dll", NULL };
     for (size_t i = 0; names[i] != NULL; i++) {
         vael_zlib_lib_handle_cached = (void *)LoadLibraryA(names[i]);
-        if (vael_zlib_lib_handle_cached != NULL) break;
+        if (vael_zlib_lib_handle_cached == NULL) continue;
+        vael_zlib_resolve_all(vael_zlib_lib_handle_cached);
+        if (vael_zlib_symbols_ok()) break;
+        FreeLibrary((HMODULE)vael_zlib_lib_handle_cached);
+        vael_zlib_lib_handle_cached = NULL;
+        vael_zlib_resolve_all(NULL);
     }
-    if (vael_zlib_lib_handle_cached != NULL) vael_zlib_resolve_all(vael_zlib_lib_handle_cached);
     return TRUE;
 }
 static void *vael_zlib_handle(void) {
@@ -430,13 +498,20 @@ static pthread_once_t vael_zlib_once = PTHREAD_ONCE_INIT;
 static void *vael_zlib_lib_handle = NULL;
 static void vael_zlib_init_lib(void) {
     static const char *names[] = {
-        "libz.so.1", "libz.so", "/usr/lib/libz.so.1", "libz.dylib", "/usr/lib/libz.dylib", NULL,
+        "libz-ng.so.2", "libz-ng.so", "libz.so.1", "libz.so", "/usr/lib/libz.so.1", "libz.dylib", "/usr/lib/libz.dylib", NULL,
     };
     for (size_t i = 0; names[i] != NULL; i++) {
         vael_zlib_lib_handle = dlopen(names[i], RTLD_LAZY);
-        if (vael_zlib_lib_handle != NULL) break;
+        if (vael_zlib_lib_handle == NULL) continue;
+        vael_zlib_resolve_all(vael_zlib_lib_handle);
+        if (vael_zlib_symbols_ok()) break;
+        /* Loaded but unusable (e.g. a libz-ng without the inf/def entry
+           points): unload, clear the dangling symbol pointers, and try
+           the next candidate name. */
+        dlclose(vael_zlib_lib_handle);
+        vael_zlib_lib_handle = NULL;
+        vael_zlib_resolve_all(NULL);
     }
-    if (vael_zlib_lib_handle != NULL) vael_zlib_resolve_all(vael_zlib_lib_handle);
 }
 static void *vael_zlib_handle(void) {
     pthread_once(&vael_zlib_once, vael_zlib_init_lib);
@@ -467,7 +542,7 @@ int32_t vael_lite_zlib_compress(const uint8_t *src, size_t src_len, int32_t mode
     }
     if (!g_deflate_inited) {
         memset(&g_deflate_strm, 0, sizeof(g_deflate_strm));
-        if (vael_zlib_deflate_init2_fn(&g_deflate_strm, level, 8, window_bits, 8, 0, vael_zlib_version_fn != NULL ? vael_zlib_version_fn() : "1", (int32_t)sizeof(VaelZStream)) != 0) {
+        if (vael_zlib_deflate_init2_fn(&g_deflate_strm, level, 8, window_bits, 8, 0, vael_zlib_version_fn != NULL ? vael_zlib_version_fn() : "1", g_zlib_stream_size) != 0) {
             g_deflate_inited = 0;
             unlock_store();
             return -2;
@@ -521,7 +596,7 @@ int32_t vael_lite_zlib_decompress(const uint8_t *src, size_t src_len, int32_t mo
     }
     if (!g_inflate_inited) {
         memset(&g_inflate_strm, 0, sizeof(g_inflate_strm));
-        if (vael_zlib_inflate_init2_fn(&g_inflate_strm, window_bits, vael_zlib_version_fn != NULL ? vael_zlib_version_fn() : "1", (int32_t)sizeof(VaelZStream)) != 0) {
+        if (vael_zlib_inflate_init2_fn(&g_inflate_strm, window_bits, vael_zlib_version_fn != NULL ? vael_zlib_version_fn() : "1", g_zlib_stream_size) != 0) {
             g_inflate_inited = 0;
             unlock_store();
             return -2;
@@ -565,6 +640,200 @@ int32_t vael_lite_zlib_decompress(const uint8_t *src, size_t src_len, int32_t mo
     return result;
 }
 
+void vael_lite_free_buf(uint64_t ptr) {
+    if (ptr != 0) free((void *)(uintptr_t)ptr);
+}
+
+int32_t vael_lite_crypto_sha256_update_ptr(void *ctx, uint64_t ptr, size_t len) {
+    return vael_lite_crypto_sha256_update(ctx, (const uint8_t *)(uintptr_t)ptr, len);
+}
+
+int32_t vael_lite_zlib_compress_alloc(uint64_t src_ptr, size_t src_len, int32_t mode, int32_t level, uint64_t *out_ptr, size_t *out_len) {
+    if (out_ptr == NULL || out_len == NULL) return -2;
+    size_t cap = src_len + src_len / 8 + 65536;
+    if (cap < src_len) return -2;
+    for (;;) {
+        uint8_t *dst = (uint8_t *)malloc(cap > 0 ? cap : 1);
+        if (dst == NULL) return -2;
+        size_t olen = 0;
+        int32_t rc = vael_lite_zlib_compress((const uint8_t *)(uintptr_t)src_ptr, src_len, mode, level, dst, cap, &olen);
+        if (rc == 0) {
+            *out_ptr = (uint64_t)(uintptr_t)dst;
+            *out_len = olen;
+            return 0;
+        }
+        free(dst);
+        if (rc == -3 && cap < 134217728u) {
+            cap *= 2;
+            if (cap > 134217728u) cap = 134217728u;
+            continue;
+        }
+        return rc;
+    }
+}
+
+int32_t vael_lite_zlib_decompress_alloc(uint64_t src_ptr, size_t src_len, int32_t mode, uint64_t *out_ptr, size_t *out_len) {
+    if (out_ptr == NULL || out_len == NULL) return -2;
+    if (src_len > 0xffffffffu) return -2;
+    size_t cap = src_len * 4 + 65536;
+    if (cap < 65536) cap = 65536;
+    if (cap > 134217728u) cap = 134217728u;
+    for (;;) {
+        uint8_t *dst = (uint8_t *)malloc(cap > 0 ? cap : 1);
+        if (dst == NULL) return -2;
+        size_t olen = 0;
+        int32_t rc = vael_lite_zlib_decompress((const uint8_t *)(uintptr_t)src_ptr, src_len, mode, dst, cap, &olen);
+        if (rc == 0) {
+            *out_ptr = (uint64_t)(uintptr_t)dst;
+            *out_len = olen;
+            return 0;
+        }
+        free(dst);
+        if (rc == -3 && cap < 134217728u) {
+            cap *= 2;
+            if (cap > 134217728u) cap = 134217728u;
+            continue;
+        }
+        return rc;
+    }
+}
+
+int32_t vael_lite_zstd_compress_alloc(uint64_t src_ptr, size_t src_len, uint64_t *out_ptr, size_t *out_len) {
+    if (out_ptr == NULL || out_len == NULL) return -2;
+    uint64_t bound = vael_lite_zstd_bound(src_len);
+    if (bound == 0) return -1;
+    if (bound > 134217728ull) return -2;
+    uint8_t *dst = (uint8_t *)malloc((size_t)bound);
+    if (dst == NULL) return -2;
+    size_t olen = 0;
+    int32_t rc = vael_lite_zstd_compress((const uint8_t *)(uintptr_t)src_ptr, src_len, dst, (size_t)bound, &olen);
+    if (rc != 0) {
+        free(dst);
+        return rc == -1 ? -1 : -2;
+    }
+    *out_ptr = (uint64_t)(uintptr_t)dst;
+    *out_len = olen;
+    return 0;
+}
+
+int32_t vael_lite_zstd_decompress_alloc(uint64_t src_ptr, size_t src_len, size_t max_cap, uint64_t *out_ptr, size_t *out_len) {
+    if (out_ptr == NULL || out_len == NULL) return -2;
+    if (max_cap == 0 || max_cap > 134217728u) max_cap = 134217728u;
+    int64_t frame = vael_lite_zstd_frame_size((const uint8_t *)(uintptr_t)src_ptr, src_len);
+    if (frame == -3) return -2;
+    size_t cap;
+    if (frame >= 0) {
+        cap = (size_t)frame;
+        if (cap > max_cap) return -2;
+        if (cap == 0) cap = max_cap < 65536u ? max_cap : 65536u;
+    } else {
+        cap = max_cap;
+    }
+    uint8_t *dst = (uint8_t *)malloc(cap > 0 ? cap : 1);
+    if (dst == NULL) return -2;
+    size_t olen = 0;
+    int32_t rc = vael_lite_zstd_decompress((const uint8_t *)(uintptr_t)src_ptr, src_len, dst, cap, &olen);
+    if (rc != 0) {
+        free(dst);
+        return rc == -1 ? -1 : -2;
+    }
+    *out_ptr = (uint64_t)(uintptr_t)dst;
+    *out_len = olen;
+    return 0;
+}
+
+int32_t vael_lite_fs_read_alloc(const uint8_t *path, size_t path_len, uint64_t *out_ptr, size_t *out_len) {
+#if defined(_WIN32)
+    (void)path; (void)path_len; (void)out_ptr; (void)out_len;
+    return -2;
+#else
+    if (path == NULL || out_ptr == NULL || out_len == NULL) return -1;
+    if (path_len > 0 && memchr(path, '\0', path_len) != NULL) return -1;
+    char *cpath = (char *)malloc(path_len + 1);
+    if (cpath == NULL) return -1;
+    if (path_len > 0) memcpy(cpath, path, path_len);
+    cpath[path_len] = '\0';
+    int fd = open(cpath, O_RDONLY);
+    free(cpath);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (!S_ISREG(st.st_mode)) {
+        close(fd);
+        return -2;
+    }
+    /* Zero-size regular files and virtual filesystems (/proc, /sys)
+       report st_size == 0 regardless of readable content. Return -2 so
+       the caller falls back to std.sys.Fs.read, which reads those
+       streams correctly (and yields empty bytes for a truly empty
+       regular file). */
+    if (st.st_size == 0) {
+        close(fd);
+        return -2;
+    }
+    size_t size = (size_t)st.st_size;
+    uint8_t *buf = (uint8_t *)malloc(size);
+    if (buf == NULL) {
+        close(fd);
+        return -1;
+    }
+    size_t got = 0;
+    while (got < size) {
+        ssize_t n = read(fd, buf + got, size - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        if (n == 0) break;
+        got += (size_t)n;
+    }
+    close(fd);
+    *out_ptr = (uint64_t)(uintptr_t)buf;
+    *out_len = got;
+    return 0;
+#endif
+}
+
+int32_t vael_lite_fs_write_ptr(const uint8_t *path, size_t path_len, uint64_t src_ptr, size_t src_len, int32_t append) {
+#if defined(_WIN32)
+    (void)path; (void)path_len; (void)src_ptr; (void)src_len; (void)append;
+    return -2;
+#else
+    if (path == NULL) return -1;
+    if (src_len > 0 && src_ptr == 0) return -1;
+    if (path_len > 0 && memchr(path, '\0', path_len) != NULL) return -1;
+    char *cpath = (char *)malloc(path_len + 1);
+    if (cpath == NULL) return -1;
+    if (path_len > 0) memcpy(cpath, path, path_len);
+    cpath[path_len] = '\0';
+    int fd = open(cpath, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0666);
+    free(cpath);
+    if (fd < 0) return -1;
+    const uint8_t *src = (const uint8_t *)(uintptr_t)src_ptr;
+    size_t sent = 0;
+    while (sent < src_len) {
+        ssize_t n = write(fd, src + sent, src_len - sent);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            close(fd);
+            return -1;
+        }
+        sent += (size_t)n;
+    }
+    if (close(fd) != 0) return -1;
+    return 0;
+#endif
+}
+
 /* Computes quick_flags from the exact serialized slot JSON produced by
    serialize_slot_config_json (keys read/write/env/net/run/ffi, each rule
    "allow", "deny", or an array). A shallow top-level object walk
@@ -572,7 +841,7 @@ int32_t vael_lite_zlib_decompress(const uint8_t *src, size_t src_len, int32_t mo
    value is exactly "allow", so AllowList entries containing
    allow-shaped text can never false-positive.
    bit0=read AllowAll, bit1=write AllowAll, bit2=run AllowAll,
-   bit3=env AllowAll. */
+   bit3=env AllowAll, bit4=net AllowAll. */
 static size_t vael_perm_json_skip_ws(const uint8_t *s, size_t len, size_t i) {
     while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
     return i;
@@ -629,6 +898,7 @@ static uint32_t vael_perm_compute_quick_flags(const uint8_t *json, size_t len) {
             else if (klen == 5 && memcmp(kstart, "write", 5) == 0) flags |= 2u;
             else if (klen == 3 && memcmp(kstart, "run", 3) == 0) flags |= 4u;
             else if (klen == 3 && memcmp(kstart, "env", 3) == 0) flags |= 8u;
+            else if (klen == 3 && memcmp(kstart, "net", 3) == 0) flags |= 16u;
         }
         i = vael_perm_json_skip_ws(json, len, i);
         if (i < len && json[i] == ',') { i++; continue; }

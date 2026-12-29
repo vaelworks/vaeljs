@@ -16,6 +16,8 @@ Package {
             "vael_core_crypto_sha256_*",
             "vael_core_zlib_*",
             "vael_core_spawn_*",
+            "vael_core_free_buf",
+            "vael_core_fs_*",
         ]
         common: Link {
             c_sources: ["perm_store.c"]

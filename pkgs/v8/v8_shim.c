@@ -1228,6 +1228,7 @@ extern const void *v8__ArrayBuffer__New__with_byte_length(void *isolate, size_t 
 extern const void *v8__Uint8Array__New(const void *buf, size_t byte_offset, size_t length);
 extern void *v8__ArrayBuffer__Data(const void *self);
 extern size_t v8__ArrayBuffer__ByteLength(const void *self);
+extern bool v8__ArrayBuffer__WasDetached(const void *self);
 extern const void *v8__ArrayBufferView__Buffer(const void *self);
 extern size_t v8__ArrayBufferView__ByteOffset(const void *self);
 extern size_t v8__ArrayBufferView__ByteLength(const void *self);
@@ -1485,6 +1486,37 @@ int32_t vael_v8_val_as_str(void *val_ptr,
     return rc;
 }
 
+int32_t vael_v8_val_bytes_ptr(void *val_ptr, uint64_t *out_ptr, size_t *out_len) {
+    VaelV8Val *box = (VaelV8Val *)val_ptr;
+    if (!box || !out_ptr || !out_len) return VAEL_V8_ERR_INVALID;
+    VaelV8Scope sc;
+    v8_scope_enter(&sc, box->vis);
+    int32_t rc = VAEL_V8_ERR_INVALID;
+    if (v8__Value__IsArrayBufferView(box->global)) {
+        const void *ab = v8__ArrayBufferView__Buffer(box->global);
+        size_t off = v8__ArrayBufferView__ByteOffset(box->global);
+        size_t len = v8__ArrayBufferView__ByteLength(box->global);
+        const uint8_t *ptr = ab ? (const uint8_t *)v8__ArrayBuffer__Data(ab) : NULL;
+        /* Never report OK with ptr == NULL && len > 0; a detached backing
+           buffer (WasDetached) is likewise invalid, matching QuickJS. */
+        if (ab && !v8__ArrayBuffer__WasDetached(ab) && (ptr || len == 0)) {
+            *out_ptr = (uint64_t)(uintptr_t)(ptr ? ptr + off : NULL);
+            *out_len = len;
+            rc = VAEL_V8_OK;
+        }
+    } else if (v8__Value__IsArrayBuffer(box->global)) {
+        size_t len = v8__ArrayBuffer__ByteLength(box->global);
+        const uint8_t *ptr = (const uint8_t *)v8__ArrayBuffer__Data(box->global);
+        if (!v8__ArrayBuffer__WasDetached(box->global) && (ptr || len == 0)) {
+            *out_ptr = (uint64_t)(uintptr_t)ptr;
+            *out_len = len;
+            rc = VAEL_V8_OK;
+        }
+    }
+    v8_scope_leave(&sc);
+    return rc;
+}
+
 int32_t vael_v8_val_as_bytes(void *val_ptr,
                              uint8_t *out_buf, size_t out_cap, size_t *out_len) {
     VaelV8Val *box = (VaelV8Val *)val_ptr;
@@ -1497,13 +1529,13 @@ int32_t vael_v8_val_as_bytes(void *val_ptr,
         size_t off = v8__ArrayBufferView__ByteOffset(box->global);
         size_t len = v8__ArrayBufferView__ByteLength(box->global);
         const uint8_t *ptr = ab ? (const uint8_t *)v8__ArrayBuffer__Data(ab) : NULL;
-        if (ptr || len == 0) {
+        if (ab && !v8__ArrayBuffer__WasDetached(ab) && (ptr || len == 0)) {
             rc = write_bytes((const char *)(ptr ? ptr + off : (const uint8_t *)""), len, out_buf, out_cap, out_len);
         }
     } else if (v8__Value__IsArrayBuffer(box->global)) {
         size_t len = v8__ArrayBuffer__ByteLength(box->global);
         const uint8_t *ptr = (const uint8_t *)v8__ArrayBuffer__Data(box->global);
-        if (ptr || len == 0) {
+        if (!v8__ArrayBuffer__WasDetached(box->global) && (ptr || len == 0)) {
             rc = write_bytes((const char *)(ptr ? ptr : (const uint8_t *)""), len, out_buf, out_cap, out_len);
         }
     }
@@ -1664,6 +1696,13 @@ void *vael_v8_call_arg(void *info_ptr, uint32_t idx) {
 void *vael_v8_call_iso(void *info_ptr) {
     VaelV8CallInfo *info = (VaelV8CallInfo *)info_ptr;
     return info ? (void *)info->vis : NULL;
+}
+
+void *vael_v8_call_new_uint8_array_ptr(void *info_ptr, uint64_t data_ptr, size_t len) {
+    VaelV8CallInfo *info = (VaelV8CallInfo *)info_ptr;
+    if (!info || !info->vis) return NULL;
+    if (len > 0 && data_ptr == 0) return NULL;
+    return vael_v8_val_uint8_array((void *)info->vis, (const uint8_t *)(uintptr_t)data_ptr, len);
 }
 
 void vael_v8_call_set_return(void *info_ptr, void *val_ptr) {

@@ -3947,7 +3947,7 @@ const _crcTable = (() => {
 function _toBytes(input) {
   if (typeof input === "string") return new globalThis.TextEncoder().encode(input);
   if (input instanceof Uint8Array) {
-    if (input.constructor === Uint8Array && !(typeof SharedArrayBuffer === "function" && input.buffer instanceof SharedArrayBuffer)) {
+    if (!(typeof SharedArrayBuffer === "function" && input.buffer instanceof SharedArrayBuffer)) {
       return input;
     }
     const out = new Uint8Array(input.byteLength);
@@ -3969,10 +3969,9 @@ function _toBytes(input) {
 }
 
 function _toPlainU8(buf) {
-  if (buf instanceof Uint8Array && buf.constructor === Uint8Array) return buf;
-  const out = new Uint8Array(buf.byteLength);
-  out.set(new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength));
-  return out;
+  if (buf instanceof Uint8Array) return buf;
+  if (buf instanceof ArrayBuffer) return new Uint8Array(buf);
+  return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
 }
 
 export function crc32(data, value = 0) {
@@ -4092,7 +4091,7 @@ function _checkMaxOutput(bytes, opts) {
 
 function _formatSyncOut(rawOut, inputLen, opts) {
   _checkMaxOutput(rawOut, opts);
-  const buf = Buffer.from(rawOut);
+  const buf = rawOut instanceof Uint8Array ? Buffer.from(rawOut.buffer, rawOut.byteOffset, rawOut.byteLength) : Buffer.from(rawOut);
   if (opts && opts.info) return { buffer: buf, engine: { bytesWritten: inputLen } };
   return buf;
 }
@@ -4215,20 +4214,30 @@ function _runDecompressOp(opId, bytes) {
   }
 }
 
-function _gzipSyncRaw(bytes) {
-  if (bytes.length <= 65536) {
-    return globalThis.__vael_op(30, _toPlainU8(bytes));
+function _gzipSyncRaw(bytes, level) {
+  const plain = _toPlainU8(bytes);
+  if (plain.length <= 65536) {
+    if (level !== undefined) return globalThis.__vael_op(30, plain, level);
+    return globalThis.__vael_op(30, plain);
   }
+  // Chunk at 64 KiB boundaries so one-shot output matches the streaming
+  // Gzip transform, which emits one member per 64 KiB write chunk
+  // (NZLIB-06 streamed-vs-one-shot size parity).
   const parts = [];
-  for (let off = 0; off < bytes.length; off += 65536) {
-    const end = Math.min(off + 65536, bytes.length);
-    parts.push(globalThis.__vael_op(30, _toPlainU8(bytes.subarray(off, end))));
+  for (let off = 0; off < plain.length; off += 65536) {
+    const chunk = plain.subarray(off, Math.min(off + 65536, plain.length));
+    parts.push(level !== undefined ? globalThis.__vael_op(30, chunk, level) : globalThis.__vael_op(30, chunk));
   }
   return Buffer.concat(parts);
 }
 
 function _gunzipMembers(data) {
   if (data.length === 0) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+  try {
+    return globalThis.__vael_op(31, _toPlainU8(data));
+  } catch {
+    // fall through to the member scanner (concatenated members / corrupt input)
+  }
   if (data.length <= 65536) {
     // Try single member first; if concatenated members exist, fall through to scanner
     let hasSecond = false;
@@ -4355,7 +4364,7 @@ function _inflateZlibWithTrailing(bytes, needConsumed) {
 export function gzipSync(data, options) {
   const opts = _validateZlibOptions(options);
   const bytes = _toBytes(data);
-  const out = _gzipSyncRaw(bytes);
+  const out = _gzipSyncRaw(bytes, opts && opts.level !== undefined ? opts.level : undefined);
   return _formatSyncOut(out, bytes.length, opts);
 }
 
@@ -4371,9 +4380,9 @@ export function deflateSync(data, options) {
   const dict = _dictionaryBytes(opts);
   const bytes = _toBytes(data);
   let out;
-  if (bytes.length <= 65536) {
-    out = globalThis.__vael_op(32, _toPlainU8(bytes));
-  } else {
+  try {
+    out = opts && opts.level !== undefined ? globalThis.__vael_op(32, _toPlainU8(bytes), opts.level) : globalThis.__vael_op(32, _toPlainU8(bytes));
+  } catch {
     const adler = _adler32Update(1, bytes);
     const hdr = new Uint8Array([0x78, 0x01]);
     const blk = _deflateStoredBlocks(bytes, true);
@@ -4415,7 +4424,12 @@ export function inflateSync(data, options) {
 export function deflateRawSync(data, options) {
   const opts = _validateZlibOptions(options);
   const bytes = _toBytes(data);
-  const out = bytes.length <= 65536 ? globalThis.__vael_op(34, _toPlainU8(bytes)) : _deflateStoredBlocks(bytes, true);
+  let out;
+  try {
+    out = opts && opts.level !== undefined ? globalThis.__vael_op(34, _toPlainU8(bytes), opts.level) : globalThis.__vael_op(34, _toPlainU8(bytes));
+  } catch {
+    out = _deflateStoredBlocks(bytes, true);
+  }
   return _formatSyncOut(out, bytes.length, opts);
 }
 
@@ -4486,8 +4500,8 @@ function _zstdChunkArray(bytes) {
 function _zstdCompressRaw(bytes) {
   if (typeof globalThis.__vael_op === "function") {
     try {
-      const out = globalThis.__vael_op(52, _zstdChunkArray(bytes));
-      return Buffer.from(out instanceof Uint8Array ? out : new Uint8Array(out));
+      const out = globalThis.__vael_op(52, _toPlainU8(bytes));
+      return out instanceof Uint8Array ? Buffer.from(out.buffer, out.byteOffset, out.byteLength) : Buffer.from(new Uint8Array(out));
     } catch {}
   }
   const parts = [];
@@ -4513,6 +4527,86 @@ function _zstdCompressRaw(bytes) {
     }
   }
   return Buffer.concat(parts);
+}
+// Size-only walk of zstd frames mirroring _zstdParse's boundary rules:
+// returns { end, consumed } where `end` is just past the last complete
+// frame and `consumed` applies the trailing-partial-magic rule (a 1-3 byte
+// partial magic prefix after a complete frame counts as consumed; a
+// complete magic with a truncated header/body throws Z_BUF_ERROR; other
+// trailing garbage is not consumed). Compressed blocks are skipped by
+// size, so this works for host-produced frames _zstdParse cannot decode.
+function _zstdFrameWalk(bytes) {
+  let pos = 0;
+  let frames = 0;
+  const readU32 = (p) => (bytes[p] | (bytes[p + 1] << 8) | (bytes[p + 2] << 16) | (bytes[p + 3] << 24)) >>> 0;
+  while (pos < bytes.length) {
+    const rem = bytes.length - pos;
+    if (rem < 4) {
+      const stdPrefix = bytes[pos] === 0x28 && (rem === 1 || bytes[pos + 1] === 0xb5) && (rem <= 2 || bytes[pos + 2] === 0x2f);
+      const skipPrefix = bytes[pos] >= 0x50 && bytes[pos] <= 0x5f && (rem === 1 || bytes[pos + 1] === 0x2a) && (rem <= 2 || bytes[pos + 2] === 0x4d);
+      if (stdPrefix || skipPrefix) {
+        if (frames > 0) return { end: pos, consumed: bytes.length };
+        throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+      }
+      if (frames > 0) return { end: pos, consumed: pos };
+      throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+    }
+    const magic = readU32(pos);
+    if (magic >= 0x184d2a50 && magic <= 0x184d2a5f) {
+      if (rem < 8) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+      const frameSize = readU32(pos + 4);
+      if (rem < 8 + frameSize) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+      pos += 8 + frameSize;
+      frames++;
+      continue;
+    }
+    if (magic !== 0xfd2fb528) {
+      if (frames > 0) return { end: pos, consumed: pos };
+      throw _zerr("Unknown magic number", "Z_DATA_ERROR");
+    }
+    let p = pos + 4;
+    if (p >= bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+    const desc = bytes[p];
+    p++;
+    const fcsFlag = desc >> 6;
+    const single = (desc >> 5) & 1;
+    const checksum = (desc >> 2) & 1;
+    const dictFlag = desc & 3;
+    if (!single) {
+      if (p >= bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+      p++;
+    }
+    const dictSizes = [0, 1, 2, 4];
+    p += dictSizes[dictFlag];
+    if (p > bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+    const fcsSize = fcsFlag === 0 ? (single ? 1 : 0) : (fcsFlag === 1 ? 2 : (fcsFlag === 2 ? 4 : 8));
+    p += fcsSize;
+    if (p > bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+    while (true) {
+      if (p + 3 > bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+      const headerVal = bytes[p] | (bytes[p + 1] << 8) | (bytes[p + 2] << 16);
+      p += 3;
+      const last = headerVal & 1;
+      const blockType = (headerVal >> 1) & 3;
+      const blockSize = headerVal >> 3;
+      if (blockType === 3) throw _zerr("Invalid zstd block type", "Z_DATA_ERROR");
+      if (blockType === 1) {
+        if (p >= bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+        p++;
+      } else {
+        if (p + blockSize > bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+        p += blockSize;
+      }
+      if (last) break;
+    }
+    if (checksum) {
+      if (p + 4 > bytes.length) throw _zerr("unexpected end of file", "Z_BUF_ERROR");
+      p += 4;
+    }
+    pos = p;
+    frames++;
+  }
+  return { end: pos, consumed: pos };
 }
 function _zstdParse(bytes) {
   const parts = [];
@@ -4609,17 +4703,57 @@ export function zstdDecompressSync(data, options) {
     if (opts && typeof opts.maxOutputLength === "number" && Number.isFinite(opts.maxOutputLength)) {
       maxOutArg = Math.min(Math.max(Math.trunc(opts.maxOutputLength), 0), 134217728);
     }
-    let hostOut = null;
-    let hostOk = false;
-    try {
-      hostOut = globalThis.__vael_op(51, _zstdChunkArray(bytes), maxOutArg);
-      hostOk = true;
-    } catch {}
-    if (hostOk) {
-      const buf = Buffer.from(hostOut instanceof Uint8Array ? hostOut : new Uint8Array(hostOut));
+    const hostDecode = (input) => {
+      const hostOut = globalThis.__vael_op(51, _toPlainU8(input), maxOutArg);
+      return hostOut instanceof Uint8Array ? Buffer.from(hostOut.buffer, hostOut.byteOffset, hostOut.byteLength) : Buffer.from(new Uint8Array(hostOut));
+    };
+    if (opts && opts.info) {
+      // Determine consumed bytes with the frame-boundary rules (throws
+      // Z_BUF_ERROR for a truncated complete-magic trailing frame), then
+      // decompress only the complete frame prefix via the host.
+      const walked = _zstdFrameWalk(bytes);
+      let buf;
+      try {
+        buf = hostDecode(bytes.subarray(0, walked.end));
+      } catch (e) {
+        if (e && (e.code === "ERR_BUFFER_TOO_LARGE" || e.code === "Z_BUF_ERROR")) throw e;
+        const parsed = _zstdParse(bytes.subarray(0, walked.end));
+        buf = Buffer.from(parsed.out);
+      }
       _checkMaxOutput(buf, opts);
-      if (opts && opts.info) return { buffer: buf, engine: { bytesWritten: bytes.length } };
-      return buf;
+      return { buffer: buf, engine: { bytesWritten: walked.consumed } };
+    }
+    let hostBuf;
+    try {
+      hostBuf = hostDecode(bytes);
+    } catch (e) {
+      if (e && (e.code === "ERR_BUFFER_TOO_LARGE" || e.code === "Z_BUF_ERROR")) throw e;
+      hostBuf = undefined;
+    }
+    if (hostBuf !== undefined) {
+      _checkMaxOutput(hostBuf, opts);
+      return hostBuf;
+    }
+    // Trailing bytes after the final frame: decompress the frame prefix.
+    let walked2;
+    try {
+      walked2 = _zstdFrameWalk(bytes);
+    } catch (e) {
+      if (e && (e.code === "ERR_BUFFER_TOO_LARGE" || e.code === "Z_BUF_ERROR")) throw e;
+      walked2 = undefined;
+    }
+    if (walked2 && walked2.end < bytes.length && walked2.end > 0) {
+      let buf2;
+      try {
+        buf2 = hostDecode(bytes.subarray(0, walked2.end));
+      } catch (e) {
+        if (e && (e.code === "ERR_BUFFER_TOO_LARGE" || e.code === "Z_BUF_ERROR")) throw e;
+        buf2 = undefined;
+      }
+      if (buf2 !== undefined) {
+        _checkMaxOutput(buf2, opts);
+        return buf2;
+      }
     }
   }
   const parsed = _zstdParse(bytes);
