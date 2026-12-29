@@ -346,6 +346,26 @@ test "parse_packument_version falls back to latest for unparseable requirements"
     }
 }
 
+test "parse_packument_version handles whitespace-separated and hyphen ranges" {
+    let pkg = "{\"dist-tags\":{\"latest\":\"3.0.0\"},\"versions\":{\"1.0.0\":{\"dist\":{\"tarball\":\"./pkg-1.0.0.tgz\"}},\"1.5.0\":{\"dist\":{\"tarball\":\"./pkg-1.5.0.tgz\"}},\"3.0.0\":{\"dist\":{\"tarball\":\"./pkg-3.0.0.tgz\"}}}}"
+
+    let spaced = parse_packument_version(pkg, .Some(">= 1.5.0 < 2"))
+    if spaced is .Some(pv) {
+        assert(pv.version == "1.5.0")
+        assert(pv.tarball_url == "./pkg-1.5.0.tgz")
+    } else {
+        assert(false)
+    }
+
+    let hyphen = parse_packument_version(pkg, .Some("1.0.0 - 1.5.0"))
+    if hyphen is .Some(pv) {
+        assert(pv.version == "1.5.0")
+        assert(pv.tarball_url == "./pkg-1.5.0.tgz")
+    } else {
+        assert(false)
+    }
+}
+
 test "has_exports_field detects present, null, and absent exports" {
     assert(has_exports_field("{\"exports\":{\".\":\"./index.js\"}}"))
     assert(has_exports_field("{\"exports\":\"./index.js\"}"))

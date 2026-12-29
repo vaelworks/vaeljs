@@ -1034,13 +1034,29 @@ function _dynStrValue(tok) {
   }
   return out;
 }
-function _dynTransform(src, refUrl, syncMode) {
+function _dynTransform(src, refUrl, syncMode, rawFilename) {
   const toks = _dynScanTokens(src);
   const sig = [];
   for (let i = 0; i < toks.length; i++) {
     if (toks[i].k !== "ws") sig.push(i);
   }
   const refLit = _JSONStringify(refUrl);
+  const isCjsMode = syncMode === "cjs";
+  let metaFilename = "";
+  let metaDirname = "";
+  if (isCjsMode) {
+    if (typeof rawFilename === "string" && rawFilename.length > 0) {
+      metaFilename = rawFilename;
+    } else {
+      let _mf = String(refUrl || "");
+      if (_mf.startsWith("file://")) _mf = _mf.slice(7);
+      try { _mf = decodeURIComponent(_mf); } catch {}
+      metaFilename = _mf;
+    }
+    const _ms = metaFilename.lastIndexOf("/");
+    metaDirname = _ms >= 0 ? metaFilename.slice(0, _ms) : "";
+    if (metaDirname === "" && metaFilename.startsWith("/")) metaDirname = "/";
+  }
   const edits = [];
   const endAssigns = [];
   let depN = 0;
@@ -1097,15 +1113,23 @@ function _dynTransform(src, refUrl, syncMode) {
   function depAssignCode(spec, bindings, target) {
     const dep = "__dv" + depN;
     depN++;
-    let out = "const " + dep + " = " + (syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(spec) + ")" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(spec) + ")") + ";" + _dynNL;
-    if (bindings.def) out += "const " + bindings.def + " = " + dep + ".default;" + _dynNL;
+    let out = "const " + dep + " = " + (isCjsMode ? "__cjsReq(" + _JSONStringify(spec) + ")" : syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(spec) + ")" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(spec) + ")") + ";" + _dynNL;
+    if (bindings.def) out += "const " + bindings.def + " = " + (isCjsMode ? "__esmDefault(" + dep + ")" : dep + ".default") + ";" + _dynNL;
     if (bindings.ns) {
-      if (target === "__ns") out += target + "." + bindings.ns + " = " + dep + ";" + _dynNL;
-      else out += "const " + bindings.ns + " = " + dep + ";" + _dynNL;
+      const nsExpr = isCjsMode ? "__esmStar(" + dep + ")" : dep;
+      if (target === "__ns") out += target + "." + bindings.ns + " = " + nsExpr + ";" + _dynNL;
+      else out += "const " + bindings.ns + " = " + nsExpr + ";" + _dynNL;
     }
     if (bindings.named && bindings.named.length) {
       if (target === "__ns") {
-        for (const e of bindings.named) out += "__ns." + e.alias + " = " + dep + "." + e.orig + ";" + _dynNL;
+        for (const e of bindings.named) out += "__ns." + e.alias + " = " + ((isCjsMode && e.orig === "default") ? "__esmDefault(" + dep + ")" : dep + "." + e.orig) + ";" + _dynNL;
+      } else if (isCjsMode) {
+        const parts = [];
+        for (const e of bindings.named) {
+          if (e.orig === "default") out += "const " + e.alias + " = __esmDefault(" + dep + ");" + _dynNL;
+          else parts.push(e.orig === e.alias ? e.orig : e.orig + ": " + e.alias);
+        }
+        if (parts.length) out += "const {" + parts.join(", ") + "} = " + dep + ";" + _dynNL;
       } else {
         const parts = [];
         for (const e of bindings.named) parts.push(e.orig === e.alias ? e.orig : e.orig + ": " + e.alias);
@@ -1142,15 +1166,19 @@ function _dynTransform(src, refUrl, syncMode) {
       }
       if (nx.k === "punct" && nx.s === ".") {
         let endSi = si + 2;
-        let metaText = "{ url: " + refLit + " }";
-        if (isWord(endSi + 1, "url")) { endSi = endSi + 1; metaText = refLit; }
+        let metaText = isCjsMode ? "{ url: " + refLit + ", filename: " + _JSONStringify(metaFilename) + ", dirname: " + _JSONStringify(metaDirname) + " }" : "{ url: " + refLit + " }";
+        if (isWord(endSi, "meta") && isPunct(endSi + 1, ".")) {
+          if (isWord(endSi + 2, "url")) { endSi = endSi + 2; metaText = refLit; }
+          else if (isCjsMode && isWord(endSi + 2, "dirname")) { endSi = endSi + 2; metaText = _JSONStringify(metaDirname); }
+          else if (isCjsMode && isWord(endSi + 2, "filename")) { endSi = endSi + 2; metaText = _JSONStringify(metaFilename); }
+        }
         edits.push({ a: t.a, b: sigTok(endSi).b, text: metaText });
         continue;
       }
       if (nx.k === "str") {
         let endSi = withSkipSi(si + 2);
         if (isPunct(endSi, ";")) endSi++;
-        edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(_dynStrValue(nx)) + ");" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(nx)) + ");" });
+        edits.push({ a: t.a, b: sigTok(endSi - 1).b, text: isCjsMode ? "__cjsReq(" + _JSONStringify(_dynStrValue(nx)) + ");" : syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(_dynStrValue(nx)) + ");" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(nx)) + ");" });
         continue;
       }
       let fromSi = si + 1;
@@ -1173,7 +1201,7 @@ function _dynTransform(src, refUrl, syncMode) {
           ci = parsed.closeSi + 1;
           continue;
         }
-        if (ct.k === "word" && ct.s === "type" && bindings.def === null && bindings.named.length === 0) { ci++; continue; }
+        if (ct.k === "word" && ct.s === "type" && bindings.def === null && bindings.named.length === 0 && !isWord(ci + 1, "from") && !isPunct(ci + 1, ",")) { ci++; continue; }
         if (ct.k === "word" && bindings.def === null) { bindings.def = ct.s; ci++; continue; }
         ci++;
       }
@@ -1216,7 +1244,7 @@ function _dynTransform(src, refUrl, syncMode) {
           } else {
             const dep = "__dv" + depN;
             depN++;
-            code = "const " + dep + " = " + (syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(_dynStrValue(specTok)) + ")" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(specTok)) + ")") + ";" + _dynNL;
+            code = "const " + dep + " = " + (isCjsMode ? "__cjsReq(" + _JSONStringify(_dynStrValue(specTok)) + ")" : syncMode ? "globalThis.__vael_lazy_load_ns(" + _JSONStringify(_dynStrValue(specTok)) + ")" : "await globalThis.__vael_dyn_import(" + refLit + ", " + _JSONStringify(_dynStrValue(specTok)) + ")") + ";" + _dynNL;
             code += 'for (const __k of Object.keys(' + dep + ')) { if (__k !== "default") __ns[__k] = ' + dep + '[__k]; }' + _dynNL;
           }
           let endSi = withSkipSi(cur + 2);
@@ -1805,6 +1833,12 @@ function _cjsGetBuffer() {
   if (!_cjsBufferLoaded) { _cjsBufferLoaded = true; const _b = _lazyReg("node:buffer"); _cjsBufferCache = (_b && _b.Buffer) || undefined; }
   return _cjsBufferCache;
 }
+function _cjsNormalizeSpec(s) {
+  const spec = String(s);
+  if (spec === ".") return "./";
+  if (spec === "..") return "../";
+  return spec;
+}
 function _cjsGetBuiltin(spec) {
   if (spec === "node:module") {
     const outMod = _ObjectAssign(_ObjectCreate(null), _lazyReg("node:module") || {});
@@ -1813,7 +1847,7 @@ function _cjsGetBuiltin(spec) {
       if (fname.startsWith("file://")) fname = fname.slice(7);
       function req(s) { return _cjsRequire(fname, s); }
       req.resolve = function(s) {
-        const res = _JSONParse(_rawVaelOp(46, String(fname || ""), String(s), true));
+        const res = _JSONParse(_rawVaelOp(46, String(fname || ""), _cjsNormalizeSpec(s), true));
         if (res.kind === "builtin") return res.spec;
         return res.path;
       };
@@ -1832,15 +1866,56 @@ function _cjsExec(filename, dirname, source) {
   _cjsCache[filename] = mod;
   function localRequire(s) { return _cjsRequire(filename, s); }
   localRequire.resolve = function(s) {
-    const res = _JSONParse(_rawVaelOp(46, String(filename || ""), String(s), true));
+    const res = _JSONParse(_rawVaelOp(46, String(filename || ""), _cjsNormalizeSpec(s), true));
     if (res.kind === "builtin") return res.spec;
     return res.path;
   };
   localRequire.cache = _cjsCache;
   localRequire.main = undefined;
   localRequire.extensions = {};
+  function __esmDefault(m) {
+    if (m !== null && (typeof m === "object" || typeof m === "function")) {
+      if (m[Symbol.toStringTag] === "Module") return m.default;
+      if (m.__esModule) return m.default;
+    }
+    return m;
+  }
+  function __esmStar(m) {
+    if (m !== null && (typeof m === "object" || typeof m === "function") && (m[Symbol.toStringTag] === "Module" || m.__esModule)) return m;
+    const ns = _ObjectCreate(null);
+    _ObjectDefineProperty(ns, Symbol.toStringTag, { value: "Module", enumerable: false, configurable: false, writable: false });
+    if (m !== null && (typeof m === "object" || typeof m === "function")) {
+      for (const k of Object.keys(m)) ns[k] = m[k];
+    }
+    ns.default = m;
+    return ns;
+  }
+  function __cjsReq(s) { return localRequire(s); }
+  function _execEsm(transformed) {
+    const __ns = _ObjectCreate(null);
+    _ObjectDefineProperty(__ns, Symbol.toStringTag, { value: "Module", enumerable: false, configurable: false, writable: false });
+    mod.exports = __ns;
+    const _code = (transformed !== undefined ? transformed : _dynTransform(source, "file://" + filename, "cjs", filename)) + "\\n//# sourceURL=" + filename;
+    new Function("__ns", "__cjsReq", "__esmDefault", "__esmStar", "process", "Buffer", "global", _code)(__ns, __cjsReq, __esmDefault, __esmStar, _cjsGetProcess(), _cjsGetBuffer(), globalThis);
+    mod.loaded = true;
+    return __ns;
+  }
   try {
-    new Function("exports", "require", "module", "__filename", "__dirname", "process", "Buffer", "global", source + "\\n//# sourceURL=" + filename).call(mod.exports, mod.exports, localRequire, mod, filename, dirname, _cjsGetProcess(), _cjsGetBuffer(), globalThis);
+    if (String(filename).endsWith(".mjs")) {
+      _execEsm();
+    } else {
+      try {
+        new Function("process", "Buffer", "global", "return function(exports, require, module, __filename, __dirname) {\\n" + source + "\\n//# sourceURL=" + filename + "\\n}")(_cjsGetProcess(), _cjsGetBuffer(), globalThis).call(mod.exports, mod.exports, localRequire, mod, filename, dirname);
+      } catch (e) {
+        const _msg = String((e && e.message) || e || "");
+        const _isEsmSyntax = (e && e.name === "SyntaxError") && (_msg.includes("import") || _msg.includes("export") || _msg.includes("unsupported keyword") || _msg.toLowerCase().indexOf("unexpected ") !== -1);
+        if (_isEsmSyntax) {
+          const transformed = _dynTransform(source, "file://" + filename, "cjs", filename);
+          if (transformed !== source) _execEsm(transformed);
+          else throw e;
+        } else throw e;
+      }
+    }
   } catch (e) {
     delete _cjsCache[filename];
     throw e;
@@ -1849,7 +1924,7 @@ function _cjsExec(filename, dirname, source) {
   return mod.exports;
 }
 function _cjsRequire(fromPath, spec) {
-  const res = _JSONParse(_rawVaelOp(46, String(fromPath || ""), String(spec), false));
+  const res = _JSONParse(_rawVaelOp(46, String(fromPath || ""), _cjsNormalizeSpec(spec), false));
   if (res.kind === "builtin") return _cjsGetBuiltin(res.spec);
   if (res.kind === "json") {
     if (_ObjectHasOwn(_cjsCache, res.path)) return _cjsCache[res.path].exports;
@@ -1862,6 +1937,7 @@ function _cjsRequire(fromPath, spec) {
   throw new _Error("Cannot find module '" + String(spec) + "'");
 }
 _ObjectDefineProperty(globalThis, "__vael_cjs_exec", { value: _cjsExec, enumerable: false, configurable: false, writable: false });
+_ObjectDefineProperty(globalThis, Symbol.for("__vael_cjs_esm_transform__"), { value: function(source, filename, dirname) { return _dynTransform(source, "file://" + filename, "cjs", filename); }, enumerable: false, configurable: false, writable: false });
 """)
     out.push_str("for (const _k of [\"setImmediate\", \"clearImmediate\", \"process\", \"Buffer\", \"global\", \"require\", \"Channel\", \"TracingChannel\", \"Deno\"]) {\n")
     out.push_str("  if (_ObjectHasOwn(globalThis, _k)) {\n")
@@ -2810,7 +2886,7 @@ priv fn rewrite_eval_module_imports(source: str, referrer: str) -> str {
                     i += 1u64
                     continue
                 }
-                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(source, tokens[i + 1u64]) == "type" {
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(source, tokens[i + 1u64]) == "type" && i + 2u64 < n && (tokens[i + 2u64].kind != .Ident || vaeljs.swc.token_text(source, tokens[i + 2u64]) != "from") && tokens[i + 2u64].kind != .Comma && tokens[i + 2u64].kind != .Semi {
                     i += 2u64
                     continue
                 }
@@ -2992,18 +3068,24 @@ priv fn process_static_edge(
         return
     }
     if spec.starts_with("npm:") {
-        if !visited.contains(spec) {
-            let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, rt.packages_root.clone(), spec)?
-            let canon = canonicalize_path(resolved_path)
-            vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
-                vaeljs.worker.PermissionDenied { domain, target, .. } => {
-                    fail Error.Permission { domain, target }
-                }
+        let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, rt.packages_root.clone(), spec)?
+        let canon = canonicalize_path(resolved_path)
+        vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
+            vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                fail Error.Permission { domain, target }
             }
-            let _ = visited.insert(spec.clone())
-            let dep_rewritten = rewrite_and_register_module(rt, canon, dep_src, mut visited, depth + 1u32)?
-            rt.register_module(spec, dep_rewritten)?
         }
+        let npm_url = path_to_file_url(canon)
+        if !visited.contains(npm_url) {
+            let _ = visited.insert(npm_url.clone())
+            let dep_rewritten = rewrite_and_register_module(rt, canon, dep_src, mut visited, depth + 1u32)?
+            rt.register_module(npm_url, dep_rewritten)?
+        }
+        edits.push(SourceEdit {
+            start: spec_tok.start,
+            end: replace_end,
+            replacement: vaeljs.swc.js_string_literal(npm_url),
+        })
         return
     }
 
@@ -3053,18 +3135,24 @@ priv fn process_static_edge(
         if vaeljs.manifest.is_external_source_specifier(mapped) {
             dep_path = resolve_external_module_path(rt.permissions, rt.manifest_dir, mapped)?
         } else if mapped.starts_with("npm:") {
-            if !visited.contains(spec) {
-                let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, rt.packages_root.clone(), mapped)?
-                let canon = canonicalize_path(resolved_path)
-                vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
-                    vaeljs.worker.PermissionDenied { domain, target, .. } => {
-                        fail Error.Permission { domain, target }
-                    }
+            let (resolved_path, dep_src) = load_npm_module(rt.permissions, dirname_of(current_path), rt.manifest_dir, rt.packages_root.clone(), mapped)?
+            let canon = canonicalize_path(resolved_path)
+            vaeljs.worker.check_op_permission(rt.permissions, "read", canon) catch {
+                vaeljs.worker.PermissionDenied { domain, target, .. } => {
+                    fail Error.Permission { domain, target }
                 }
-                let _ = visited.insert(spec.clone())
-                let dep_rewritten = rewrite_and_register_module(rt, canon, dep_src, mut visited, depth + 1u32)?
-                rt.register_module(spec, dep_rewritten)?
             }
+            let npm_url = path_to_file_url(canon)
+            if !visited.contains(npm_url) {
+                let _ = visited.insert(npm_url.clone())
+                let dep_rewritten = rewrite_and_register_module(rt, canon, dep_src, mut visited, depth + 1u32)?
+                rt.register_module(npm_url, dep_rewritten)?
+            }
+            edits.push(SourceEdit {
+                start: spec_tok.start,
+                end: replace_end,
+                replacement: vaeljs.swc.js_string_literal(npm_url),
+            })
             return
         } else if vaeljs.module_policy.is_path_specifier(mapped) {
             dep_path = canonicalize_path(std.path.normalize(std.path.join(rt.manifest_dir, mapped)))
@@ -3216,7 +3304,7 @@ priv fn rewrite_and_register_module(
                     i += 1u64
                     continue
                 }
-                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[i + 1u64]) == "type" {
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[i + 1u64]) == "type" && i + 2u64 < n && (tokens[i + 2u64].kind != .Ident || vaeljs.swc.token_text(current_source, tokens[i + 2u64]) != "from") && tokens[i + 2u64].kind != .Comma && tokens[i + 2u64].kind != .Semi {
                     i += 2u64
                     continue
                 }
@@ -3249,7 +3337,7 @@ priv fn rewrite_and_register_module(
                 continue
             }
             if brace_depth == 0u32 && txt == "export" {
-                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[i + 1u64]) == "type" {
+                if i + 1u64 < n && tokens[i + 1u64].kind == .Ident && vaeljs.swc.token_text(current_source, tokens[i + 1u64]) == "type" && i + 2u64 < n && (tokens[i + 2u64].kind != .Ident || vaeljs.swc.token_text(current_source, tokens[i + 2u64]) != "from") && tokens[i + 2u64].kind != .Comma && tokens[i + 2u64].kind != .Semi {
                     i += 2u64
                     continue
                 }
