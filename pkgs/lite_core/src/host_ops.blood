@@ -49,6 +49,14 @@ pub extern service HostOps {
 
     priv fn zlib_compress(src: [u8], mode: i32, level: i32, mut dst: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zlib_compress"
     priv fn zlib_decompress(src: [u8], mode: i32, mut dst: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zlib_decompress"
+    priv fn free_buf(ptr: u64) = "vael_lite_free_buf"
+    priv fn crypto_sha256_update_ptr(ctx: std.ffi.MutPtr<u8>, ptr: u64, len: std.ffi.CSize) -> i32 = "vael_lite_crypto_sha256_update_ptr"
+    priv fn zlib_compress_alloc(src_ptr: u64, src_len: std.ffi.CSize, mode: i32, level: i32, mut out_ptr: u64, mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zlib_compress_alloc"
+    priv fn zlib_decompress_alloc(src_ptr: u64, src_len: std.ffi.CSize, mode: i32, mut out_ptr: u64, mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zlib_decompress_alloc"
+    priv fn zstd_compress_alloc(src_ptr: u64, src_len: std.ffi.CSize, mut out_ptr: u64, mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zstd_compress_alloc"
+    priv fn zstd_decompress_alloc(src_ptr: u64, src_len: std.ffi.CSize, max_cap: std.ffi.CSize, mut out_ptr: u64, mut out_len: std.ffi.CSize) -> i32 = "vael_lite_zstd_decompress_alloc"
+    priv fn fs_read_alloc(path: [u8], mut out_ptr: u64, mut out_len: std.ffi.CSize) -> i32 = "vael_lite_fs_read_alloc"
+    priv fn fs_write_ptr(path: [u8], src_ptr: u64, src_len: std.ffi.CSize, append: i32) -> i32 = "vael_lite_fs_write_ptr"
 
     priv fn spawn_sync(program: [u8], argv_blob: [u8], argc: i32, envp_blob: [u8], envc: i32, cwd: [u8], stdin_data: [u8], stdio_flags: i32, timeout_ms: i64, max_buffer: u64, mut out_res_id: u64, mut out_pid: i32, mut out_exit_code: i32, mut out_term_sig: i32, mut out_timed_out: i32, mut out_enobufs: i32, mut out_errno: i32) -> i32 = "vael_lite_spawn_sync"
     priv fn spawn_result_lens(res_id: u64, mut out_len: std.ffi.CSize, mut err_len: std.ffi.CSize) -> i32 = "vael_lite_spawn_result_lens"
@@ -453,7 +461,7 @@ priv fn quick_perms_from_flags(flags: u32) -> vaeljs.module_policy.Permissions {
         read: if (flags & 1u32) != 0u32 { .AllowAll } else { .DenyAll },
         write: if (flags & 2u32) != 0u32 { .AllowAll } else { .DenyAll },
         env: if (flags & 8u32) != 0u32 { .AllowAll } else { .DenyAll },
-        net: .DenyAll,
+        net: if (flags & 16u32) != 0u32 { .AllowAll } else { .DenyAll },
         run: if (flags & 4u32) != 0u32 { .AllowAll } else { .DenyAll },
         ffi: false,
     }
@@ -1286,7 +1294,8 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                 let op_id = op_val.as_f64()?.to_u64()
                 let slot_cfg = default_host_slot_config()
                 let perms = slot_cfg.perms
-                let permissionless = op_id == 15 || op_id == 16 || (op_id >= 30 && op_id <= 35) || (op_id >= 50 && op_id <= 55)
+                let peek_sub: str = ""
+                let permissionless = op_id == 15 || op_id == 16 || (op_id >= 30 && op_id <= 35) || (op_id >= 48 && op_id <= 55)
                 if !permissionless {
                     let need_load = true
                     if op_id == 39 {
@@ -1294,11 +1303,23 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         if (quick & 1u32) != 0u32 {
                             let peek = info.arg(1u32)?
                             defer peek.close()
-                            let peek_sub = peek.as_str()?
+                            peek_sub = peek.as_str()?
                             if peek_sub == "stat_fast" || peek_sub == "readdir_fast" {
                                 need_load = false
                                 perms = quick_perms_from_flags(quick)
                             }
+                        }
+                    } else if op_id == 42 {
+                        let quick42 = HostOps.perm_store_quick_flags(perm_slot)
+                        if (quick42 & 16u32) != 0u32 {
+                            need_load = false
+                            perms = quick_perms_from_flags(quick42)
+                        }
+                    } else if op_id == 56 {
+                        let quick56 = HostOps.perm_store_quick_flags(perm_slot)
+                        if (quick56 & 1u32) != 0u32 {
+                            need_load = false
+                            perms = quick_perms_from_flags(quick56)
                         }
                     }
                     if need_load {
@@ -1860,12 +1881,27 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let r = info.new_string(json)?
                     defer r.close()
                     info.set_return(r)
+                } else if op_id == 56 {
+                    let a1 = info.arg(1u32)?
+                    defer a1.close()
+                    let p1 = a1.as_str()?
+                    if perms.read != .AllowAll {
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    }
+                    let compact = provide { vaeljs.os_native.Native } {
+                        vaeljs.os_native.stat_compact(p1) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                    }
+                    let r = info.new_string(compact)?
+                    defer r.close()
+                    info.set_return(r)
                 } else if op_id == 39 {
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let a2 = info.arg(2u32)?
                     defer a2.close()
-                    let sub = a1.as_str()?
+                    let sub = if peek_sub.is_empty() { a1.as_str()? } else { peek_sub.clone() }
                     let p1 = a2.as_str()?
                     if sub == "stat" {
                         if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
@@ -3530,14 +3566,32 @@ priv fn dispatch_ext_host_ops(op_id: u64, perm_slot: u64, info: vaeljs.quickjs.C
             defer a1.close()
             let p = a1.as_str()?
             let canon_p = if perms.read == .AllowAll { p } else { canonicalize_path(p.clone()) }
-            if check_perm(perms, "read", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
-            let bytes = std.sys.Fs.read(canon_p) catch {
-                std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }
+            if perms.read != .AllowAll {
+                if check_perm(perms, "read", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             }
-            let r = info.new_uint8_array(bytes.view_of())?
-            defer r.close()
-            info.set_return(r)
-            0i32
+            let pb = std.bytes.Bytes.with_capacity(canon_p.len())
+            pb.push_str(canon_p.clone())
+            let out_ptr: u64 = 0u64
+            let out_len = std.ffi.CSize.from_u64(0u64)
+            let rc48 = HostOps.fs_read_alloc(pb.view_of(), mut out_ptr, mut out_len)
+            if rc48 == 0i32 {
+                defer HostOps.free_buf(out_ptr)
+                let r = info.new_uint8_array_ptr(out_ptr, out_len.to_u64())?
+                defer r.close()
+                info.set_return(r)
+                0i32
+            } else if rc48 == -2i32 {
+                let bytes = std.sys.Fs.read(canon_p) catch {
+                    std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }
+                }
+                let r = info.new_uint8_array(bytes.view_of())?
+                defer r.close()
+                info.set_return(r)
+                0i32
+            } else {
+                info.set_error("I/O error reading file")
+                -1i32
+            }
         } else if op_id == 49 {
             let quick49 = HostOps.perm_store_quick_flags(perm_slot)
             if (quick49 & 2u32) != 0u32 {
@@ -3552,7 +3606,9 @@ priv fn dispatch_ext_host_ops(op_id: u64, perm_slot: u64, info: vaeljs.quickjs.C
             defer a2.close()
             let p = a1.as_str()?
             let canon_p = if perms.write == .AllowAll { p } else { canonicalize_write_path(p.clone()) }
-            if check_perm(perms, "write", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
+            if perms.write != .AllowAll {
+                if check_perm(perms, "write", canon_p.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
+            }
             let append = if info.argc() >= 4u32 {
                 let a3 = info.arg(3u32)?
                 defer a3.close()
@@ -3562,14 +3618,18 @@ priv fn dispatch_ext_host_ops(op_id: u64, perm_slot: u64, info: vaeljs.quickjs.C
             }
             // Validate `a2` BEFORE opening/truncating the file: a
             // rejected chunk list must not destroy existing contents.
-            // `a2` is either one Uint8Array or a JS Array of Uint8Array
-            // chunks; the Value API has no `is_array`, so probe with
-            // `as_bytes()` (strictly typed-array/ArrayBuffer on both
-            // engines) and keep the probed bytes for the single case.
+            // `a2` is either one Uint8Array (zero-copy fast path via
+            // `bytes_ptr` + `fs_write_ptr`) or a JS Array of chunks.
             let is_single = true
-            let single_raw = a2.as_bytes() catch {
-                vaeljs.quickjs.Error.InvalidArgument { .. } => { is_single = false; Vec.new<u8>() }
+            let single_ptr: u64 = 0u64
+            let single_len: u64 = 0u64
+            let bv49 = a2.bytes_ptr() catch {
+                vaeljs.quickjs.Error.InvalidArgument { .. } => { is_single = false; vaeljs.quickjs.ByteView { ptr: 0u64, len: 0u64 } }
                 e => { info.set_error(std.text.show(e)); return -1i32 }
+            }
+            if is_single {
+                single_ptr = bv49.ptr
+                single_len = bv49.len
             }
             let nchunks = 0u64
             if !is_single {
@@ -3578,27 +3638,82 @@ priv fn dispatch_ext_host_ops(op_id: u64, perm_slot: u64, info: vaeljs.quickjs.C
                     info.set_error("too many chunks")
                     return -1i32
                 }
-            }
-            let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
-            let fd = std.sys.Fs.open(canon_p, how) catch {
-                std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
-            }
-            defer std.sys.Fs.close_quiet(move fd)
-            if is_single {
-                std.sys.Fs.write_all(fd, single_raw.view_of()) catch {
-                    std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
-                }
-            } else {
                 for ci in 0..nchunks {
                     let chunk = a2.get_index(ci.to_u32())?
                     defer chunk.close()
-                    let raw = chunk.as_bytes()?
+                    let _ = chunk.bytes_ptr()?
+                }
+            }
+            let pb = std.bytes.Bytes.with_capacity(canon_p.len())
+            pb.push_str(canon_p.clone())
+            if is_single {
+                let rcw = HostOps.fs_write_ptr(pb.view_of(), single_ptr, std.ffi.CSize.from_u64(single_len), if append { 1i32 } else { 0i32 })
+                if rcw == 0i32 {
+                    0i32
+                } else if rcw == -2i32 {
+                    let fd = std.sys.Fs.open(canon_p, if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }) catch {
+                        std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                    }
+                    defer std.sys.Fs.close_quiet(move fd)
+                    let raw = a2.as_bytes()?
                     std.sys.Fs.write_all(fd, raw.view_of()) catch {
                         std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
                     }
+                    0i32
+                } else {
+                    info.set_error("I/O error writing file")
+                    -1i32
                 }
+            } else if nchunks == 0u64 {
+                let rcw0 = HostOps.fs_write_ptr(pb.view_of(), 0u64, std.ffi.CSize.from_u64(0u64), if append { 1i32 } else { 0i32 })
+                if rcw0 == 0i32 {
+                    0i32
+                } else if rcw0 == -2i32 {
+                    let fd0 = std.sys.Fs.open(canon_p, if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }) catch {
+                        std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                    }
+                    std.sys.Fs.close_quiet(move fd0)
+                    0i32
+                } else {
+                    info.set_error("I/O error writing file")
+                    -1i32
+                }
+            } else {
+                let wrote_any = false
+                let fast_failed = false
+                for ci in 0..nchunks {
+                    if fast_failed { break }
+                    let chunk = a2.get_index(ci.to_u32())?
+                    defer chunk.close()
+                    let cbv = chunk.bytes_ptr()?
+                    let chunk_append = append || ci > 0u64
+                    let rcw = HostOps.fs_write_ptr(pb.view_of(), cbv.ptr, std.ffi.CSize.from_u64(cbv.len), if chunk_append { 1i32 } else { 0i32 })
+                    if rcw == 0i32 {
+                        wrote_any = true
+                    } else if rcw == -2i32 && !wrote_any && ci == 0u64 {
+                        fast_failed = true
+                    } else {
+                        info.set_error("I/O error writing file")
+                        return -1i32
+                    }
+                }
+                if fast_failed {
+                    let how = if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }
+                    let fd = std.sys.Fs.open(canon_p, how) catch {
+                        std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                    }
+                    defer std.sys.Fs.close_quiet(move fd)
+                    for ci in 0..nchunks {
+                        let chunk = a2.get_index(ci.to_u32())?
+                        defer chunk.close()
+                        let raw = chunk.as_bytes()?
+                        std.sys.Fs.write_all(fd, raw.view_of()) catch {
+                            std.sys.IoError { .. } => { info.set_error("I/O error writing file"); return -1i32 }
+                        }
+                    }
+                }
+                0i32
             }
-            0i32
         } else if op_id == 50 {
             return host_op_sha256_streaming(info)
         } else if op_id == 51 {
@@ -4106,16 +4221,56 @@ priv fn host_op_zlib_family(op_id: u64, info: vaeljs.quickjs.CallInfo) -> i32 ne
     try {
         let a1 = info.arg(1u32)?
         defer a1.close()
-        let raw = a1.as_bytes()?
         let mode: i32 = if op_id == 30u64 || op_id == 31u64 { 2i32 } else if op_id == 32u64 || op_id == 33u64 { 1i32 } else { 0i32 }
         let compress = op_id == 30u64 || op_id == 32u64 || op_id == 34u64
-        let out = zlib_via_native(raw.view_of(), mode, compress) catch {
-            e => { info.set_error(e.message); return -1i32 }
+        let level: i32 = 6i32
+        if info.argc() >= 3u32 {
+            let a2 = info.arg(2u32)?
+            defer a2.close()
+            level = a2.as_f64()?.to_i32()
         }
-        let r = info.new_uint8_array(out.view_of())?
-        defer r.close()
-        info.set_return(r)
-        0i32
+        let is_single = true
+        let bv = a1.bytes_ptr() catch {
+            vaeljs.quickjs.Error.InvalidArgument { .. } => { is_single = false; vaeljs.quickjs.ByteView { ptr: 0u64, len: 0u64 } }
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        if is_single {
+            let out_ptr: u64 = 0u64
+            let out_len = std.ffi.CSize.from_u64(0u64)
+            let rc = if compress {
+                HostOps.zlib_compress_alloc(bv.ptr, std.ffi.CSize.from_u64(bv.len), mode, level, mut out_ptr, mut out_len)
+            } else {
+                HostOps.zlib_decompress_alloc(bv.ptr, std.ffi.CSize.from_u64(bv.len), mode, mut out_ptr, mut out_len)
+            }
+            if rc == 0i32 {
+                defer HostOps.free_buf(out_ptr)
+                let r = info.new_uint8_array_ptr(out_ptr, out_len.to_u64())?
+                defer r.close()
+                info.set_return(r)
+                0i32
+            } else if rc == -1i32 {
+                let raw = a1.as_bytes()?
+                let out = zlib_fallback_bytes(raw.view_of(), mode, compress) catch {
+                    e => { info.set_error(e.message); return -1i32 }
+                }
+                let r = info.new_uint8_array(out.view_of())?
+                defer r.close()
+                info.set_return(r)
+                0i32
+            } else {
+                info.set_error(if compress { "zlib compress failed" } else { "zlib decompress failed" })
+                -1i32
+            }
+        } else {
+            let raw = a1.as_bytes()?
+            let out = zlib_via_native(raw.view_of(), mode, compress) catch {
+                e => { info.set_error(e.message); return -1i32 }
+            }
+            let r = info.new_uint8_array(out.view_of())?
+            defer r.close()
+            info.set_return(r)
+            0i32
+        }
     } catch {
         e => {
             info.set_error(std.text.show(e))
@@ -4209,6 +4364,34 @@ priv fn host_op_sha256_streaming(info: vaeljs.quickjs.CallInfo) -> i32 needs { v
         info.set_return(r)
         return 0i32
     }
+    let is_single50 = true
+    let bv50 = a1.bytes_ptr() catch {
+        vaeljs.quickjs.Error.InvalidArgument { .. } => { is_single50 = false; vaeljs.quickjs.ByteView { ptr: 0u64, len: 0u64 } }
+        e => { HostOps.crypto_sha256_free(ctx); info.set_error(std.text.show(e)); return -1i32 }
+    }
+    if is_single50 {
+        if bv50.len > 134217728u64 {
+            HostOps.crypto_sha256_free(ctx)
+            info.set_error("joined chunks exceed 128 MiB")
+            return -1i32
+        }
+        if HostOps.crypto_sha256_update_ptr(ctx, bv50.ptr, std.ffi.CSize.from_u64(bv50.len)) != 0i32 {
+            HostOps.crypto_sha256_free(ctx)
+            info.set_error("sha256 update failed")
+            return -1i32
+        }
+        let out = std.bytes.Bytes.zeroed(32u64)
+        if HostOps.crypto_sha256_final(ctx, mut out.slice_mut(0, 32u64)) != 0i32 {
+            info.set_error("sha256 final failed")
+            return -1i32
+        }
+        let r = info.new_uint8_array(out.view_of()) catch {
+            e => { info.set_error(std.text.show(e)); return -1i32 }
+        }
+        defer r.close()
+        info.set_return(r)
+        return 0i32
+    }
     let nchunks = a1.array_len() catch {
         e => { HostOps.crypto_sha256_free(ctx); info.set_error(std.text.show(e)); return -1i32 }
     }
@@ -4223,17 +4406,17 @@ priv fn host_op_sha256_streaming(info: vaeljs.quickjs.CallInfo) -> i32 needs { v
             e => { HostOps.crypto_sha256_free(ctx); info.set_error(std.text.show(e)); return -1i32 }
         }
         defer chunk.close()
-        let raw = chunk.as_bytes() catch {
+        let cbv = chunk.bytes_ptr() catch {
             e => { HostOps.crypto_sha256_free(ctx); info.set_error(std.text.show(e)); return -1i32 }
         }
-        let clen = raw.view_of().len()
+        let clen = cbv.len
         if total + clen > 134217728u64 {
             HostOps.crypto_sha256_free(ctx)
             info.set_error("joined chunks exceed 128 MiB")
             return -1i32
         }
         total = total + clen
-        if HostOps.crypto_sha256_update(ctx, raw.view_of()) != 0i32 {
+        if HostOps.crypto_sha256_update_ptr(ctx, cbv.ptr, std.ffi.CSize.from_u64(clen)) != 0i32 {
             HostOps.crypto_sha256_free(ctx)
             info.set_error("sha256 update failed")
             return -1i32
@@ -4257,9 +4440,6 @@ priv fn host_op_zstd_decompress(info: vaeljs.quickjs.CallInfo) -> i32 needs { va
         e => { info.set_error(std.text.show(e)); return -1i32 }
     }
     defer a1.close()
-    let buf = host_join_chunks(a1) catch {
-        e => { info.set_error(std.text.show(e)); return -1i32 }
-    }
     let max_cap: u64 = 134217728u64
     if info.argc() >= 3u32 {
         let a2 = info.arg(2u32) catch {
@@ -4276,6 +4456,34 @@ priv fn host_op_zstd_decompress(info: vaeljs.quickjs.CallInfo) -> i32 needs { va
         if parsed_cap > 0u64 && parsed_cap < max_cap {
             max_cap = parsed_cap
         }
+    }
+    let is_single = true
+    let bv = a1.bytes_ptr() catch {
+        vaeljs.quickjs.Error.InvalidArgument { .. } => { is_single = false; vaeljs.quickjs.ByteView { ptr: 0u64, len: 0u64 } }
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    if is_single {
+        let out_ptr: u64 = 0u64
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = HostOps.zstd_decompress_alloc(bv.ptr, std.ffi.CSize.from_u64(bv.len), std.ffi.CSize.from_u64(max_cap), mut out_ptr, mut out_len)
+        if rc == 0i32 {
+            defer HostOps.free_buf(out_ptr)
+            let r = info.new_uint8_array_ptr(out_ptr, out_len.to_u64()) catch {
+                e => { info.set_error(std.text.show(e)); return -1i32 }
+            }
+            defer r.close()
+            info.set_return(r)
+            return 0i32
+        }
+        if rc == -1i32 {
+            info.set_error("zstd unavailable")
+            return -1i32
+        }
+        info.set_error("zstd decompress failed")
+        return -1i32
+    }
+    let buf = host_join_chunks(a1) catch {
+        e => { info.set_error(std.text.show(e)); return -1i32 }
     }
     let frame_size = HostOps.zstd_frame_size(buf.view_of())
     if frame_size == -3i64 {
@@ -4313,6 +4521,31 @@ priv fn host_op_zstd_compress(info: vaeljs.quickjs.CallInfo) -> i32 needs { vael
         e => { info.set_error(std.text.show(e)); return -1i32 }
     }
     defer a1.close()
+    let is_single = true
+    let bv = a1.bytes_ptr() catch {
+        vaeljs.quickjs.Error.InvalidArgument { .. } => { is_single = false; vaeljs.quickjs.ByteView { ptr: 0u64, len: 0u64 } }
+        e => { info.set_error(std.text.show(e)); return -1i32 }
+    }
+    if is_single {
+        let out_ptr: u64 = 0u64
+        let out_len = std.ffi.CSize.from_u64(0u64)
+        let rc = HostOps.zstd_compress_alloc(bv.ptr, std.ffi.CSize.from_u64(bv.len), mut out_ptr, mut out_len)
+        if rc == 0i32 {
+            defer HostOps.free_buf(out_ptr)
+            let r = info.new_uint8_array_ptr(out_ptr, out_len.to_u64()) catch {
+                e => { info.set_error(std.text.show(e)); return -1i32 }
+            }
+            defer r.close()
+            info.set_return(r)
+            return 0i32
+        }
+        if rc == -1i32 {
+            info.set_error("zstd unavailable")
+            return -1i32
+        }
+        info.set_error("zstd compress failed")
+        return -1i32
+    }
     let buf = host_join_chunks(a1) catch {
         e => { info.set_error(std.text.show(e)); return -1i32 }
     }

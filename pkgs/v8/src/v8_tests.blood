@@ -296,3 +296,59 @@ test "v8 import.meta.url percent-encodes backslash in POSIX filenames" {
         assert(!rel_ns.contains("\\rel"))
     }
 }
+
+
+test "v8 Value.bytes_ptr zero-copy views and long as_str" {
+    provide { Native } {
+        let iso = Isolate.new()?
+        defer iso.close()
+
+        let sub = iso.eval_value("new Uint8Array([9, 8, 7, 6, 5]).subarray(1, 4)", "sub.js")?
+        defer sub.close()
+        let bv = sub.bytes_ptr()?
+        assert(bv.len == 3u64)
+        assert(bv.ptr != 0u64)
+
+        let big = iso.eval_value("new Uint8Array(70000)", "big.js")?
+        defer big.close()
+        let bv_big = big.bytes_ptr()?
+        assert(bv_big.len == 70000u64)
+        assert(bv_big.ptr != 0u64)
+
+        let empty = iso.eval_value("new Uint8Array(0)", "empty.js")?
+        defer empty.close()
+        let bv_empty = empty.bytes_ptr()?
+        assert(bv_empty.len == 0u64)
+
+        let ab = iso.eval_value("new Uint8Array([1, 2, 3]).buffer", "ab.js")?
+        defer ab.close()
+        let bv_ab = ab.bytes_ptr()?
+        assert(bv_ab.len == 3u64)
+        assert(bv_ab.ptr != 0u64)
+
+        let bad = iso.new_string("not-bytes")?
+        defer bad.close()
+        let failed = try {
+            let _bv = bad.bytes_ptr()?
+            false
+        } catch {
+            Error.InvalidArgument { .. } => true,
+            Error.OutOfMemory { .. } => false,
+            Error.Exception { .. } => false,
+            Error.PendingPromise { .. } => false,
+            Error.BufferTooSmall { .. } => false,
+        }
+        assert(failed)
+
+        let short_s = iso.new_string("short")?
+        defer short_s.close()
+        assert(short_s.as_str()? == "short")
+
+        let long_s = iso.eval_value("'x'.repeat(300)", "long.js")?
+        defer long_s.close()
+        let long_str = long_s.as_str()?
+        assert(long_str.len() == 300u64)
+        assert(long_str.starts_with("xxx"))
+    }
+}
+

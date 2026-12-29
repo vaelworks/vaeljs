@@ -177,6 +177,12 @@ pub shareable extern service Native {
         mut out_len: std.ffi.CSize,
     ) -> i32 = "vael_qjs_val_as_bytes"
 
+    priv fn val_bytes_ptr(
+        val: std.ffi.MutPtr<u8>,
+        mut out_ptr: u64,
+        mut out_len: std.ffi.CSize,
+    ) -> i32 = "vael_qjs_val_bytes_ptr"
+
     priv fn val_get_prop(
         obj: std.ffi.MutPtr<u8>,
         key: [u8],
@@ -220,6 +226,7 @@ pub shareable extern service Native {
     priv fn call_argc(info: std.ffi.MutPtr<u8>) -> u64 = "vael_qjs_call_argc"
     priv fn call_arg(info: std.ffi.MutPtr<u8>, idx: u32) -> Option<std.ffi.MutPtr<u8>> = "vael_qjs_call_arg"
     priv fn call_ctx(info: std.ffi.MutPtr<u8>) -> Option<std.ffi.MutPtr<u8>> = "vael_qjs_call_ctx"
+    priv fn call_new_uint8_array_ptr(info: std.ffi.MutPtr<u8>, data_ptr: u64, len: std.ffi.CSize) -> Option<std.ffi.MutPtr<u8>> = "vael_qjs_call_new_uint8_array_ptr"
     priv fn call_set_return(info: std.ffi.MutPtr<u8>, val: std.ffi.MutPtr<u8>) = "vael_qjs_call_set_return"
     priv fn call_set_error(info: std.ffi.MutPtr<u8>, msg: [u8]) = "vael_qjs_call_set_error"
 

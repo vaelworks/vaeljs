@@ -404,6 +404,17 @@ pub fn Context.eval_bytecode(ctx: Context, bytecode: [u8]) -> str needs { Native
 
 /// Typed, owned QuickJS value handle. Must be released with `Value.close` before its
 /// owning `Context` is closed.
+/// Zero-copy borrowed view of a JS `ArrayBufferView`/`ArrayBuffer` backing store.
+/// `ptr` is a transient raw view of the backing store: it is invalidated by
+/// `Value.close`, GC, buffer detach, buffer resize, or any JS re-entry, and
+/// must only be used while the owning `Value` is alive and no JS has run since
+/// the view was taken. Detached buffers are rejected by `Value.bytes_ptr`.
+@derive(Copy)
+pub struct ByteView {
+    pub ptr: u64,
+    pub len: u64,
+}
+
 pub linear struct Value {
     priv ptr: std.ffi.MutPtr<u8>,
 }
@@ -486,6 +497,14 @@ pub fn CallInfo.new_uint8_array(info: CallInfo, data: [u8]) -> Value needs { Nat
         fail Error.OutOfMemory { detail: "failed to allocate Uint8Array" }
     }
     Value { ptr }
+}
+
+/// Creates a JS `Uint8Array` inside the callback's active context from a raw pointer/length (copies into a fresh JS `ArrayBuffer`).
+pub fn CallInfo.new_uint8_array_ptr(info: CallInfo, ptr: u64, len: u64) -> Value needs { Native } fails { Error } {
+    let .Some(new_ptr) = Native.call_new_uint8_array_ptr(info.ptr, ptr, std.ffi.CSize.from_u64(len)) else {
+        fail Error.OutOfMemory { detail: "failed to allocate Uint8Array" }
+    }
+    Value { ptr: new_ptr }
 }
 
 /// Sets a JS error message to throw when this callback returns non-zero.
@@ -620,13 +639,38 @@ pub fn Value.as_f64(v: Value) -> f64 needs { Native } fails { Error } {
 
 /// Converts `v` to a UTF-8 `str` via JS `ToString`.
 pub fn Value.as_str(v: Value) -> str needs { Native } fails { Error } {
-    let out = std.bytes.Bytes.zeroed(DEFAULT_OUT_CAP)
+    let out = std.bytes.Bytes.zeroed(256)
     let out_len = std.ffi.CSize.from_u64(0)
-    let rc = Native.val_as_str(v.ptr, mut out.slice_mut(0, DEFAULT_OUT_CAP), mut out_len)
+    let rc = Native.val_as_str(v.ptr, mut out.slice_mut(0, 256), mut out_len)
+    if rc == QJS_ERR_BUF_SMALL {
+        let need = out_len.to_u64()
+        let cap: u64 = if need == 0u64 { 256u64 } else { need }
+        let big = std.bytes.Bytes.zeroed(cap)
+        let big_len = std.ffi.CSize.from_u64(0)
+        let rc2 = Native.val_as_str(v.ptr, mut big.slice_mut(0, cap), mut big_len)
+        if rc2 != QJS_OK {
+            fail Error.Exception { message: "failed to convert value to string" }
+        }
+        return slice_to_str(big.view_of(), big_len.to_u64(), "")
+    }
     if rc != QJS_OK {
         fail Error.Exception { message: "failed to convert value to string" }
     }
     slice_to_str(out.view_of(), out_len.to_u64(), "")
+}
+
+/// Returns a zero-copy borrowed view of any JS `ArrayBufferView`/`ArrayBuffer` backing store.
+/// The returned `ptr` is transient: it is invalidated by `Value.close`, GC,
+/// buffer detach, buffer resize, or any JS re-entry. Detached buffers and
+/// non-buffer values fail with `Error.InvalidArgument`.
+pub fn Value.bytes_ptr(v: Value) -> ByteView needs { Native } fails { Error } {
+    let out_ptr: u64 = 0u64
+    let out_len = std.ffi.CSize.from_u64(0)
+    let rc = Native.val_bytes_ptr(v.ptr, mut out_ptr, mut out_len)
+    if rc != QJS_OK {
+        fail Error.InvalidArgument { detail: "value is not an ArrayBufferView or ArrayBuffer" }
+    }
+    ByteView { ptr: out_ptr, len: out_len.to_u64() }
 }
 
 /// Extracts raw bytes from a JS `Uint8Array` or `ArrayBuffer`.
