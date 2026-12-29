@@ -10,3 +10,6 @@
 [submodule "editors/fresh"]
 	path = editors/fresh
 	url = https://github.com/vaelworks/fresh-vaeljs.git
+[submodule "editors/visual-studio"]
+	path = editors/visual-studio
+	url = https://github.com/vaelworks/vaeljs-vs-plugin.git

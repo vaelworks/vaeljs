@@ -13,7 +13,7 @@ All integrations target the same file types: `.vts` and `.vjs` scripts
 
 | Editor | Path | Upstream / notes |
 | --- | --- | --- |
-| VS Code / Open VSX | [`editors/vscode`](vscode) | [`vaelworks/vaeljs-vscode-plugin`](https://github.com/vaelworks/vaeljs-vscode-plugin) — full extension (grammar, `vjs lsp`), also on Open VSX; git submodule |
+| VS Code / Open VSX | [`editors/vscode`](vscode) | [`vaelworks/vaeljs-vscode-plugin`](https://github.com/vaelworks/vaeljs-vscode-plugin) — full extension (grammar, `vjs lsp`), also on Open VSX; published to both marketplaces via OIDC Trusted Publishing only (no token secrets); git submodule |
 | Zed | [`editors/zed`](zed) | [`vaelworks/zed-vaeljs`](https://github.com/vaelworks/zed-vaeljs) — Zed extension wrapping `vjs lsp`; git submodule |
 | Neovim | [`editors/neovim`](neovim) | [`vaelworks/vaeljs.nvim`](https://github.com/vaelworks/vaeljs.nvim) — Neovim plugin: filetype detection, Vim syntax overlays + built-in TS/JS tree-sitter, and `vjs lsp` integration; git submodule |
 | Fresh | [`editors/fresh`](fresh) | [`vaelworks/fresh-vaeljs`](https://github.com/vaelworks/fresh-vaeljs) — Fresh editor integration; git submodule |
@@ -22,7 +22,7 @@ All integrations target the same file types: `.vts` and `.vjs` scripts
 | Vim | [`editors/vim`](vim) | In-repo `ftdetect`/`syntax` for Vim 8+/9+ (classic POSIX `vi` unsupported) — see [`editors/vim/README.md`](vim/README.md); Neovim users should use `editors/neovim` |
 | Helix | [`editors/helix`](helix) | In-repo `languages.toml` registering `vjs-lsp` (`vjs lsp`) for `vaeljs` (`.vts`), `vaeljs-js` (`.vjs`), and `vael.jsonc` — see [`editors/helix/README.md`](helix/README.md) |
 | JetBrains IDEs | [`editors/jetbrains`](jetbrains) | In-repo TextMate bundle (`package.json` + `syntaxes/vaeljs.tmLanguage.json`) for IntelliJ IDEA / WebStorm / Rider / Fleet, with `vjs lsp` via LSP4IJ or built-in LSP — see [`editors/jetbrains/README.md`](jetbrains/README.md) |
-| Visual Studio | [`editors/visual-studio`](visual-studio) | In-repo TextMate grammar (`vaeljs.tmLanguage.json`) + `language-configuration.json` for `%USERPROFILE%\.vs\Extensions\vaeljs\` (highlighting only) — see [`editors/visual-studio/README.md`](visual-studio/README.md) |
+| Visual Studio | [`editors/visual-studio`](visual-studio) | [`vaelworks/vaeljs-vs-plugin`](https://github.com/vaelworks/vaeljs-vs-plugin) — TextMate grammar (`Grammars/vaeljs.tmLanguage.json`) + `language-configuration.json` VSIX extension (highlighting only), also installable manually under `%USERPROFILE%\.vs\Extensions\vaeljs\`; published to the Visual Studio Marketplace via OIDC Trusted Publishing only (`VsixPublisher.exe -oidc`, no token secrets); git submodule — see [`editors/visual-studio/README.md`](visual-studio/README.md) |
 | OpenIDEA | [`editors/openidea`](openidea) | In-repo `vaeljs.json` config (file associations + `vjs lsp` + reused TextMate grammar) for OpenIDEA — see [`editors/openidea/README.md`](openidea/README.md) |
 | Emacs | [`editors/emacs`](emacs) | In-repo `vaeljs-mode.el` major modes (`vaeljs-ts-mode`/`vaeljs-mode`) with Eglot + lsp-mode registration for `vjs lsp` — see [`editors/emacs/README.md`](emacs/README.md) |
 | bat / delta | [`editors/bat`](bat) | In-repo `VaelJS.sublime-syntax` for bat and git-delta (highlighting only) — see [`editors/bat/README.md`](bat/README.md) |
@@ -46,14 +46,19 @@ that consumes LSP. TTT configures `vjs lsp` directly via its settings
 (see [`editors/ttt/README.md`](ttt/README.md)); Nano, Vim, Visual
 Studio, and bat/delta provide syntax highlighting only and do not
 configure `vjs lsp`. VS Code, Zed, Neovim, and Fresh wire it up in
-their submodule plugins; Helix, JetBrains, OpenIDEA, and Emacs wire
+their submodule plugins (Visual Studio's submodule plugin is
+highlighting-only and does not configure `vjs lsp`); Helix, JetBrains, OpenIDEA, and Emacs wire
 it up via their in-repo configurations above.
 
 ## Git submodules
 
-The VS Code, Zed, Neovim, and Fresh integrations live in
+The VS Code, Visual Studio, Zed, Neovim, and Fresh integrations live in
 [`vaelworks`](https://github.com/vaelworks) repositories vendored here
-as git submodules. After cloning, initialise them with:
+as git submodules. Both the VS Code (`editors/vscode`) and Visual
+Studio (`editors/visual-studio`) extensions publish to their
+marketplaces via GitHub Actions OIDC Trusted Publishing only — no
+token secrets are stored in either publishing repository. After
+cloning, initialise them with:
 
 ```sh
 git submodule update --init --recursive
