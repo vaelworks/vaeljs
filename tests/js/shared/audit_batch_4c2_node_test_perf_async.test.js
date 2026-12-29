@@ -516,7 +516,7 @@ test("NTEST-14b: Windows drive, extended-prefix, and UNC path helpers", () => {
     // exercise them with bootstrap shims; the string logic is
     // platform-independent, so these assertions hold on POSIX too.
     const source = readFileSync(fileURLToPath(new URL(
-        "../../../vaeljs-node-core/src/js/test.js", import.meta.url,
+        "../fixtures/node-core-js/test.js", import.meta.url,
     )), "utf8");
     const start = source.indexOf("const windowsDriveAbsoluteRe");
     const end = source.indexOf("function captureFilePath()");
