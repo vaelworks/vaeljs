@@ -10370,6 +10370,46 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
   // === MessagePort, MessageChannel, BroadcastChannel, WebSocket ===
   if (typeof globalThis.MessageChannel !== "function") {
     const _kPortConstruct = Symbol("vael.messageport");
+    // Node's global MessagePort is an EventEmitter: `.on("message", fn)`
+    // listeners receive the raw deserialized payload (not a
+    // MessageEvent), and subscribing starts the port. V8/native hosts
+    // provide that port natively; this fallback class (QuickJS/lite)
+    // must offer the same surface or `port.on` is "not a function".
+    // Captured at install time so later guest poisoning of
+    // Array.prototype push/splice/slice cannot break delivery.
+    const _mpSlice = Function.prototype.call.bind(Array.prototype.slice);
+    const _mpSplice = Function.prototype.call.bind(Array.prototype.splice);
+    const _mpShift = Function.prototype.call.bind(Array.prototype.shift);
+    const _mpCall = Function.prototype.call;
+    const _mpDefine = Object.defineProperty;
+    const _mpOnceOrig = new WeakMap();
+    const _mpOnceSet = Function.prototype.call.bind(WeakMap.prototype.set);
+    const _mpOnceGet = Function.prototype.call.bind(WeakMap.prototype.get);
+    function _mpOrigOf(fn) {
+      try { return _mpOnceGet(_mpOnceOrig, fn); } catch { return undefined; }
+    }
+    function _mpDefinePush(arr, value) {
+      _mpDefine(arr, arr.length, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
+    }
+    function _mpEmitterList(port, type, create) {
+      let list = port._eeListeners[type];
+      if (!list && create) {
+        list = [];
+        port._eeListeners[type] = list;
+      }
+      return list || null;
+    }
+    function _mpEmit(port, type, arg) {
+      const list = _mpEmitterList(port, type, false);
+      if (!list || list.length === 0) return;
+      const snapshot = _mpSlice(list);
+      for (let i = 0; i < snapshot.length; i++) {
+        _mpCall.call(snapshot[i], port, arg);
+      }
+    }
+    function _mpIsEmitterType(key) {
+      return key === "message" || key === "close" || key === "messageerror";
+    }
     class MessagePort extends globalThis.EventTarget {
       constructor(token) {
         if (token !== _kPortConstruct) throw new TypeError("Illegal constructor");
@@ -10380,6 +10420,58 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         this._started = false;
         this._queue = [];
         this._onmessage = null;
+        this._eeListeners = Object.create(null);
+      }
+      on(type, fn) {
+        if (typeof fn !== "function") throw new TypeError('The "listener" argument must be of type function');
+        const key = String(type);
+        if (_mpIsEmitterType(key)) {
+          _mpDefinePush(_mpEmitterList(this, key, true), fn);
+          if (key === "message") this.start();
+          return this;
+        }
+        this.addEventListener(key, fn);
+        return this;
+      }
+      addListener(type, fn) {
+        return this.on(type, fn);
+      }
+      once(type, fn) {
+        if (typeof fn !== "function") throw new TypeError('The "listener" argument must be of type function');
+        const key = String(type);
+        const self = this;
+        function wrapper(arg) {
+          self.off(key, wrapper);
+          return _mpCall.call(fn, self, arg);
+        }
+        _mpOnceSet(_mpOnceOrig, wrapper, fn);
+        return this.on(key, wrapper);
+      }
+      off(type, fn) {
+        const key = String(type);
+        if (_mpIsEmitterType(key)) {
+          const list = _mpEmitterList(this, key, false);
+          if (list) {
+            for (let i = list.length - 1; i >= 0; i--) {
+              if (list[i] === fn || _mpOrigOf(list[i]) === fn) { _mpSplice(list, i, 1); break; }
+            }
+          }
+          return this;
+        }
+        this.removeEventListener(key, fn);
+        return this;
+      }
+      removeListener(type, fn) {
+        return this.off(type, fn);
+      }
+      removeAllListeners(type) {
+        if (type === undefined) {
+          this._eeListeners = Object.create(null);
+          return this;
+        }
+        const key = String(type);
+        if (_mpIsEmitterType(key)) this._eeListeners[key] = [];
+        return this;
       }
       get onmessage() { return this._onmessage; }
       set onmessage(fn) {
@@ -10393,10 +10485,18 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       start() {
         if (this._started || this._closed) return;
         this._started = true;
+        let firstError;
+        let hasError = false;
         while (this._queue.length > 0 && !this._closed) {
-          const ev = this._queue.shift();
-          this.dispatchEvent(ev);
+          const entry = _mpShift(this._queue);
+          try {
+            this.dispatchEvent(entry.ev);
+            _mpEmit(this, "message", entry.data);
+          } catch (e) {
+            if (!hasError) { hasError = true; firstError = e; }
+          }
         }
+        if (hasError) throw firstError;
       }
       postMessage(data) {
         if (this._closed || !this._peer || this._peer._closed) return;
@@ -10405,17 +10505,24 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         globalThis.queueMicrotask(() => {
           if (peer._closed) return;
           const ev = new BootMessageEvent("message", { __proto__: null, data: cloned });
-          if (peer._started) peer.dispatchEvent(ev);
-          else peer._queue.push(ev);
+          const entry = Object.create(null);
+          entry.ev = ev;
+          entry.data = cloned;
+          if (peer._started) {
+            peer.dispatchEvent(ev);
+            _mpEmit(peer, "message", cloned);
+          } else _mpDefinePush(peer._queue, entry);
         });
       }
       close() {
+        const wasClosed = this._closed;
         this._closed = true;
         this._queue.length = 0;
         if (this._peer) {
           this._peer._peer = null;
           this._peer = null;
         }
+        if (!wasClosed) _mpEmit(this, "close", undefined);
       }
     }
     class MessageChannel {

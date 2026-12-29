@@ -786,3 +786,70 @@ test "live export let updates are visible through lazy builtins" {
         assert(d == "9229,1234")
     }
 }
+
+test "V74 Intl lazy load, getCanonicalLocales DoS guard and prototype pollution hardening" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let out = rt.eval_script(
+            """
+            (() => {
+              let leaked = 0;
+              let result = "no-call";
+              let errName = "";
+              try {
+                Object.defineProperty(Array.prototype, "0", { __proto__: null, configurable: true, set(v) { leaked++; } });
+                Object.defineProperty(Object.prototype, "get", { __proto__: null, configurable: true, get() { return 123; } });
+                Object.defineProperty(Object.prototype, "set", { __proto__: null, configurable: true, get() { return 999; } });
+                result = globalThis.__vael_with_restored_intrinsics(() => {
+                  const wm = new WeakMap();
+                  const wk = {};
+                  wm.set(wk, 42);
+                  return Intl.getCanonicalLocales(["en-US"]).join(",") + ":" + wm.get(wk) + ":" + new Intl.NumberFormat("en").format(1000);
+                });
+              } catch (e) { errName = "ERR"; }
+              try { delete Object.prototype.get; } catch (e) {}
+              try { delete Object.prototype.set; } catch (e) {}
+              try { delete Array.prototype["0"]; } catch (e) {}
+              return result + "|" + leaked + "|" + (errName || "none") + "|" + [].length;
+            })()
+            """,
+            "v74-restored-intrinsics.js",
+        )?
+        assert(out == "en-US:42:1,000|0|none|0")
+    }
+}
+
+test "V74 MessagePort emitter this once stateful type and off removes one" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            const { port1, port2 } = new MessageChannel();
+            const out = [];
+            let thisOk = false;
+            port1.on("message", function (v) { thisOk = this === port1; out.push("on:" + v); });
+            let state = 0;
+            let onceCalls = 0;
+            const typ = { toString() { state++; return state === 1 ? "message" : "close"; } };
+            port2.once(typ, () => { onceCalls++; });
+            let dup = 0;
+            const dupFn = () => { dup++; };
+            port1.on("message", dupFn);
+            port1.on("message", dupFn);
+            port1.off("message", dupFn);
+            port2.postMessage("hi");
+            port1.postMessage("x");
+            port1.postMessage("y");
+            await new Promise((r) => setTimeout(r, 10));
+            out.push("this:" + thisOk);
+            out.push("once:" + onceCalls + ":" + state);
+            out.push("dup:" + dup);
+            export const outStr = out.join("|");
+            """,
+            "v74-messageport.mjs",
+        )?
+        assert(ns == "{\"outStr\":\"on:hi|this:true|once:1:1|dup:1\"}")
+    }
+}
