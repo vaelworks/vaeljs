@@ -1,0 +1,2950 @@
+/// `vaeljs.intl_lite`: Tier 1 ECMA-402 `Intl` implementation for `vaeljs.lite_core` (QuickJS-NG).
+///
+/// The bootstrap JS is self-contained: it captures intrinsics at IIFE entry
+/// (prototype-pollution safe), builds `globalThis.Intl` with
+/// `getCanonicalLocales`, `supportedValuesOf`, `Locale`, `ListFormat`,
+/// `Segmenter`, `DateTimeFormat`, `NumberFormat`, `PluralRules`,
+/// `RelativeTimeFormat`, and `Collator`, and installs it as
+/// writable/non-enumerable/configurable with `Symbol.toStringTag: "Intl"`.
+/// It is evaluated lazily on first `Intl` access via host op 53
+/// (`"__intl__"`) so cold startup parses only the tiny installer.
+namespace vaeljs.intl_lite
+
+/// Self-contained JS source that builds and installs `globalThis.Intl`.
+pub const INTL_BOOTSTRAP_JS: str = """
+(function () {
+  var _g = globalThis;
+  var _Object = Object;
+  var _Array = Array;
+  var _String = String;
+  var _Number = Number;
+  var _Boolean = Boolean;
+  var _Date = Date;
+  var _Math = Math;
+  var _Symbol = Symbol;
+  var _WeakMap = WeakMap;
+  var _JSON = JSON;
+  var _dp = _Object.defineProperty;
+  var _gopd = _Object.getOwnPropertyDescriptor;
+  var _create = _Object.create;
+  var _keys = _Object.keys;
+  var _getProto = _Object.getPrototypeOf;
+  var _arrIsArray = _Array.isArray;
+  var _objProto = _Object.prototype;
+  var _arrProto = _Array.prototype;
+  var _strProto = _String.prototype;
+  var _numProto = _Number.prototype;
+  var _dateProto = _Date.prototype;
+  var _hasOwn = _objProto.hasOwnProperty;
+  var _objHasOwn = _Object.hasOwn;
+  var _Reflect = Reflect;
+  var _reflectHas = _Reflect.has;
+  var _funcProto = Function.prototype;
+  var _wmHas = _funcProto.call.bind(_WeakMap.prototype.has);
+  var _wmGet = _funcProto.call.bind(_WeakMap.prototype.get);
+  var _wmSet = _funcProto.call.bind(_WeakMap.prototype.set);
+  var _dateUTC = _Date.UTC;
+  var _RegExp = RegExp;
+  var _reProto = _RegExp.prototype;
+  var _reExec = _funcProto.call.bind(_reProto.exec);
+  var _reTest = _funcProto.call.bind(_reProto.test);
+  var _strNormalize = _strProto.normalize ? _funcProto.call.bind(_strProto.normalize) : null;
+  var _arrSplice = _funcProto.call.bind(_arrProto.splice);
+  var _arrUnshift = _funcProto.call.bind(_arrProto.unshift);
+  var _arrConcat = _funcProto.call.bind(_arrProto.concat);
+  var _trunc = _Math.trunc;
+  var _objToString = _objProto.toString;
+  var _strSlice = _strProto.slice;
+  var _strCharCodeAt = _strProto.charCodeAt;
+  var _strCodePointAt = _strProto.codePointAt;
+  var _strIndexOf = _strProto.indexOf;
+  var _strToLower = _strProto.toLowerCase;
+  var _strToUpper = _strProto.toUpperCase;
+  var _strTrim = _strProto.trim;
+  var _strSplit = _strProto.split;
+  var _arrJoin = _arrProto.join;
+  var _arrPush = _arrProto.push;
+  var _arrSort = _arrProto.sort;
+  var _arrSlice = _arrProto.slice;
+  var _arrIndexOf = _arrProto.indexOf;
+  var _numToString = _numProto.toString;
+  var _numToFixed = _numProto.toFixed;
+  var _numToExponential = _numProto.toExponential;
+  var _dateNow = _Date.now;
+  var _getTime = _dateProto.getTime;
+  var _getUTCFullYear = _dateProto.getUTCFullYear;
+  var _getUTCMonth = _dateProto.getUTCMonth;
+  var _getUTCDate = _dateProto.getUTCDate;
+  var _getUTCDay = _dateProto.getUTCDay;
+  var _getUTCHours = _dateProto.getUTCHours;
+  var _getUTCMinutes = _dateProto.getUTCMinutes;
+  var _getUTCSeconds = _dateProto.getUTCSeconds;
+  var _getUTCMilliseconds = _dateProto.getUTCMilliseconds;
+  var _getTimezoneOffset = _dateProto.getTimezoneOffset;
+  var _floor = _Math.floor;
+  var _abs = _Math.abs;
+  var _pow = _Math.pow;
+  var _min = _Math.min;
+  var _max = _Math.max;
+  var _isFiniteFn = isFinite;
+  var _parseIntFn = parseInt;
+  var _SYM_ITER = _Symbol.iterator;
+  var _SYM_TAG = _Symbol.toStringTag;
+  var _TypeError = TypeError;
+  var _RangeError = RangeError;
+  var _TE = _TypeError;
+  var _RE = _RangeError;
+  function _p(a, v) { _dp(a, a.length, { __proto__: null, value: v, writable: true, enumerable: true, configurable: true }); return a; }
+  function _def(obj, name, value, writable) {
+    _dp(obj, name, { __proto__: null, value: value, writable: writable !== false, enumerable: false, configurable: true });
+  }
+  function _defConst(obj, name, value) {
+    _dp(obj, name, { __proto__: null, value: value, writable: false, enumerable: false, configurable: true });
+  }
+  function _defGet(obj, name, get) {
+    _dp(obj, name, { __proto__: null, get: get, enumerable: false, configurable: true });
+  }
+  function _tagCtor(fn, tag) {
+    if (fn && fn.prototype) _defConst(fn.prototype, _SYM_TAG, tag);
+  }
+  function _isObj(v) { return (typeof v === "object" && v !== null) || typeof v === "function"; }
+  function _toStr(v) {
+    if (typeof v === "symbol") throw new _TE("Cannot convert a Symbol value to a string");
+    return _String(v);
+  }
+  function _toNum(v) {
+    if (typeof v === "symbol" || typeof v === "bigint") throw new _TE("Cannot convert value to a number");
+    return _Number(v);
+  }
+  function _toBool(v) { return _Boolean(v); }
+  function _opts(o) {
+    if (o === undefined) return _create(null);
+    if (o === null) throw new _TE("Options must be an object");
+    if (!_isObj(o)) throw new _TE("Options must be an object");
+    return o;
+  }
+  function _enumOpt(o, key, allowed, defv) {
+    var v = o[key];
+    if (v === undefined) return defv;
+    v = _toStr(v);
+    for (var i = 0; i < allowed.length; i++) if (allowed[i] === v) return v;
+    throw new _RE("Invalid value for option " + key);
+  }
+  function _strOpt(o, key) {
+    var v = o[key];
+    if (v === undefined) return undefined;
+    return _toStr(v);
+  }
+  function _boolOpt(o, key, defv) {
+    var v = o[key];
+    if (v === undefined) return defv;
+    return _toBool(v);
+  }
+  function _digitOpt(o, key, defv, lo, hi) {
+    var v = o[key];
+    if (v === undefined) return defv;
+    var n = _toNum(v);
+    if (n !== n || !_isFiniteFn(n)) throw new _RE("Invalid numeric option " + key);
+    n = _floor(n);
+    if (n < lo || n > hi) throw new _RE("Numeric option out of range: " + key);
+    return n;
+  }
+  function _inList(list, v) {
+    for (var i = 0; i < list.length; i++) if (list[i] === v) return true;
+    return false;
+  }
+  function _lower(s) { return _strToLower.call(s); }
+  function _upper(s) { return _strToUpper.call(s); }
+  function _strCmp(a, b) { return a < b ? -1 : a > b ? 1 : 0; }
+  function _pad2(n) { return n < 10 ? "0" + n : "" + n; }
+  function _isAlpha(s) {
+    if (!s || !s.length) return false;
+    for (var i = 0; i < s.length; i++) {
+      var c = _strCharCodeAt.call(s, i);
+      if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122))) return false;
+    }
+    return true;
+  }
+  function _isDigitStr(s) {
+    if (!s || !s.length) return false;
+    for (var i = 0; i < s.length; i++) {
+      var c = _strCharCodeAt.call(s, i);
+      if (c < 48 || c > 57) return false;
+    }
+    return true;
+  }
+  function _isAlnum(s) {
+    if (!s || !s.length) return false;
+    for (var i = 0; i < s.length; i++) {
+      var c = _strCharCodeAt.call(s, i);
+      if (!((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57))) return false;
+    }
+    return true;
+  }
+  function _titleScript(s) {
+    if (!s) return s;
+    return _upper(_strSlice.call(s, 0, 1)) + _lower(_strSlice.call(s, 1));
+  }
+  var _grandfathered = _create(null);
+  _grandfathered["zh-guoyu"] = "zh";
+  _grandfathered["art-lojban"] = "jbo";
+  _grandfathered["cel-gaulish"] = "xtg";
+  function _sortLoose(a, b) { return _strCmp(a, b); }
+  function _parseTag(tag) {
+    if (typeof tag !== "string") throw new _TE("Locale tag must be a string");
+    if (!tag.length) throw new _RE("Invalid language tag");
+    var lowTag = _lower(tag);
+    if (_hasOwn.call(_grandfathered, lowTag)) {
+      var mapped = _grandfathered[lowTag];
+      if (mapped === "root") return { language: "root", script: undefined, region: undefined, variants: [], extensions: [], privateUse: [], baseName: "root", fullName: "root" };
+      if (_strIndexOf.call(mapped, "-") !== -1) return _parseTag(mapped);
+      return { language: mapped, script: undefined, region: undefined, variants: [], extensions: [], privateUse: [], baseName: mapped, fullName: mapped };
+    }
+    if (_strSlice.call(tag, 0, 1) === "-" || _strSlice.call(tag, tag.length - 1) === "-") throw new _RE("Invalid language tag");
+    if (_strIndexOf.call(tag, "--") !== -1) throw new _RE("Invalid language tag");
+    var parts = _strSplit.call(tag, "-");
+    var i;
+    for (i = 0; i < parts.length; i++) {
+      var pt = parts[i];
+      if (!pt.length || pt.length > 8 || !_isAlnum(pt)) throw new _RE("Invalid language tag");
+    }
+    var head = _lower(parts[0]);
+    if (head === "x" || head === "i") throw new _RE("Invalid language tag");
+    if (!_isAlpha(parts[0])) throw new _RE("Invalid language tag");
+    if (parts[0].length === 1 || parts[0].length === 4 || parts[0].length > 8) throw new _RE("Invalid language tag");
+    var language = _lower(parts[0]);
+    var idx = 1;
+    var script;
+    if (idx < parts.length && parts[idx].length === 4 && _isAlpha(parts[idx])) { script = _titleScript(parts[idx]); idx++; }
+    var region;
+    if (idx < parts.length && ((parts[idx].length === 2 && _isAlpha(parts[idx])) || (parts[idx].length === 3 && _isDigitStr(parts[idx])))) { region = _upper(parts[idx]); idx++; }
+    var variants = [];
+    while (idx < parts.length && parts[idx].length !== 1) {
+      var v = parts[idx];
+      var okV = (v.length >= 5 && v.length <= 8) || (v.length === 4 && _isDigitStr(_strSlice.call(v, 0, 1)));
+      if (!okV) throw new _RE("Invalid language tag");
+      var lv = _lower(v);
+      if (_inList(variants, lv)) throw new _RE("Invalid language tag");
+      _p(variants, lv);
+      idx++;
+    }
+    var extensions = [];
+    var seenSingletons = [];
+    var privateUse = [];
+    while (idx < parts.length) {
+      if (parts[idx].length !== 1) throw new _RE("Invalid language tag");
+      var sing = _lower(parts[idx]);
+      idx++;
+      if (_inList(seenSingletons, sing)) throw new _RE("Invalid language tag");
+      _p(seenSingletons, sing);
+      if (sing === "x") {
+        if (idx >= parts.length) throw new _RE("Invalid language tag");
+        while (idx < parts.length) { _p(privateUse, _lower(parts[idx])); idx++; }
+        break;
+      }
+      if (sing === "i") throw new _RE("Invalid language tag");
+      var subs = [];
+      while (idx < parts.length && parts[idx].length !== 1) { _p(subs, _lower(parts[idx])); idx++; }
+      if (!subs.length) throw new _RE("Invalid language tag");
+      if (sing === "u") {
+        var attrs = [];
+        var entries = [];
+        var cur = null;
+        var si;
+        for (si = 0; si < subs.length; si++) {
+          var sb = subs[si];
+          if (sb.length === 2 && _isAlpha(sb)) {
+            cur = { key: sb, values: [] };
+            _p(entries, cur);
+          } else if (!cur) {
+            _p(attrs, sb);
+          } else {
+            _p(cur.values, sb);
+          }
+        }
+        _arrSort.call(attrs, _sortLoose);
+        _arrSort.call(entries, function (a, b) { return _strCmp(a.key, b.key); });
+        var nsubs = [];
+        for (si = 0; si < attrs.length; si++) _p(nsubs, attrs[si]);
+        for (si = 0; si < entries.length; si++) {
+          _p(nsubs, entries[si].key);
+          for (var vj = 0; vj < entries[si].values.length; vj++) _p(nsubs, entries[si].values[vj]);
+        }
+        subs = nsubs;
+      } else {
+        _arrSort.call(subs, _sortLoose);
+      }
+      _p(extensions, { singleton: sing, subtags: subs });
+    }
+    _arrSort.call(extensions, function (a, b) { return _strCmp(a.singleton, b.singleton); });
+    _arrSort.call(variants, _sortLoose);
+    var parsed = { language: language, script: script, region: region, variants: variants, extensions: extensions, privateUse: privateUse };
+    parsed.baseName = _buildTag(parsed, true);
+    parsed.fullName = _buildTag(parsed, false);
+    return parsed;
+  }
+  function _buildTag(p, stripped) {
+    var out = [];
+    if (p.language) _p(out, p.language);
+    if (p.script) _p(out, p.script);
+    if (p.region) _p(out, p.region);
+    var i;
+    for (i = 0; i < p.variants.length; i++) _p(out, p.variants[i]);
+    if (!stripped) {
+      for (i = 0; i < p.extensions.length; i++) {
+        _p(out, p.extensions[i].singleton);
+        var subs = p.extensions[i].subtags;
+        for (var j = 0; j < subs.length; j++) _p(out, subs[j]);
+      }
+      if (p.privateUse && p.privateUse.length) {
+        _p(out, "x");
+        for (i = 0; i < p.privateUse.length; i++) _p(out, p.privateUse[i]);
+      }
+    }
+    return _arrJoin.call(out, "-");
+  }
+  function _uEntries(p) {
+    var result = _create(null);
+    result._attrs = [];
+    result._keys = [];
+    for (var ei = 0; ei < p.extensions.length; ei++) {
+      var ext = p.extensions[ei];
+      if (ext.singleton !== "u") continue;
+      var cur = null;
+      for (var si = 0; si < ext.subtags.length; si++) {
+        var sb = ext.subtags[si];
+        if (sb.length === 2 && _isAlpha(sb)) {
+          cur = { key: sb, values: [] };
+          _p(result._keys, cur);
+          result[sb] = cur;
+        } else if (!cur) {
+          _p(result._attrs, sb);
+        } else {
+          _p(cur.values, sb);
+        }
+      }
+    }
+    return result;
+  }
+  function _uGet(p, key) {
+    var u = _uEntries(p);
+    var e = u[key];
+    if (!e) return undefined;
+    return _arrJoin.call(e.values, "-");
+  }
+  function _canonical(tag) { return _parseTag(tag).fullName; }
+  function _toLength(v) {
+    var n = _toNum(v);
+    if (n !== n || n <= 0) return 0;
+    if (!_isFiniteFn(n)) return 9007199254740991;
+    return _min(_floor(n), 9007199254740991);
+  }
+  var _localeBrand = new _WeakMap();
+  var _localeData = new _WeakMap();
+  var MAX_LOCALES = 256;
+  function _localeItemString(item) {
+    if (_isObj(item) && _wmHas(_localeBrand, item)) { var ld = _wmGet(_localeData, item); return ld.fullName || ld.baseName; }
+    if (typeof item === "string") return _canonical(item);
+    throw new _TE("Locale must be a string or Intl.Locale");
+  }
+  function _canonicalizeList(locales) {
+    var result = [];
+    if (locales === undefined) return result;
+    if (typeof locales === "string") { _p(result, _canonical(locales)); return result; }
+    if (locales === null) throw new _TE("locales must not be null");
+    if (!_isObj(locales)) return result;
+    var hasLen = false;
+    try { hasLen = "length" in locales; } catch (e) { throw e; }
+    var len = 0;
+    if (hasLen) {
+      len = _toLength(locales.length);
+      if (len > MAX_LOCALES) throw new _RE("Locale list exceeds maximum length");
+    }
+    var iterFn;
+    try { iterFn = locales[_SYM_ITER]; } catch (e) { iterFn = undefined; }
+    if (typeof iterFn === "function") {
+      var it = iterFn.call(locales);
+      if (!_isObj(it) || typeof it.next !== "function") throw new _TE("Iterator is not an object");
+      var iterCount = 0;
+      var iterDone = false;
+      try {
+        for (;;) {
+          if (iterCount >= 1024) throw new _RE("Locale list exceeds maximum length");
+          var step = it.next();
+          iterCount++;
+          if (!_isObj(step)) throw new _TE("Iterator result is not an object");
+          if (step.done) { iterDone = true; break; }
+          var canon = _localeItemString(step.value);
+          if (!_inList(result, canon)) {
+            if (result.length >= MAX_LOCALES) throw new _RE("Locale list exceeds maximum length");
+            _p(result, canon);
+          }
+        }
+      } catch (e) {
+        if (!iterDone) { try { if (typeof it.return === "function") it.return(); } catch (e2) {} }
+        throw e;
+      }
+      return result;
+    }
+    if (hasLen) {
+      for (var i = 0; i < len; i++) {
+        if (!_reflectHas(locales, i + "")) continue;
+        if (result.length >= MAX_LOCALES) { var c0 = _localeItemString(locales[i]); if (!_inList(result, c0)) throw new _RE("Locale list exceeds maximum length"); continue; }
+        var c2 = _localeItemString(locales[i]);
+        if (!_inList(result, c2)) _p(result, c2);
+      }
+      return result;
+    }
+    if (_wmHas(_localeBrand, locales)) {
+      var lds = _wmGet(_localeData, locales);
+      _p(result, lds.fullName || lds.baseName);
+      return result;
+    }
+    return result;
+  }
+  var _SUPPORTED_EN = ["en", "en-US"];
+  function _resolveLocale(locales, supported) {
+    var list = _canonicalizeList(locales);
+    var i;
+    for (i = 0; i < list.length; i++) if (_inList(supported, list[i])) return list[i];
+    for (i = 0; i < list.length; i++) {
+      var lang = _strSplit.call(list[i], "-")[0];
+      if (_inList(supported, lang)) return lang;
+    }
+    return "en";
+  }
+  function _supportedOf(locales, supported) {
+    var list = _canonicalizeList(locales);
+    var out = [];
+    for (var i = 0; i < list.length; i++) if (_inList(supported, list[i]) && !_inList(out, list[i])) _p(out, list[i]);
+    return out;
+  }
+  function _firstUnicode(locales) {
+    try {
+      var list = _canonicalizeList(locales);
+      if (!list.length) return null;
+      return _uEntries(_parseTag(list[0]));
+    } catch (e) { return null; }
+  }
+  function _validateLocaleMatcher(opts) {
+    return _enumOpt(opts, "localeMatcher", ["lookup", "best fit"], "best fit");
+  }
+  var _CALENDARS = ["buddhist", "chinese", "coptic", "dangi", "ethioaa", "ethiopic", "gregory", "hebrew", "indian", "islamic", "islamic-civil", "islamic-rgsa", "islamic-tbla", "islamic-umalqura", "iso8601", "japanese", "persian", "roc"];
+  var _COLLATIONS_SV = ["compat", "dict", "emoji", "eor", "phonebk", "phonetic", "pinyin", "searchjl", "stroke", "trad", "unihan", "zhuyin"];
+  var _NUMBERING_SYSTEMS = ["adlm", "ahom", "arab", "arabext", "bali", "beng", "bhks", "brah", "cakm", "cham", "deva", "diak", "fullwide", "gara", "gong", "gonm", "gujr", "gukh", "guru", "hanidec", "hmng", "hmnp", "java", "kali", "kawi", "khmr", "knda", "krai", "lana", "lanatham", "laoo", "latn", "lepc", "limb", "mathbold", "mathdbl", "mathmono", "mathsanb", "mathsans", "mlym", "modi", "mong", "mroo", "mtei", "mymr", "mymrepka", "mymrpao", "mymrshan", "mymrtlng", "nagm", "newa", "nkoo", "olck", "onao", "orya", "osma", "outlined", "rohg", "saur", "segment", "shrd", "sind", "sinh", "sora", "sund", "sunu", "takr", "talu", "tamldec", "telu", "thai", "tibt", "tirh", "tnsa", "tols", "vaii", "wara", "wcho"];
+  var _UNITS_SV = ["acre", "bit", "byte", "celsius", "centimeter", "day", "degree", "fahrenheit", "fluid-ounce", "foot", "gallon", "gigabit", "gigabyte", "gram", "hectare", "hour", "inch", "kilobit", "kilobyte", "kilogram", "kilometer", "liter", "megabit", "megabyte", "meter", "microsecond", "mile", "mile-scandinavian", "milliliter", "millimeter", "millisecond", "minute", "month", "nanosecond", "ounce", "percent", "petabyte", "pound", "second", "stone", "terabit", "terabyte", "week", "yard", "year"];
+  var _CURRENCIES_SV = ["AED", "AFN", "ALL", "AMD", "ANG", "AOA", "ARS", "AUD", "AWG", "AZN", "BAM", "BBD", "BDT", "BGN", "BHD", "BIF", "BMD", "BND", "BOB", "BRL", "BSD", "BTN", "BWP", "BYN", "BZD", "CAD", "CDF", "CHF", "CLP", "CNY", "COP", "CRC", "CUP", "CVE", "CZK", "DJF", "DKK", "DOP", "DZD", "EGP", "ERN", "ETB", "EUR", "FJD", "FKP", "GBP", "GEL", "GGP", "GHS", "GIP", "GMD", "GNF", "GTQ", "GYD", "HKD", "HNL", "HRK", "HTG", "HUF", "IDR", "ILS", "IMP", "INR", "IQD", "IRR", "ISK", "JEP", "JMD", "JOD", "JPY", "KES", "KGS", "KHR", "KID", "KMF", "KPW", "KRW", "KWD", "KYD", "KZT", "LAK", "LBP", "LKR", "LRD", "LSL", "LYD", "MAD", "MDL", "MGA", "MKD", "MMK", "MNT", "MOP", "MRU", "MUR", "MVR", "MWK", "MXN", "MYR", "MZN", "NAD", "NGN", "NIO", "NOK", "NPR", "NZD", "OMR", "PAB", "PEN", "PGK", "PHP", "PKR", "PLN", "PYG", "QAR", "RON", "RSD", "RUB", "RWF", "SAR", "SBD", "SCR", "SDG", "SEK", "SGD", "SHP", "SLL", "SOS", "SRD", "SSP", "STN", "SYP", "SZL", "THB", "TJS", "TMT", "TND", "TOP", "TRY", "TTD", "TWD", "TZS", "UAH", "UGX", "USD", "UYU", "UZS", "VES", "VND", "VUV", "WST", "XAF", "XCD", "XOF", "XPF", "YER", "ZAR", "ZMW", "ZWL"];
+  function _cloneSorted(list) {
+    var out = _arrSlice.call(list, 0);
+    _arrSort.call(out, _sortLoose);
+    return out;
+  }
+  function _supportedValuesOf(key) {
+    var k = _toStr(key);
+    if (k === "calendar") return _cloneSorted(_CALENDARS);
+    if (k === "collation") return _cloneSorted(_COLLATIONS_SV);
+    if (k === "currency") return _cloneSorted(_CURRENCIES_SV);
+    if (k === "numberingSystem") return _cloneSorted(_NUMBERING_SYSTEMS);
+    if (k === "timeZone") return _tzNames();
+    if (k === "unit") return _cloneSorted(_UNITS_SV);
+    throw new _RE("Invalid key for supportedValuesOf");
+  }
+  function _validateCalendar(v) {
+    if (v === undefined) return undefined;
+    var s = _lower(_toStr(v));
+    if (!_inList(_CALENDARS, s)) throw new _RE("Invalid calendar");
+    return s;
+  }
+  function _validateNumbering(v) {
+    if (v === undefined) return undefined;
+    var s = _lower(_toStr(v));
+    if (s.length < 3 || s.length > 8 || !_isAlnum(s)) throw new _RE("Invalid numbering system");
+    return s;
+  }
+  function _validateSubtagValue(v, label) {
+    var raw = _toStr(v);
+    var s = _lower(raw);
+    if (!s.length) throw new _RE("Invalid " + label);
+    var parts = _strSplit.call(s, "-");
+    for (var pi = 0; pi < parts.length; pi++) {
+      var pp = parts[pi];
+      if (!pp.length || pp.length > 8 || !_isAlnum(pp)) throw new _RE("Invalid " + label);
+    }
+    return s;
+  }
+  var _defaultRegionByLang = _create(null);
+  _defaultRegionByLang["en"] = "US"; _defaultRegionByLang["fr"] = "FR"; _defaultRegionByLang["de"] = "DE";
+  _defaultRegionByLang["es"] = "ES"; _defaultRegionByLang["it"] = "IT"; _defaultRegionByLang["pt"] = "BR";
+  _defaultRegionByLang["ja"] = "JP"; _defaultRegionByLang["ko"] = "KR"; _defaultRegionByLang["zh"] = "CN";
+  _defaultRegionByLang["ru"] = "RU"; _defaultRegionByLang["nl"] = "NL"; _defaultRegionByLang["sv"] = "SE";
+  _defaultRegionByLang["da"] = "DK"; _defaultRegionByLang["nb"] = "NO"; _defaultRegionByLang["nn"] = "NO";
+  _defaultRegionByLang["fi"] = "FI"; _defaultRegionByLang["pl"] = "PL"; _defaultRegionByLang["tr"] = "TR";
+  _defaultRegionByLang["ar"] = "EG"; _defaultRegionByLang["he"] = "IL"; _defaultRegionByLang["hi"] = "IN";
+  _defaultRegionByLang["uk"] = "UA"; _defaultRegionByLang["cs"] = "CZ"; _defaultRegionByLang["sk"] = "SK";
+  _defaultRegionByLang["hu"] = "HU"; _defaultRegionByLang["el"] = "GR"; _defaultRegionByLang["bg"] = "BG";
+  _defaultRegionByLang["id"] = "ID"; _defaultRegionByLang["th"] = "TH"; _defaultRegionByLang["vi"] = "VN";
+  _defaultRegionByLang["sl"] = "SI"; _defaultRegionByLang["hr"] = "HR"; _defaultRegionByLang["sr"] = "RS";
+  _defaultRegionByLang["bs"] = "BA"; _defaultRegionByLang["mk"] = "MK"; _defaultRegionByLang["sq"] = "AL";
+  _defaultRegionByLang["et"] = "EE"; _defaultRegionByLang["lv"] = "LV"; _defaultRegionByLang["lt"] = "LT";
+  var _defaultScriptByLang = _create(null);
+  _defaultScriptByLang["zh"] = "Hans"; _defaultScriptByLang["ja"] = "Jpan"; _defaultScriptByLang["ko"] = "Kore";
+  _defaultScriptByLang["ar"] = "Arab"; _defaultScriptByLang["fa"] = "Arab"; _defaultScriptByLang["ur"] = "Arab";
+  _defaultScriptByLang["he"] = "Hebr"; _defaultScriptByLang["ru"] = "Cyrl"; _defaultScriptByLang["uk"] = "BG" && "Cyrl";
+  _defaultScriptByLang["bg"] = "Cyrl"; _defaultScriptByLang["hi"] = "Deva"; _defaultScriptByLang["mr"] = "Deva";
+  _defaultScriptByLang["bn"] = "Beng"; _defaultScriptByLang["th"] = "Thai"; _defaultScriptByLang["el"] = "Grek";
+  _defaultScriptByLang["ka"] = "Geor"; _defaultScriptByLang["am"] = "Ethi"; _defaultScriptByLang["my"] = "Mymr";
+  _defaultScriptByLang["km"] = "Khmr"; _defaultScriptByLang["lo"] = "Laoo"; _defaultScriptByLang["si"] = "Sinh";
+  function _defaultScript(lang) {
+    var s = _defaultScriptByLang[lang];
+    return s || "Latn";
+  }
+  function _cloneParsed(p) {
+    var exts = [];
+    for (var i = 0; i < p.extensions.length; i++) _p(exts, { singleton: p.extensions[i].singleton, subtags: _arrSlice.call(p.extensions[i].subtags, 0) });
+    return { language: p.language, script: p.script, region: p.region, variants: _arrSlice.call(p.variants || [], 0), extensions: exts, privateUse: _arrSlice.call(p.privateUse || [], 0) };
+  }
+  function _setUExtry(p, key, value) {
+    var ue = null;
+    var i;
+    for (i = 0; i < p.extensions.length; i++) if (p.extensions[i].singleton === "u") ue = p.extensions[i];
+    if (!ue) { ue = { singleton: "u", subtags: [] }; _p(p.extensions, ue); }
+    var u = _uEntries(p);
+    for (i = 0; i < u._keys.length; i++) {
+      if (u._keys[i].key === key) {
+        if (value === undefined || value === null || value === "") {
+          ue.subtags = _removeUKey(ue.subtags, key);
+        } else {
+          ue.subtags = _replaceUKey(ue.subtags, key, _strSplit.call(value, "-"));
+        }
+        return;
+      }
+    }
+    if (value !== undefined && value !== null && value !== "") {
+      _p(ue.subtags, key);
+      var vals = _strSplit.call(value, "-");
+      for (i = 0; i < vals.length; i++) _p(ue.subtags, vals[i]);
+      ue.subtags = _canonicalUSubtags(ue.subtags);
+    }
+  }
+  function _removeUKey(subs, key) {
+    var out = [];
+    var skipping = false;
+    for (var i = 0; i < subs.length; i++) {
+      var sb = subs[i];
+      if (sb.length === 2 && _isAlpha(sb)) {
+        skipping = sb === key;
+        if (!skipping) _p(out, sb);
+      } else if (!skipping) _p(out, sb);
+    }
+    return out;
+  }
+  function _replaceUKey(subs, key, vals) {
+    var trimmed = _removeUKey(subs, key);
+    _p(trimmed, key);
+    for (var i = 0; i < vals.length; i++) _p(trimmed, vals[i]);
+    return _canonicalUSubtags(trimmed);
+  }
+  function _canonicalUSubtags(subs) {
+    var attrs = [];
+    var entries = [];
+    var cur = null;
+    for (var i = 0; i < subs.length; i++) {
+      var sb = subs[i];
+      if (sb.length === 2 && _isAlpha(sb)) { cur = { key: sb, values: [] }; _p(entries, cur); }
+      else if (!cur) _p(attrs, sb);
+      else _p(cur.values, sb);
+    }
+    _arrSort.call(attrs, _sortLoose);
+    _arrSort.call(entries, function (a, b) { return _strCmp(a.key, b.key); });
+    var out = [];
+    var j;
+    for (j = 0; j < attrs.length; j++) _p(out, attrs[j]);
+    for (j = 0; j < entries.length; j++) {
+      _p(out, entries[j].key);
+      for (var k = 0; k < entries[j].values.length; k++) _p(out, entries[j].values[k]);
+    }
+    return out;
+  }
+  function _finishLocaleParsed(p) {
+    _arrSort.call(p.extensions, function (a, b) { return _strCmp(a.singleton, b.singleton); });
+    for (var i = 0; i < p.extensions.length; i++) {
+      if (p.extensions[i].singleton === "u") p.extensions[i].subtags = _canonicalUSubtags(p.extensions[i].subtags);
+      else _arrSort.call(p.extensions[i].subtags, _sortLoose);
+      if (!p.extensions[i].subtags.length) { _arrSplice(p.extensions, i, 1); i--; }
+    }
+    p.baseName = _buildTag(p, true);
+    p.fullName = _buildTag(p, false);
+    return p;
+  }
+  function Locale(tag, options) {
+    if (!new.target) throw new _TE("Intl.Locale constructor requires 'new'");
+    if (tag === undefined) throw new _TE("Intl.Locale requires a locale tag");
+    var parsed;
+    if (_isObj(tag) && _wmHas(_localeBrand, tag)) parsed = _cloneParsed(_wmGet(_localeData, tag));
+    else if (typeof tag === "string") parsed = _parseTag(tag);
+    else throw new _TE("Intl.Locale tag must be a string or Intl.Locale");
+    var opts = options === undefined ? _create(null) : _opts(options);
+    if (options !== undefined) {
+      var v;
+      v = opts.language;
+      if (v !== undefined) {
+        var ls = _toStr(v);
+        if (!_isAlpha(ls) || ls.length === 1 || ls.length === 4 || ls.length > 8) throw new _RE("Invalid language");
+        parsed.language = _lower(ls);
+      }
+      v = opts.script;
+      if (v !== undefined) {
+        var ss = _toStr(v);
+        if (ss.length === 0) parsed.script = undefined;
+        else {
+          if (ss.length !== 4 || !_isAlpha(ss)) throw new _RE("Invalid script");
+          parsed.script = _titleScript(ss);
+        }
+      }
+      v = opts.region;
+      if (v !== undefined) {
+        var rs = _toStr(v);
+        if (rs.length === 0) parsed.region = undefined;
+        else {
+          if (!((rs.length === 2 && _isAlpha(rs)) || (rs.length === 3 && _isDigitStr(rs)))) throw new _RE("Invalid region");
+          parsed.region = _upper(rs);
+        }
+      }
+      v = opts.calendar;
+      if (v !== undefined) { var cv = _validateSubtagValue(v, "calendar"); if (!cv) _setUExtry(parsed, "ca", undefined); else _setUExtry(parsed, "ca", cv); }
+      v = opts.caseFirst;
+      if (v !== undefined) {
+        var cf = _toStr(v);
+        if (!_inList(["upper", "lower", "false"], cf)) throw new _RE("Invalid caseFirst");
+        _setUExtry(parsed, "kf", cf);
+      }
+      v = opts.collation;
+      if (v !== undefined) { var cov = _validateSubtagValue(v, "collation"); _setUExtry(parsed, "co", cov); }
+      v = opts.hourCycle;
+      if (v !== undefined) {
+        var hc = _toStr(v);
+        if (!_inList(["h11", "h12", "h23", "h24"], hc)) throw new _RE("Invalid hourCycle");
+        _setUExtry(parsed, "hc", hc);
+      }
+      v = opts.numberingSystem;
+      if (v !== undefined) { var nv = _validateSubtagValue(v, "numberingSystem"); _setUExtry(parsed, "nu", nv); }
+      v = opts.numeric;
+      if (v !== undefined) {
+        var nb = _toBool(v);
+        _setUExtry(parsed, "kn", nb ? "true" : "false");
+      }
+    }
+    _finishLocaleParsed(parsed);
+    _wmSet(_localeBrand, this, true);
+    _wmSet(_localeData, this, parsed);
+  }
+  function _localeSelf(self) {
+    if (!_isObj(self) || !_wmHas(_localeBrand, self)) throw new _TE("Locale getter called on incompatible receiver");
+    return _wmGet(_localeData, self);
+  }
+  _defGet(Locale.prototype, "baseName", function () { return _localeSelf(this).baseName; });
+  _defGet(Locale.prototype, "language", function () { return _localeSelf(this).language; });
+  _defGet(Locale.prototype, "script", function () { return _localeSelf(this).script; });
+  _defGet(Locale.prototype, "region", function () { return _localeSelf(this).region; });
+  _defGet(Locale.prototype, "calendar", function () { var v = _uGet(_localeSelf(this), "ca"); return v === "" ? undefined : v; });
+  _defGet(Locale.prototype, "collation", function () { var v = _uGet(_localeSelf(this), "co"); return v === "" ? undefined : v; });
+  _defGet(Locale.prototype, "caseFirst", function () { var v = _uGet(_localeSelf(this), "kf"); return v === "" ? undefined : v; });
+  _defGet(Locale.prototype, "hourCycle", function () { var v = _uGet(_localeSelf(this), "hc"); return v === "" ? undefined : v; });
+  _defGet(Locale.prototype, "numberingSystem", function () { var v = _uGet(_localeSelf(this), "nu"); return v === "" ? undefined : v; });
+  _defGet(Locale.prototype, "numeric", function () {
+    var u = _uEntries(_localeSelf(this));
+    var e = u["kn"];
+    if (!e) return false;
+    var v = _arrJoin.call(e.values, "-");
+    if (v === "" || v === "true") return true;
+    return false;
+  });
+  _defGet(Locale.prototype, "isRightToLeft", function () {
+    var d = _localeSelf(this);
+    return _inList(["ar", "fa", "ur", "he", "yi", "dv", "ps", "sd", "ug", "ckb"], d.language);
+  });
+  _def(Locale.prototype, "maximize", function () {
+    var d = _localeSelf(this);
+    var p = _cloneParsed(d);
+    if (!p.script) p.script = _defaultScript(p.language);
+    if (!p.region && _defaultRegionByLang[p.language]) p.region = _defaultRegionByLang[p.language];
+    _finishLocaleParsed(p);
+    return new Locale(p.fullName || p.baseName);
+  });
+  _def(Locale.prototype, "minimize", function () {
+    var d = _localeSelf(this);
+    var p = _cloneParsed(d);
+    if (p.script && p.script === _defaultScript(p.language)) p.script = undefined;
+    if (p.region && _defaultRegionByLang[p.language] === p.region) p.region = undefined;
+    _finishLocaleParsed(p);
+    return new Locale(p.fullName || p.baseName);
+  });
+  _def(Locale.prototype, "toString", function () { var d = _localeSelf(this); return d.fullName || d.baseName; });
+  _def(Locale.prototype, "toLocaleString", function () { var d = _localeSelf(this); return d.fullName || d.baseName; });
+  _tagCtor(Locale, "Intl.Locale");
+  var _listBrand = new _WeakMap();
+  var _LIST_PATTERNS = _create(null);
+  _LIST_PATTERNS["conjunction/long"] = { two: " and ", mid: ", ", end: ", and " };
+  _LIST_PATTERNS["conjunction/short"] = { two: " & ", mid: ", ", end: ", & " };
+  _LIST_PATTERNS["conjunction/narrow"] = { two: ", ", mid: ", ", end: ", " };
+  _LIST_PATTERNS["disjunction/long"] = { two: " or ", mid: ", ", end: ", or " };
+  _LIST_PATTERNS["disjunction/short"] = { two: " or ", mid: ", ", end: ", or " };
+  _LIST_PATTERNS["disjunction/narrow"] = { two: " or ", mid: ", ", end: ", or " };
+  _LIST_PATTERNS["unit/long"] = { two: ", ", mid: ", ", end: ", " };
+  _LIST_PATTERNS["unit/short"] = { two: ", ", mid: ", ", end: ", " };
+  _LIST_PATTERNS["unit/narrow"] = { two: " ", mid: " ", end: " " };
+  function _listSelf(self) {
+    if (!_isObj(self) || !_wmHas(_listBrand, self)) throw new _TE("ListFormat.prototype method called on incompatible receiver");
+    return _wmGet(_listBrand, self);
+  }
+  function ListFormat(locales, options) {
+    if (!new.target) throw new _TE("Intl.ListFormat constructor requires 'new'");
+    var opts = _opts(options);
+    var locale = _resolveLocale(locales, _SUPPORTED_EN);
+    _validateLocaleMatcher(opts);
+    var type = _enumOpt(opts, "type", ["conjunction", "disjunction", "unit"], "conjunction");
+    var style = _enumOpt(opts, "style", ["long", "short", "narrow"], "long");
+    _wmSet(_listBrand, this, { locale: locale, type: type, style: style });
+  }
+  function _listItems(list) {
+    if (list === undefined) return [];
+    var items = [];
+    if (typeof list === "string") {
+      var i = 0;
+      while (i < list.length) {
+        var cp = _strCodePointAt.call(list, i);
+        var ch = _strSlice.call(list, i, i + (cp > 0xFFFF ? 2 : 1));
+        _p(items, ch);
+        i += (cp > 0xFFFF ? 2 : 1);
+      }
+      return items;
+    }
+    if (!_isObj(list)) throw new _TE("ListFormat format requires an iterable");
+    var iterFn = list[_SYM_ITER];
+    if (typeof iterFn !== "function") throw new _TE("ListFormat format requires an iterable");
+    var it = iterFn.call(list);
+    if (!_isObj(it) || typeof it.next !== "function") throw new _TE("ListFormat format requires an iterable");
+    var listCount = 0;
+    var listDone = false;
+    try {
+      for (;;) {
+        if (listCount >= 100000) throw new _RE("List exceeds maximum length");
+        var step = it.next();
+        listCount++;
+        if (!_isObj(step)) throw new _TE("Iterator result is not an object");
+        if (step.done) { listDone = true; break; }
+        if (typeof step.value !== "string") throw new _TE("ListFormat list elements must be strings");
+        _p(items, step.value);
+      }
+    } catch (e) {
+      if (!listDone) { try { if (typeof it.return === "function") it.return(); } catch (e2) {} }
+      throw e;
+    }
+    return items;
+  }
+  function _listParts(state, items) {
+    var pat = _LIST_PATTERNS[state.type + "/" + state.style];
+    var parts = [];
+    var n = items.length;
+    if (!n) return parts;
+    var i;
+    _p(parts, { type: "element", value: items[0] });
+    if (n === 2) {
+      _p(parts, { type: "literal", value: pat.two });
+      _p(parts, { type: "element", value: items[1] });
+      return parts;
+    }
+    for (i = 1; i < n; i++) {
+      _p(parts, { type: "literal", value: i === n - 1 ? pat.end : pat.mid });
+      _p(parts, { type: "element", value: items[i] });
+    }
+    return parts;
+  }
+  _def(ListFormat.prototype, "format", function (list) {
+    var state = _listSelf(this);
+    var items = _listItems(list);
+    var parts = _listParts(state, items);
+    var out = "";
+    for (var i = 0; i < parts.length; i++) out += parts[i].value;
+    return out;
+  });
+  _def(ListFormat.prototype, "formatToParts", function (list) {
+    var state = _listSelf(this);
+    return _listParts(state, _listItems(list));
+  });
+  _def(ListFormat.prototype, "resolvedOptions", function () {
+    var state = _listSelf(this);
+    return { locale: state.locale, type: state.type, style: state.style };
+  });
+  _def(ListFormat, "supportedLocalesOf", function (locales) { return _supportedOf(locales, _SUPPORTED_EN); });
+  _tagCtor(ListFormat, "Intl.ListFormat");
+  function _inRanges(cp, ranges) {
+    for (var i = 0; i < ranges.length; i += 2) if (cp >= ranges[i] && cp <= ranges[i + 1]) return true;
+    return false;
+  }
+  var _EXTEND_RANGES = [0x0300,0x036F, 0x0483,0x0489, 0x0591,0x05BD, 0x05BF,0x05BF, 0x05C1,0x05C2, 0x05C4,0x05C7, 0x0610,0x061A, 0x064B,0x065F, 0x0670,0x0670, 0x06D6,0x06ED, 0x0711,0x0711, 0x0730,0x074A, 0x07A6,0x07B0, 0x07EB,0x07F3, 0x0816,0x082D, 0x0859,0x085B, 0x08D3,0x0902, 0x093A,0x094F, 0x0951,0x0957, 0x0962,0x0963, 0x0981,0x0981, 0x09BC,0x09BC, 0x09C1,0x09C4, 0x09CD,0x09CD, 0x09E2,0x09E3, 0x0A01,0x0A51, 0x0A70,0x0A75, 0x0A81,0x0A82, 0x0ABC,0x0ABC, 0x0AC1,0x0AC8, 0x0ACD,0x0ACD, 0x0AE2,0x0AE3, 0x0B01,0x0B01, 0x0B3C,0x0B3F, 0x0B41,0x0B44, 0x0B4D,0x0B4D, 0x0B56,0x0B56, 0x0B62,0x0B63, 0x0B82,0x0B82, 0x0BC0,0x0BC0, 0x0BCD,0x0BCD, 0x0C3E,0x0C4D, 0x0C55,0x0C56, 0x0C62,0x0C63, 0x0C81,0x0C81, 0x0CBC,0x0CBC, 0x0CBF,0x0CBF, 0x0CC6,0x0CC6, 0x0CCC,0x0CCD, 0x0D01,0x0D01, 0x0D41,0x0D44, 0x0D4D,0x0D4D, 0x0D62,0x0D63, 0x0DCA,0x0DCA, 0x0DD2,0x0DD4, 0x0DD6,0x0DD6, 0x0E31,0x0E31, 0x0E34,0x0E3A, 0x0E47,0x0E4E, 0x0EB1,0x0EB1, 0x0EB4,0x0EB9, 0x0EBB,0x0EBC, 0x0EC8,0x0ECD, 0x0F18,0x0F19, 0x0F35,0x0F39, 0x0F71,0x0F87, 0x0F8D,0x0F97, 0x0F99,0x0FBC, 0x0FC6,0x0FC6, 0x102D,0x1030, 0x1032,0x1037, 0x1039,0x1039, 0x103D,0x103E, 0x1058,0x1059, 0x105E,0x1060, 0x1071,0x1074, 0x1082,0x1082, 0x1085,0x1086, 0x108D,0x108D, 0x109D,0x109D, 0x1160,0x11FF, 0x135D,0x135F, 0x1712,0x1714, 0x1732,0x1734, 0x1752,0x1753, 0x1772,0x1773, 0x17B4,0x17B5, 0x17B7,0x17BD, 0x17C6,0x17C6, 0x17C9,0x17D3, 0x17DD,0x17DD, 0x180B,0x180E, 0x18A9,0x18A9, 0x1920,0x1922, 0x1927,0x1928, 0x1932,0x1932, 0x1939,0x193B, 0x1A17,0x1A1B, 0x1A56,0x1A56, 0x1A58,0x1A5E, 0x1A60,0x1A60, 0x1A62,0x1A65, 0x1A6C,0x1A6C, 0x1A73,0x1A7C, 0x1A7F,0x1A7F, 0x1B00,0x1B03, 0x1B34,0x1B34, 0x1B36,0x1B3A, 0x1B3C,0x1B3C, 0x1B42,0x1B42, 0x1B6B,0x1B73, 0x1B80,0x1B81, 0x1BA2,0x1BA5, 0x1BA8,0x1BA9, 0x1BAB,0x1BAD, 0x1BE6,0x1BE6, 0x1BE8,0x1BE9, 0x1BED,0x1BED, 0x1BEF,0x1BF1, 0x1C2C,0x1C33, 0x1C36,0x1C37, 0x1CD0,0x1CD2, 0x1CD4,0x1CD4, 0x1CE2,0x1CE8, 0x1CED,0x1CED, 0x1CF4,0x1CF4, 0x1CF8,0x1CF9, 0x1DC0,0x1DF5, 0x1DFC,0x1DFF, 0x20D0,0x20F0, 0x2CEF,0x2CF1, 0x2D7F,0x2D7F, 0x2DE0,0x2DFF, 0x302A,0x302D, 0x3099,0x309A, 0xA66F,0xA672, 0xA674,0xA67D, 0xA69E,0xA69F, 0xA6F0,0xA6F1, 0xA802,0xA802, 0xA806,0xA806, 0xA80B,0xA80B, 0xA825,0xA826, 0xA8C4,0xA8C4, 0xA8E0,0xA8F1, 0xA926,0xA92D, 0xA947,0xA951, 0xA980,0xA982, 0xA9B3,0xA9B9, 0xA9BC,0xA9BF, 0xA9C0,0xA9C0, 0xAA29,0xAA2E, 0xAA31,0xAA32, 0xAA35,0xAA36, 0xAA43,0xAA43, 0xAA4C,0xAA4D, 0xAA7C,0xAA7C, 0xAAB0,0xAAB0, 0xAAB2,0xAAB4, 0xAAB7,0xAABF, 0xAAC1,0xAAC1, 0xAAEC,0xAAED, 0xAAF6,0xAAF6, 0xABE5,0xABE5, 0xABEA,0xABEC, 0xFB1E,0xFB1E, 0xFE00,0xFE0F, 0xFE20,0xFE2F, 0x101FD,0x101FD, 0x102E0,0x102E0, 0x10376,0x1037A, 0x10A01,0x10A03, 0x10A05,0x10A06, 0x10A0C,0x10A0F, 0x10A38,0x10A3A, 0x10A3F,0x10A3F, 0x10AE5,0x10AE6, 0x11001,0x11001, 0x11038,0x11046, 0x1107F,0x11081, 0x110B3,0x110B9, 0x11100,0x11102, 0x11127,0x1112B, 0x11134,0x11134, 0x11173,0x11173, 0x1122F,0x11231, 0x112E3,0x112EA, 0x11300,0x11301, 0x1133C,0x1133C, 0x11340,0x11340, 0x11366,0x1136C, 0x11370,0x11374, 0x11438,0x1143F, 0x11442,0x11444, 0x11446,0x11446, 0x1145E,0x1145E, 0x114B3,0x114B8, 0x114BA,0x114BA, 0x114BF,0x114C3, 0x115B2,0x115B5, 0x115B8,0x115BC, 0x11633,0x1163A, 0x116AB,0x116AB, 0x116B7,0x116B7, 0x1171D,0x11725, 0x11727,0x1172B, 0x11C30,0x11C36, 0x11C38,0x11C3D, 0x11C6C,0x11C6C, 0x11C8F,0x11C92, 0x11CA7,0x11CAA, 0x11CB0,0x11CB2, 0x11CB5,0x11CB6, 0x11D31,0x11D36, 0x11D3A,0x11D3F, 0x11D43,0x11D47, 0x11D90,0x11D91, 0x11D95,0x11D95, 0x11DA0,0x11DA0, 0x16AF0,0x16AF4, 0x16B30,0x16B36, 0x16F8F,0x16F92, 0x16FE4,0x16FE4, 0x1BC9D,0x1BC9E, 0x1BCA0,0x1BCA3, 0x1D167,0x1D169, 0x1D173,0x1D182, 0x1D185,0x1D18B, 0x1D1AA,0x1D1AD, 0x1D242,0x1D244, 0x1DA00,0x1DA36, 0x1DA3C, 0x1DA6C, 0x1DA75, 0x1DA84, 0x1DBF0,0x1DBF7, 0x1E000,0x1E006, 0x1E008,0x1E018, 0x1E01B,0x1E024, 0x1E026,0x1E02A, 0x1E8D0,0x1E8D6, 0x1E944,0x1E94A, 0xE0100,0xE01EF, 0xE0020,0xE007F, 0x1F3FB,0x1F3FF];
+  var _SPACING_RANGES = [0x0903,0x0903, 0x093B,0x093B, 0x093E,0x0940, 0x0949,0x094C, 0x0982,0x0983, 0x09BE,0x09C0, 0x0A3E,0x0A40, 0x0ABE,0x0AC0, 0x0B3E,0x0B3E, 0x0B40,0x0B40, 0x0BBE,0x0BC0, 0x0BC6,0x0BC8, 0x0BCA,0x0BCC, 0x0C3E,0x0C40, 0x0C46,0x0C48, 0x0C4A,0x0C4C, 0x0D3E,0x0D40, 0x0D46,0x0D48, 0x17B6,0x17B6, 0x1B04,0x1B04, 0x1B3E,0x1B3E];
+  function _isExtendCp(cp) { return cp === 0x200C || _inRanges(cp, _EXTEND_RANGES); }
+  function _isSpacingCp(cp) { return _inRanges(cp, _SPACING_RANGES); }
+  function _isPrependCp(cp) { return _inRanges(cp, [0x0600, 0x0605, 0x06DD, 0x06DD, 0x070F, 0x070F, 0x08E2, 0x08E2, 0x0D4E, 0x0D4E, 0x110BD, 0x110BD, 0x111C2, 0x111C5, 0x111C8, 0x111C8, 0x11941, 0x11941, 0x11A3A, 0x11A3A, 0x11C92, 0x11CA7]); }
+  function _isControlCp(cp) { return cp < 0x20 || (cp >= 0x7F && cp <= 0x9F) || cp === 0x061C || (cp >= 0x200E && cp <= 0x200F) || (cp >= 0x202A && cp <= 0x202E) || (cp >= 0x2060 && cp <= 0x2064) || (cp >= 0x2066 && cp <= 0x206F) || cp === 0xFEFF; }
+  function _isRI(cp) { return cp >= 0x1F1E6 && cp <= 0x1F1FF; }
+  function _isExtPict(cp) {
+    return (cp >= 0x1F000 && cp <= 0x1FAFF) || (cp >= 0x2600 && cp <= 0x27BF) || cp === 0x203C || cp === 0x2049 || cp === 0x2122 || cp === 0x2139 || (cp >= 0x2194 && cp <= 0x2199) || (cp >= 0x21A9 && cp <= 0x21AA) || (cp >= 0x231A && cp <= 0x231B) || cp === 0x2328 || (cp >= 0x23E9 && cp <= 0x23FA) || cp === 0x24C2 || (cp >= 0x25AA && cp <= 0x25AB) || cp === 0x25B6 || cp === 0x25C0 || (cp >= 0x25FB && cp <= 0x25FE) || cp === 0x2934 || cp === 0x2935 || (cp >= 0x2B05 && cp <= 0x2B07) || (cp >= 0x2B1B && cp <= 0x2B1C) || cp === 0x2B50 || cp === 0x2B55 || cp === 0x3030 || cp === 0x303D || cp === 0x3297 || cp === 0x3299;
+  }
+  function _hangulClass(cp) {
+    if ((cp >= 0x1100 && cp <= 0x115F) || (cp >= 0xA960 && cp <= 0xA97C)) return "L";
+    if ((cp >= 0x1160 && cp <= 0x11A7) || (cp >= 0xD7B0 && cp <= 0xD7C6)) return "V";
+    if ((cp >= 0x11A8 && cp <= 0x11FF) || (cp >= 0xD7FB && cp <= 0xD7FF)) return "T";
+    if (cp >= 0xAC00 && cp <= 0xD7A3) return ((cp - 0xAC00) % 28 === 0) ? "LV" : "LVT";
+    return "";
+  }
+  function _graphemes(str) {
+    var clusters = [];
+    var curText = "";
+    var curIndex = 0;
+    var prevCp = -1;
+    var clusterStartIndex = 0;
+    var riCount = 0;
+    var i = 0;
+    var hasCluster = false;
+    var zwjChainExtPict = false;
+    function flush(endIdx) {
+      if (hasCluster) _p(clusters, { segment: curText, index: clusterStartIndex });
+    }
+    while (i < str.length) {
+      var cp = _strCodePointAt.call(str, i);
+      var width = cp > 0xFFFF ? 2 : 1;
+      var ch = _strSlice.call(str, i, i + width);
+      if (!hasCluster) {
+        curText = ch; clusterStartIndex = i; hasCluster = true;
+        riCount = _isRI(cp) ? 1 : 0;
+        zwjChainExtPict = _isExtPict(cp);
+        prevCp = cp;
+        i += width;
+        continue;
+      }
+      var noBreak = false;
+      var p = prevCp;
+      if (p === 0x000D && cp === 0x000A) noBreak = true;
+      else if (p === 0x000D || p === 0x000A || _isControlCp(p) || _isControlCp(cp)) noBreak = false;
+      else if (_isExtendCp(cp) || cp === 0x200D) noBreak = true;
+      else if (_isSpacingCp(cp)) noBreak = true;
+      else if (_isPrependCp(p)) noBreak = true;
+      else if (p === 0x200D && _isExtPict(cp) && zwjChainExtPict) noBreak = true;
+      else if (_isRI(p) && _isRI(cp)) noBreak = (riCount % 2 === 1);
+      else {
+        var hp = _hangulClass(p);
+        var hc = _hangulClass(cp);
+        if (hp === "L" && (hc === "L" || hc === "V" || hc === "LV" || hc === "LVT")) noBreak = true;
+        else if ((hp === "LV" || hp === "V") && (hc === "V" || hc === "T")) noBreak = true;
+        else if ((hp === "LVT" || hp === "T") && hc === "T") noBreak = true;
+      }
+      if (noBreak) {
+        curText += ch;
+        if (_isRI(cp)) riCount++;
+        if (_isExtPict(cp)) zwjChainExtPict = true;
+        else if (cp === 0x200D || _isExtendCp(cp)) {}
+        else zwjChainExtPict = false;
+      } else {
+        flush(i);
+        curText = ch;
+        clusterStartIndex = i;
+        riCount = _isRI(cp) ? 1 : 0;
+        zwjChainExtPict = _isExtPict(cp);
+      }
+      prevCp = cp;
+      i += width;
+    }
+    flush(str.length);
+    return clusters;
+  }
+  function _isWordCp(cp) {
+    if ((cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A) || (cp >= 0x30 && cp <= 0x39)) return true;
+    if (cp === 0xAA || cp === 0xBA || (cp >= 0xB2 && cp <= 0xB3) || (cp >= 0xBC && cp <= 0xBE)) return true;
+    if (cp >= 0xC0 && cp <= 0xFF && cp !== 0xD7 && cp !== 0xF7) return true;
+    if (_inRanges(cp, [0x0100, 0x024F, 0x0250, 0x02AF, 0x02B0, 0x02FF, 0x0300, 0x036F, 0x0370, 0x03FF, 0x0400, 0x04FF, 0x0500, 0x052F, 0x0530, 0x058F, 0x0590, 0x05FF, 0x0600, 0x06FF, 0x0700, 0x074F, 0x0750, 0x077F, 0x0780, 0x07BF, 0x07C0, 0x07FF, 0x0800, 0x083F, 0x0840, 0x085F, 0x0860, 0x089F, 0x08A0, 0x090F, 0x0900, 0x097F, 0x0980, 0x09FF, 0x0A00, 0x0A7F, 0x0A80, 0x0AFF, 0x0B00, 0x0B7F, 0x0B80, 0x0BFF, 0x0C00, 0x0C7F, 0x0C80, 0x0CFF, 0x0D00, 0x0D7F, 0x0D80, 0x0DFF, 0x0E00, 0x0E7F, 0x0E80, 0x0EFF, 0x0F00, 0x0FFF, 0x1000, 0x109F, 0x10A0, 0x10FF, 0x1100, 0x11FF, 0x1200, 0x137F, 0x1380, 0x139F, 0x13A0, 0x13FF, 0x1400, 0x167F, 0x1680, 0x169F, 0x16A0, 0x16FF, 0x1700, 0x171F, 0x1720, 0x173F, 0x1740, 0x175F, 0x1760, 0x177F, 0x1780, 0x17FF, 0x1800, 0x18AF, 0x18B0, 0x18FF, 0x1900, 0x194F, 0x1950, 0x197F, 0x1980, 0x19DF, 0x1A00, 0x1A1F, 0x1A20, 0x1AAF, 0x1AB0, 0x1AFF, 0x1B00, 0x1B7F, 0x1B80, 0x1BBF, 0x1BC0, 0x1BFF, 0x1C00, 0x1C4F, 0x1C50, 0x1C7F, 0x1C80, 0x1C8F, 0x1C90, 0x1CBF, 0x1CC0, 0x1CCF, 0x1CD0, 0x1CFF, 0x1D00, 0x1D7F, 0x1E00, 0x1EFF, 0x1F00, 0x1FFF, 0x2000, 0x206F, 0x2070, 0x209F, 0x20A0, 0x20CF, 0x2100, 0x214F, 0x2150, 0x218F, 0x2190, 0x21FF, 0x2200, 0x22FF, 0x2300, 0x23FF, 0x2460, 0x24FF, 0x2500, 0x257F, 0x2580, 0x259F, 0x25A0, 0x25FF, 0x2600, 0x26FF, 0x2700, 0x27BF, 0x27C0, 0x27EF, 0x2900, 0x297F, 0x2B00, 0x2BFF, 0x2C00, 0x2C5F, 0x2C60, 0x2C7F, 0x2C80, 0x2CFF, 0x2D00, 0x2D2F, 0x2D30, 0x2D7F, 0x2D80, 0x2DDF, 0x2E00, 0x2E7F, 0x2E80, 0x2FFF, 0x3000, 0x303F, 0x3040, 0x309F, 0x30A0, 0x30FF, 0x3100, 0x312F, 0x3130, 0x318F, 0x3190, 0x319F, 0x31A0, 0x31BF, 0x31C0, 0x31EF, 0x31F0, 0x31FF, 0x3200, 0x32FF, 0x3300, 0x33FF, 0x3400, 0x4DBF, 0x4E00, 0x9FFF, 0xA000, 0xA48F, 0xA490, 0xA4CF, 0xA500, 0xA62F, 0xA630, 0xA6FF, 0xA700, 0xA71F, 0xA720, 0xA7FF, 0xA800, 0xA82F, 0xA830, 0xA83F, 0xA840, 0xA87F, 0xA880, 0xA8DF, 0xA8E0, 0xA8FF, 0xA900, 0xA92F, 0xA930, 0xA95F, 0xA960, 0xA97F, 0xA980, 0xA9DF, 0xA9E0, 0xA9FF, 0xAA00, 0xAA5F, 0xAA60, 0xAA7F, 0xAAC0, 0xAAC2, 0xAADB, 0xAADB, 0xAADE, 0xAADF, 0xAAE0, 0xAAFF, 0xAB00, 0xAB2F, 0xAB30, 0xAB6F, 0xAB70, 0xABBF, 0xAC00, 0xD7AF, 0xF900, 0xFAFF, 0xFB00, 0xFB4F, 0xFB50, 0xFDFF, 0xFE00, 0xFE0F, 0xFE20, 0xFE2F, 0xFF00, 0xFF20, 0xFF21, 0xFF3A, 0xFF41, 0xFF5A, 0xFF66, 0xFF9F, 0xFFA0, 0xFFDC, 0xFFE0, 0xFFE6, 0xFFF0, 0xFFFF, 0x10000, 0x02FFFF])) {
+      if (cp >= 0x2000 && cp <= 0x2FFF) {
+        if (cp >= 0x2000 && cp <= 0x206F) return false;
+        if (cp >= 0x2190 && cp <= 0x23FF) return false;
+        if (_isExtPict(cp)) return false;
+      }
+      if (cp >= 0x2460 && cp <= 0x24FF) return false;
+      if (cp >= 0x2500 && cp <= 0x25FF) return false;
+      if (cp >= 0x2600 && cp <= 0x27BF) return false;
+      if (cp >= 0x3000 && cp <= 0x303F) return false;
+      if (cp >= 0xFF00 && cp <= 0xFF20 && !(cp >= 0xFF10 && cp <= 0xFF19)) return false;
+      if (cp >= 0xFFF0) return false;
+      if (cp >= 0x10000) {
+        if (_isExtPict(cp) || (cp >= 0x1F000 && cp <= 0x1FFFF)) return false;
+        if (cp >= 0x20000) return true;
+        return true;
+      }
+      return true;
+    }
+    if (cp === 0x5F) return true;
+    return false;
+  }
+  function _clusterCp(clusterText) {
+    return _strCodePointAt.call(clusterText, 0);
+  }
+  function _wordSegments(str) {
+    var clusters = _graphemes(str);
+    var segs = [];
+    var i = 0;
+    while (i < clusters.length) {
+      var cl = clusters[i];
+      var cp = _clusterCp(cl.segment);
+      if (cp === 0x20 || cp === 0x09 || cp === 0x0A || cp === 0x0D || cp === 0x0B || cp === 0x0C || cp === 0x00A0 || _inRanges(cp, [0x2000, 0x200A, 0x2028, 0x2029, 0x202F, 0x205F, 0x3000, 0x3000])) {
+        var txt = cl.segment;
+        var j = i + 1;
+        while (j < clusters.length) {
+          var cp2 = _clusterCp(clusters[j].segment);
+          if (cp2 === 0x20 || cp2 === 0x09 || cp2 === 0x0A || cp2 === 0x0D || cp2 === 0x0B || cp2 === 0x0C || cp2 === 0x00A0 || (cp2 >= 0x2000 && cp2 <= 0x200A) || cp2 === 0x202F || cp2 === 0x205F || cp2 === 0x3000 || cp2 === 0x2028 || cp2 === 0x2029) { txt += clusters[j].segment; j++; }
+          else break;
+        }
+        _p(segs, { segment: txt, index: cl.index, isWordLike: false });
+        i = j;
+        continue;
+      }
+      if (_isWordCp(cp)) {
+        var wtxt = cl.segment;
+        var k = i + 1;
+        while (k < clusters.length) {
+          var cpk = _clusterCp(clusters[k].segment);
+          if ((cpk >= 0x1100 && cpk <= 0x11FF) || (cpk >= 0xA960 && cpk <= 0xA97F) || (cpk >= 0xD7B0 && cpk <= 0xD7FF)) break;
+          if (_isWordCp(cpk)) { wtxt += clusters[k].segment; k++; continue; }
+          if ((cpk === 0x27 || cpk === 0x2019 || cpk === 0x2E || cpk === 0x2C || cpk === 0x3A || cpk === 0xB7 || cpk === 0x2010 || cpk === 0xFF07 || cpk === 0xFF0E) && k + 1 < clusters.length && _isWordCp(_clusterCp(clusters[k + 1].segment))) { wtxt += clusters[k].segment; k++; continue; }
+          break;
+        }
+        _p(segs, { segment: wtxt, index: cl.index, isWordLike: true });
+        i = k;
+        continue;
+      }
+      _p(segs, { segment: cl.segment, index: cl.index, isWordLike: false });
+      i++;
+    }
+    return segs;
+  }
+  function _sentenceSegments(str) {
+    var clusters = _graphemes(str);
+    var segs = [];
+    var cur = "";
+    var curIdx = 0;
+    var has = false;
+    var i;
+    for (i = 0; i < clusters.length; i++) {
+      var cl = clusters[i];
+      if (!has) { cur = cl.segment; curIdx = cl.index; has = true; }
+      else cur += cl.segment;
+      var cp = _clusterCp(cl.segment);
+      var isTerm = cp === 0x2E || cp === 0x21 || cp === 0x3F || cp === 0x3002 || cp === 0xFF01 || cp === 0xFF1F || cp === 0x2026 || cp === 0x0A || cp === 0x0D || cp === 0x2028 || cp === 0x2029;
+      if (cp === 0x2E && i + 1 < clusters.length) {
+        var ncp0 = _clusterCp(clusters[i + 1].segment);
+        if (ncp0 >= 0x30 && ncp0 <= 0x39) isTerm = false;
+        if (ncp0 === 0x2E) isTerm = false;
+      }
+      if (isTerm) {
+        var j = i + 1;
+        while (j < clusters.length) {
+          var ncp = _clusterCp(clusters[j].segment);
+          if (ncp === 0x22 || ncp === 0x27 || ncp === 0x201D || ncp === 0x2019 || ncp === 0x29 || ncp === 0x5D || ncp === 0x7D || ncp === 0x300D || ncp === 0xFF09) { cur += clusters[j].segment; j++; continue; }
+          break;
+        }
+        if (cp === 0x0A || cp === 0x0D || cp === 0x2028 || cp === 0x2029) {
+        } else {
+          while (j < clusters.length) {
+            var scp2 = _clusterCp(clusters[j].segment);
+            if (scp2 === 0x20 || scp2 === 0x09) { cur += clusters[j].segment; j++; } else break;
+          }
+        }
+        var _nextIsLower = false;
+        if (j < clusters.length && cp !== 0x0A && cp !== 0x0D) {
+          var _ncp = _clusterCp(clusters[j].segment);
+          if ((_ncp >= 0x61 && _ncp <= 0x7A) || (_ncp >= 0xE0 && _ncp <= 0xFF && _ncp !== 0xF7) || (_ncp >= 0x3B1 && _ncp <= 0x3CB) || (_ncp >= 0x430 && _ncp <= 0x44F)) _nextIsLower = true;
+        }
+        if (_nextIsLower) {
+          i = j - 1;
+        } else {
+          _p(segs, { segment: cur, index: curIdx });
+          cur = ""; has = false;
+          i = j - 1;
+        }
+      }
+    }
+    if (has) _p(segs, { segment: cur, index: curIdx });
+    return segs;
+  }
+  function _makeSegmentObject(seg, input, granularity) {
+    var o = { segment: seg.segment, index: seg.index, input: input };
+    if (granularity === "word") o.isWordLike = seg.isWordLike === true;
+    return o;
+  }
+  function SegmentsProto() {}
+  _def(SegmentsProto.prototype, _SYM_ITER, function () {
+    var self = this;
+    var data = _wmGet(_segmentsData, self);
+    if (!data) throw new _TE("Segments iterator called on incompatible receiver");
+    var idx = 0;
+    var iterator = {};
+    _def(iterator, "next", function () {
+      if (idx >= data.segments.length) return { done: true, value: undefined };
+      var seg = data.segments[idx];
+      idx++;
+      return { done: false, value: _makeSegmentObject(seg, data.input, data.granularity) };
+    });
+    _def(iterator, _SYM_ITER, function () { return this; });
+    return iterator;
+  });
+  _def(SegmentsProto.prototype, "containing", function (index) {
+    var self = this;
+    var data = _wmGet(_segmentsData, self);
+    if (!data) throw new _TE("Segments.containing called on incompatible receiver");
+    var n = _toNum(index);
+    if (n !== n || !_isFiniteFn(n)) return undefined;
+    n = _trunc(n);
+    if (n < 0 || n >= data.input.length) return undefined;
+    for (var i = 0; i < data.segments.length; i++) {
+      var seg = data.segments[i];
+      if (n >= seg.index && n < seg.index + seg.segment.length) return _makeSegmentObject(seg, data.input, data.granularity);
+    }
+    return undefined;
+  });
+  var _segmentsData = new _WeakMap();
+  var _segmenterBrand = new _WeakMap();
+  function Segmenter(locales, options) {
+    if (!new.target) throw new _TE("Intl.Segmenter constructor requires 'new'");
+    var opts = _opts(options);
+    var locale = _resolveLocale(locales, _SUPPORTED_EN);
+    _validateLocaleMatcher(opts);
+    var granularity = _enumOpt(opts, "granularity", ["grapheme", "word", "sentence"], "grapheme");
+    _wmSet(_segmenterBrand, this, { locale: locale, granularity: granularity });
+  }
+  function _segmenterSelf(self) {
+    if (!_isObj(self) || !_wmHas(_segmenterBrand, self)) throw new _TE("Segmenter method called on incompatible receiver");
+    return _wmGet(_segmenterBrand, self);
+  }
+  _def(Segmenter.prototype, "segment", function (input) {
+    var state = _segmenterSelf(this);
+    var str = _toStr(input);
+    var segs;
+    if (state.granularity === "word") segs = _wordSegments(str);
+    else if (state.granularity === "sentence") segs = _sentenceSegments(str);
+    else {
+      var gc = _graphemes(str);
+      segs = [];
+      for (var i = 0; i < gc.length; i++) _p(segs, { segment: gc[i].segment, index: gc[i].index });
+    }
+    var obj = _create(SegmentsProto.prototype);
+    _wmSet(_segmentsData, obj, { segments: segs, input: str, granularity: state.granularity });
+    return obj;
+  });
+  _def(Segmenter.prototype, "resolvedOptions", function () {
+    var state = _segmenterSelf(this);
+    return { locale: state.locale, granularity: state.granularity };
+  });
+  _def(Segmenter, "supportedLocalesOf", function (locales) { return _supportedOf(locales, _SUPPORTED_EN); });
+  _tagCtor(Segmenter, "Intl.Segmenter");
+  var _MONTHS_LONG = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+  var _MONTHS_SHORT = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+  var _MONTHS_NARROW = ["J", "F", "M", "A", "M", "J", "J", "A", "S", "O", "N", "D"];
+  var _WEEKDAYS_LONG = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+  var _WEEKDAYS_SHORT = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+  var _WEEKDAYS_NARROW = ["S", "M", "T", "W", "T", "F", "S"];
+  var _tzMap = _create(null);
+  var _tzLower = _create(null);
+  function _tz(name, std, rule, dst, abbrStd, abbrDst, longStd, longDst, genShort, genLong) {
+    var info = { std: std, dst: dst === undefined ? std : dst, rule: rule || "none", abbrStd: abbrStd || "", abbrDst: abbrDst || "", longStd: longStd || "", longDst: longDst || "", gs: genShort || "", gl: genLong || "" };
+    _tzMap[name] = info;
+    _tzLower[_lower(name)] = name;
+  }
+  _tz("UTC", 0, "none", 0, "UTC", "UTC", "Coordinated Universal Time", "Coordinated Universal Time", "UTC", "Coordinated Universal Time");
+  _tz("America/New_York", -300, "us", -240, "EST", "EDT", "Eastern Standard Time", "Eastern Daylight Time", "ET", "Eastern Time");
+  _tz("America/Chicago", -360, "us", -300, "CST", "CDT", "Central Standard Time", "Central Daylight Time", "CT", "Central Time");
+  _tz("America/Denver", -420, "us", -360, "MST", "MDT", "Mountain Standard Time", "Mountain Daylight Time", "MT", "Mountain Time");
+  _tz("America/Phoenix", -420, "none", -420, "MST", "MST", "Mountain Standard Time", "Mountain Standard Time", "MT", "Mountain Time");
+  _tz("America/Los_Angeles", -480, "us", -420, "PST", "PDT", "Pacific Standard Time", "Pacific Daylight Time", "PT", "Pacific Time");
+  _tz("America/Anchorage", -540, "us", -480, "AKST", "AKDT", "Alaska Standard Time", "Alaska Daylight Time", "AKT", "Alaska Time");
+  _tz("Pacific/Honolulu", -600, "none", -600, "HST", "HST", "Hawaii-Aleutian Standard Time", "Hawaii-Aleutian Standard Time", "HT", "Hawaii-Aleutian Time");
+  _tz("America/Toronto", -300, "us", -240, "EST", "EDT", "Eastern Standard Time", "Eastern Daylight Time", "ET", "Eastern Time");
+  _tz("America/Vancouver", -480, "us", -420, "PST", "PDT", "Pacific Standard Time", "Pacific Daylight Time", "PT", "Pacific Time");
+  _tz("America/Winnipeg", -360, "us", -300, "CST", "CDT", "Central Standard Time", "Central Daylight Time", "CT", "Central Time");
+  _tz("America/Halifax", -240, "us", -180, "AST", "ADT", "Atlantic Standard Time", "Atlantic Daylight Time", "AT", "Atlantic Time");
+  _tz("America/St_Johns", -210, "us", -150, "NST", "NDT", "Newfoundland Standard Time", "Newfoundland Daylight Time", "NT", "Newfoundland Time");
+  _tz("America/Mexico_City", -360, "none", -360, "CST", "CST", "Central Standard Time", "Central Standard Time", "CT", "Central Time");
+  _tz("America/Bogota", -300, "none", -300, "COT", "COT", "", "", "COT", "Colombia Time");
+  _tz("America/Lima", -300, "none", -300, "PET", "PET", "", "", "PET", "Peru Time");
+  _tz("America/Santiago", -240, "south", -180, "CLT", "CLST", "", "", "CLT", "Chile Time");
+  _tz("America/Sao_Paulo", -180, "none", -180, "BRT", "BRT", "Brasilia Time", "Brasilia Time", "BRT", "Brasilia Time");
+  _tz("America/Argentina/Buenos_Aires", -180, "none", -180, "ART", "ART", "", "", "ART", "Argentina Time");
+  _tz("Atlantic/Bermuda", -240, "us", -180, "AST", "ADT", "Atlantic Standard Time", "Atlantic Daylight Time", "AT", "Atlantic Time");
+  _tz("America/Puerto_Rico", -240, "none", -240, "AST", "AST", "", "", "AST", "Atlantic Time");
+  _tz("America/Nassau", -300, "us", -240, "EST", "EDT", "Eastern Standard Time", "Eastern Daylight Time", "ET", "Eastern Time");
+  _tz("America/Jamaica", -300, "none", -300, "EST", "EST", "", "", "EST", "Eastern Time");
+  _tz("America/Panama", -300, "none", -300, "EST", "EST", "", "", "EST", "Eastern Time");
+  _tz("America/La_Paz", -240, "none", -240, "BOT", "BOT", "", "", "BOT", "Bolivia Time");
+  _tz("America/Asuncion", -240, "south", -180, "PYT", "PYST", "", "", "PYT", "Paraguay Time");
+  _tz("America/Montevideo", -180, "south", -120, "UYT", "UYST", "", "", "UYT", "Uruguay Time");
+  _tz("Atlantic/Azores", -60, "eu", 0, "AZOT", "AZOST", "", "", "AZOT", "Azores Time");
+  _tz("Atlantic/Reykjavik", 0, "none", 0, "GMT", "GMT", "Greenwich Mean Time", "Greenwich Mean Time", "GMT", "Iceland Time");
+  _tz("Europe/London", 0, "eu", 60, "GMT", "BST", "Greenwich Mean Time", "British Summer Time", "GMT", "United Kingdom Time");
+  _tz("Europe/Dublin", 0, "eu", 60, "GMT", "IST", "Greenwich Mean Time", "Irish Standard Time", "GMT", "Ireland Time");
+  _tz("Europe/Lisbon", 0, "eu", 60, "WET", "WEST", "Western European Standard Time", "Western European Summer Time", "WET", "Western European Time");
+  _tz("Europe/Paris", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Berlin", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Madrid", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Rome", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Amsterdam", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Brussels", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Warsaw", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Stockholm", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Vienna", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Prague", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Budapest", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Copenhagen", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Oslo", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Zurich", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Belgrade", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Bratislava", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Ljubljana", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Zagreb", 60, "eu", 120, "CET", "CEST", "Central European Standard Time", "Central European Summer Time", "CET", "Central European Time");
+  _tz("Europe/Athens", 120, "eu", 180, "EET", "EEST", "Eastern European Standard Time", "Eastern European Summer Time", "EET", "Eastern European Time");
+  _tz("Europe/Bucharest", 120, "eu", 180, "EET", "EEST", "Eastern European Standard Time", "Eastern European Summer Time", "EET", "Eastern European Time");
+  _tz("Europe/Helsinki", 120, "eu", 180, "EET", "EEST", "Eastern European Standard Time", "Eastern European Summer Time", "EET", "Eastern European Time");
+  _tz("Europe/Kiev", 120, "eu", 180, "EET", "EEST", "Eastern European Standard Time", "Eastern European Summer Time", "EEST", "Eastern European Time");
+  _tz("Europe/Kyiv", 120, "eu", 180, "EET", "EEST", "Eastern European Standard Time", "Eastern European Summer Time", "EEST", "Eastern European Time");
+  _tz("Europe/Minsk", 180, "none", 180, "MSK", "MSK", "Moscow Standard Time", "Moscow Standard Time", "MSK", "Minsk Time");
+  _tz("Europe/Moscow", 180, "none", 180, "MSK", "MSK", "Moscow Standard Time", "Moscow Standard Time", "MSK", "Moscow Time");
+  _tz("Europe/Istanbul", 180, "none", 180, "TRT", "TRT", "Turkey Time", "Turkey Time", "TRT", "Turkey Time");
+  _tz("Asia/Istanbul", 180, "none", 180, "TRT", "TRT", "Turkey Time", "Turkey Time", "TRT", "Turkey Time");
+  _tz("Africa/Cairo", 120, "eu", 180, "EET", "EEST", "Eastern European Standard Time", "Eastern European Summer Time", "EET", "Eastern European Time");
+  _tz("Africa/Johannesburg", 120, "none", 120, "SAST", "SAST", "South Africa Standard Time", "South Africa Standard Time", "SAST", "South Africa Time");
+  _tz("Africa/Lagos", 60, "none", 60, "WAT", "WAT", "West Africa Time", "West Africa Time", "WAT", "West Africa Time");
+  _tz("Africa/Nairobi", 180, "none", 180, "EAT", "EAT", "East Africa Time", "East Africa Time", "EAT", "East Africa Time");
+  _tz("Africa/Accra", 0, "none", 0, "GMT", "GMT", "Greenwich Mean Time", "Greenwich Mean Time", "GMT", "Ghana Time");
+  _tz("Africa/Casablanca", 60, "none", 60, "WET", "WET", "", "", "WET", "Morocco Time");
+  _tz("Africa/Algiers", 60, "none", 60, "CET", "CET", "", "", "CET", "Central European Time");
+  _tz("Africa/Tunis", 60, "none", 60, "CET", "CET", "", "", "CET", "Central European Time");
+  _tz("Africa/Addis_Ababa", 180, "none", 180, "EAT", "EAT", "", "", "EAT", "East Africa Time");
+  _tz("Africa/Dar_es_Salaam", 180, "none", 180, "EAT", "EAT", "", "", "EAT", "East Africa Time");
+  _tz("Asia/Dubai", 240, "none", 240, "GST", "GST", "Gulf Standard Time", "Gulf Standard Time", "GST", "Gulf Time");
+  _tz("Asia/Baku", 240, "none", 240, "AZT", "AZT", "", "", "AZT", "Azerbaijan Time");
+  _tz("Asia/Tbilisi", 240, "none", 240, "GET", "GET", "", "", "GET", "Georgia Time");
+  _tz("Asia/Yerevan", 240, "none", 240, "AMT", "AMT", "", "", "AMT", "Armenia Time");
+  _tz("Asia/Tehran", 210, "none", 210, "IRST", "IRST", "Iran Standard Time", "Iran Standard Time", "IRST", "Iran Time");
+  _tz("Asia/Kabul", 270, "none", 270, "AFT", "AFT", "", "", "AFT", "Afghanistan Time");
+  _tz("Asia/Karachi", 300, "none", 300, "PKT", "PKT", "Pakistan Standard Time", "Pakistan Standard Time", "PKT", "Pakistan Time");
+  _tz("Asia/Kolkata", 330, "none", 330, "IST", "IST", "India Standard Time", "India Standard Time", "IST", "India Time");
+  _tz("Asia/Calcutta", 330, "none", 330, "IST", "IST", "India Standard Time", "India Standard Time", "IST", "India Time");
+  _tz("Asia/Colombo", 330, "none", 330, "IST", "IST", "", "", "IST", "India Time");
+  _tz("Asia/Dhaka", 360, "none", 360, "BST", "BST", "Bangladesh Standard Time", "Bangladesh Standard Time", "BST", "Bangladesh Time");
+  _tz("Asia/Kathmandu", 345, "none", 345, "NPT", "NPT", "", "", "NPT", "Nepal Time");
+  _tz("Asia/Yangon", 390, "none", 390, "MMT", "MMT", "", "", "MMT", "Myanmar Time");
+  _tz("Asia/Bangkok", 420, "none", 420, "ICT", "ICT", "Indochina Time", "Indochina Time", "ICT", "Indochina Time");
+  _tz("Asia/Jakarta", 420, "none", 420, "WIB", "WIB", "", "", "WIB", "Western Indonesia Time");
+  _tz("Asia/Ho_Chi_Minh", 420, "none", 420, "ICT", "ICT", "", "", "ICT", "Indochina Time");
+  _tz("Asia/Singapore", 480, "none", 480, "SGT", "SGT", "Singapore Standard Time", "Singapore Standard Time", "SGT", "Singapore Time");
+  _tz("Asia/Shanghai", 480, "none", 480, "CST", "CST", "China Standard Time", "China Standard Time", "CST", "China Time");
+  _tz("Asia/Hong_Kong", 480, "none", 480, "HKT", "HKT", "Hong Kong Standard Time", "Hong Kong Standard Time", "HKT", "Hong Kong Time");
+  _tz("Asia/Taipei", 480, "none", 480, "CST", "CST", "China Standard Time", "China Standard Time", "CST", "China Time");
+  _tz("Asia/Manila", 480, "none", 480, "PHT", "PHT", "", "", "PHT", "Philippine Time");
+  _tz("Asia/Kuala_Lumpur", 480, "none", 480, "MYT", "MYT", "", "", "MYT", "Malaysia Time");
+  _tz("Asia/Makassar", 480, "none", 480, "WITA", "WITA", "", "", "WITA", "Central Indonesia Time");
+  _tz("Asia/Jayapura", 540, "none", 540, "WIT", "WIT", "", "", "WIT", "Eastern Indonesia Time");
+  _tz("Asia/Tokyo", 540, "none", 540, "JST", "JST", "Japan Standard Time", "Japan Standard Time", "JST", "Japan Time");
+  _tz("Asia/Seoul", 540, "none", 540, "KST", "KST", "Korean Standard Time", "Korean Standard Time", "KST", "Korean Time");
+  _tz("Asia/Pyongyang", 540, "none", 540, "KST", "KST", "", "", "KST", "Korean Time");
+  _tz("Asia/Ulaanbaatar", 480, "none", 480, "ULAT", "ULAT", "", "", "ULAT", "Ulaanbaatar Time");
+  _tz("Asia/Vladivostok", 600, "none", 600, "VLAT", "VLAT", "", "", "VLAT", "Vladivostok Time");
+  _tz("Asia/Magadan", 660, "none", 660, "MAGT", "MAGT", "", "", "MAGT", "Magadan Time");
+  _tz("Asia/Sakhalin", 660, "none", 660, "SAKT", "SAKT", "", "", "SAKT", "Sakhalin Time");
+  _tz("Asia/Kamchatka", 720, "none", 720, "PETT", "PETT", "", "", "PETT", "Kamchatka Time");
+  _tz("Asia/Novosibirsk", 420, "none", 420, "NOVT", "NOVT", "", "", "NOVT", "Novosibirsk Time");
+  _tz("Asia/Krasnoyarsk", 420, "none", 420, "KRAT", "KRAT", "", "", "KRAT", "Krasnoyarsk Time");
+  _tz("Asia/Irkutsk", 480, "none", 480, "IRKT", "IRKT", "", "", "IRKT", "Irkutsk Time");
+  _tz("Asia/Yakutsk", 540, "none", 540, "YAKT", "YAKT", "", "", "YAKT", "Yakutsk Time");
+  _tz("Asia/Omsk", 360, "none", 360, "OMST", "OMST", "", "", "OMST", "Omsk Time");
+  _tz("Asia/Yekaterinburg", 300, "none", 300, "YEKT", "YEKT", "", "", "YEKT", "Yekaterinburg Time");
+  _tz("Asia/Almaty", 300, "none", 300, "ALMT", "ALMT", "", "", "ALMT", "Almaty Time");
+  _tz("Asia/Tashkent", 300, "none", 300, "UZT", "UZT", "", "", "UZT", "Uzbekistan Time");
+  _tz("Asia/Dushanbe", 300, "none", 300, "TJT", "TJT", "", "", "TJT", "Tajikistan Time");
+  _tz("Asia/Ashgabat", 300, "none", 300, "TMT", "TMT", "", "", "TMT", "Turkmenistan Time");
+  _tz("Asia/Bishkek", 360, "none", 360, "KGT", "KGT", "", "", "KGT", "Kyrgyzstan Time");
+  _tz("Asia/Tomsk", 420, "none", 420, "TOMT", "TOMT", "", "", "TOMT", "Tomsk Time");
+  _tz("Asia/Barnaul", 420, "none", 420, "KRAT", "KRAT", "", "", "KRAT", "Barnaul Time");
+  _tz("Asia/Hovd", 420, "none", 420, "HOVT", "HOVT", "", "", "HOVT", "Hovd Time");
+  _tz("Asia/Choibalsan", 480, "none", 480, "CHOT", "CHOT", "", "", "CHOT", "Choibalsan Time");
+  _tz("Asia/Dili", 540, "none", 540, "TLT", "TLT", "", "", "TLT", "Timor-Leste Time");
+  _tz("Asia/Brunei", 480, "none", 480, "BNT", "BNT", "", "", "BNT", "Brunei Time");
+  _tz("Asia/Thimphu", 360, "none", 360, "BTT", "BTT", "", "", "BTT", "Bhutan Time");
+  _tz("Asia/Urumqi", 360, "none", 360, "XJT", "XJT", "", "", "XJT", "China Time");
+  _tz("Australia/Sydney", 600, "au", 660, "AEST", "AEDT", "Australian Eastern Standard Time", "Australian Eastern Daylight Time", "AEST", "Australian Eastern Time");
+  _tz("Australia/Melbourne", 600, "au", 660, "AEST", "AEDT", "Australian Eastern Standard Time", "Australian Eastern Daylight Time", "AEST", "Australian Eastern Time");
+  _tz("Australia/Brisbane", 600, "none", 600, "AEST", "AEST", "Australian Eastern Standard Time", "Australian Eastern Standard Time", "AEST", "Australian Eastern Time");
+  _tz("Australia/Adelaide", 570, "au", 630, "ACST", "ACDT", "Australian Central Standard Time", "Australian Central Daylight Time", "ACST", "Australian Central Time");
+  _tz("Australia/Darwin", 570, "none", 570, "ACST", "ACST", "Australian Central Standard Time", "Australian Central Standard Time", "ACST", "Australian Central Time");
+  _tz("Australia/Perth", 480, "none", 480, "AWST", "AWST", "Australian Western Standard Time", "Australian Western Standard Time", "AWST", "Australian Western Time");
+  _tz("Australia/Hobart", 600, "au", 660, "AEST", "AEDT", "Australian Eastern Standard Time", "Australian Eastern Daylight Time", "AEST", "Australian Eastern Time");
+  _tz("Australia/Canberra", 600, "au", 660, "AEST", "AEDT", "Australian Eastern Standard Time", "Australian Eastern Daylight Time", "AEST", "Australian Eastern Time");
+  _tz("Australia/Lindeman", 600, "none", 600, "AEST", "AEST", "", "", "AEST", "Australian Eastern Time");
+  _tz("Australia/Eucla", 525, "none", 525, "ACWST", "ACWST", "", "", "ACWST", "Australian Central Western Time");
+  _tz("Australia/Broken_Hill", 570, "au", 630, "ACST", "ACDT", "", "", "ACST", "Australian Central Time");
+  _tz("Pacific/Auckland", 720, "nz", 780, "NZST", "NZDT", "New Zealand Standard Time", "New Zealand Daylight Time", "NZST", "New Zealand Time");
+  _tz("Pacific/Fiji", 720, "none", 720, "FJT", "FJT", "", "", "FJT", "Fiji Time");
+  _tz("Pacific/Guam", 600, "none", 600, "ChST", "ChST", "", "", "ChST", "Chamorro Time");
+  _tz("Pacific/Port_Moresby", 600, "none", 600, "PGT", "PGT", "", "", "PGT", "Papua New Guinea Time");
+  _tz("Pacific/Noumea", 660, "none", 660, "NCT", "NCT", "", "", "NCT", "New Caledonia Time");
+  _tz("Pacific/Norfolk", 660, "none", 660, "NFT", "NFT", "", "", "NFT", "Norfolk Time");
+  _tz("Pacific/Chatham", 765, "nz", 825, "CHAST", "CHADT", "", "", "CHAST", "Chatham Time");
+  _tz("Pacific/Tongatapu", 780, "none", 780, "TOT", "TOT", "", "", "TOT", "Tonga Time");
+  _tz("Pacific/Apia", 780, "none", 780, "WSST", "WSST", "", "", "WSST", "Samoa Time");
+  _tz("Pacific/Kiritimati", 840, "none", 840, "LINT", "LINT", "", "", "LINT", "Line Islands Time");
+  _tz("Pacific/Tarawa", 720, "none", 720, "GILT", "GILT", "", "", "GILT", "Gilbert Islands Time");
+  _tz("Pacific/Efate", 660, "none", 660, "VUT", "VUT", "", "", "VUT", "Vanuatu Time");
+  _tz("Pacific/Guadalcanal", 660, "none", 660, "SBT", "SBT", "", "", "SBT", "Solomon Islands Time");
+  _tz("Pacific/Pago_Pago", -660, "none", -660, "SST", "SST", "", "", "SST", "Samoa Time");
+  _tz("Pacific/Niue", -660, "none", -660, "NUT", "NUT", "", "", "NUT", "Niue Time");
+  _tz("Pacific/Rarotonga", -600, "none", -600, "CKT", "CKT", "", "", "CKT", "Cook Islands Time");
+  _tz("Pacific/Tahiti", -600, "none", -600, "TAHT", "TAHT", "", "", "TAHT", "Tahiti Time");
+  _tz("Pacific/Marquesas", -570, "none", -570, "MART", "MART", "", "", "MART", "Marquesas Time");
+  _tz("Pacific/Gambier", -540, "none", -540, "GAMT", "GAMT", "", "", "GAMT", "Gambier Time");
+  _tz("Pacific/Easter", -360, "south", -300, "EAST", "EASST", "", "", "EAST", "Easter Island Time");
+  _tz("Pacific/Galapagos", -360, "none", -360, "GALT", "GALT", "", "", "GALT", "Galapagos Time");
+  _tz("Pacific/Pitcairn", -480, "none", -480, "PST", "PST", "", "", "PST", "Pitcairn Time");
+  _tz("Antarctica/Palmer", -180, "none", -180, "CLT", "CLT", "", "", "CLT", "Palmer Time");
+  var _tzAliases = _create(null);
+  _tzAliases["US/Eastern"] = "America/New_York"; _tzAliases["US/Central"] = "America/Chicago"; _tzAliases["US/Mountain"] = "America/Denver";
+  _tzAliases["US/Pacific"] = "America/Los_Angeles"; _tzAliases["US/Alaska"] = "America/Anchorage"; _tzAliases["US/Hawaii"] = "Pacific/Honolulu";
+  _tzAliases["Canada/Eastern"] = "America/Toronto"; _tzAliases["Canada/Central"] = "America/Winnipeg"; _tzAliases["Canada/Mountain"] = "America/Edmonton";
+  _tzAliases["Canada/Pacific"] = "America/Vancouver"; _tzAliases["Canada/Atlantic"] = "America/Halifax"; _tzAliases["Canada/Newfoundland"] = "America/St_Johns";
+  _tzAliases["Brazil/East"] = "America/Sao_Paulo"; _tzAliases["Chile/Continental"] = "America/Santiago";
+  _tzAliases["Asia/Calcutta"] = "Asia/Kolkata"; _tzAliases["Asia/Saigon"] = "Asia/Ho_Chi_Minh"; _tzAliases["Asia/Chongqing"] = "Asia/Shanghai";
+  _tzAliases["Asia/Chungking"] = "Asia/Shanghai"; _tzAliases["Asia/Harbin"] = "Asia/Shanghai"; _tzAliases["Asia/Kashgar"] = "Asia/Shanghai";
+  _tzAliases["Australia/ACT"] = "Australia/Sydney"; _tzAliases["Australia/NSW"] = "Australia/Sydney"; _tzAliases["Australia/Victoria"] = "Australia/Melbourne";
+  _tzAliases["Australia/Queensland"] = "Australia/Brisbane"; _tzAliases["Australia/South"] = "Australia/Adelaide"; _tzAliases["Australia/Tasmania"] = "Australia/Hobart";
+  _tzAliases["Australia/West"] = "Australia/Perth"; _tzAliases["Australia/North"] = "Australia/Darwin"; _tzAliases["Australia/Canberra"] = "Australia/Sydney";
+  _tzAliases["Pacific/Auckland"] = "Pacific/Auckland"; _tzAliases["New_Zealand"] = "Pacific/Auckland";
+  _tzAliases["Europe/Kiev"] = "Europe/Kyiv";
+  _tzAliases["GMT"] = "UTC"; _tzAliases["Etc/UTC"] = "UTC"; _tzAliases["Etc/GMT"] = "UTC"; _tzAliases["Universal"] = "UTC"; _tzAliases["Etc/Universal"] = "UTC";
+  _tzAliases["Zulu"] = "UTC"; _tzAliases["Etc/Zulu"] = "UTC"; _tzAliases["Greenwich"] = "UTC"; _tzAliases["Etc/Greenwich"] = "UTC";
+  _tzAliases["America/Edmonton"] = "America/Denver";
+  var _tzAliasLower = _create(null);
+  for (var _ak in _tzAliases) if (_hasOwn.call(_tzAliases, _ak)) _tzAliasLower[_lower(_ak)] = _tzAliases[_ak];
+  function _tzNames() {
+    var names = [];
+    for (var k in _tzMap) {
+      if (!_hasOwn.call(_tzMap, k)) continue;
+      if (k === "Etc/GMT") continue;
+      if (_hasOwn.call(_tzAliases, k) && _tzAliases[k] !== k) continue;
+      _p(names, k);
+    }
+    _arrSort.call(names, _sortLoose);
+    return names;
+  }
+  function _fmtSignedOffset(offMin, withColon) {
+    var sign = offMin < 0 ? "-" : "+";
+    var a = _abs(offMin);
+    var h = _floor(a / 60);
+    var m = a % 60;
+    if (withColon) return sign + _pad2(h) + ":" + _pad2(m);
+    return sign + h + (m ? ":" + _pad2(m) : "");
+  }
+  function _parseZone(input) {
+    if (input === undefined) return { kind: "local", name: undefined, offset: 0, key: undefined };
+    var s = _toStr(input);
+    if (!s.length) throw new _RE("Invalid time zone");
+    s = _strTrim.call(s);
+    if (!s.length) throw new _RE("Invalid time zone");
+    var m;
+    var low = _lower(s);
+    if (_hasOwn.call(_tzAliases, s)) { var al0 = _tzAliases[s]; if (al0 === "UTC") return { kind: "fixed", name: "UTC", offset: 0, key: "UTC" }; return { kind: "iana", name: al0, offset: 0, key: al0 }; }
+    if (_hasOwn.call(_tzAliasLower, low)) { var al = _tzAliasLower[low]; if (al === "UTC") return { kind: "fixed", name: "UTC", offset: 0, key: "UTC" }; return { kind: "iana", name: al, offset: 0, key: al }; }
+    if (_hasOwn.call(_tzMap, s)) return { kind: "iana", name: s, offset: 0, key: s };
+    if (_hasOwn.call(_tzLower, low)) { var cn = _tzLower[low]; return { kind: "iana", name: cn, offset: 0, key: cn }; }
+    if (low === "utc" || low === "gmt" || low === "etc/utc" || low === "etc/gmt" || low === "universal" || low === "etc/universal" || low === "zulu" || low === "etc/zulu") return { kind: "fixed", name: "UTC", offset: 0, key: "UTC" };
+    m = _reExec(/^Etc\\/GMT([+-])(\\d{1,2})(?::(\\d{2}))?$/, s);
+    if (m) {
+      var hh1 = _parseIntFn(m[2], 10);
+      var mm1 = m[3] ? _parseIntFn(m[3], 10) : 0;
+      if (hh1 > 14 || mm1 > 59 || (hh1 === 14 && mm1 !== 0)) throw new _RE("Invalid time zone");
+      var off1 = (hh1 * 60 + mm1) * (m[1] === "+" ? -1 : 1);
+      return { kind: "fixed", name: s, offset: off1, key: s };
+    }
+    m = _reExec(/^([+-])(\\d{2}):(\\d{2})$/, s);
+    if (!m) m = _reExec(/^([+-])(\\d{2})(\\d{2})$/, s);
+    if (m) {
+      var hh2 = _parseIntFn(m[2], 10);
+      var mm2 = _parseIntFn(m[3], 10);
+      if (hh2 > 23 || mm2 > 59) throw new _RE("Invalid time zone");
+      var off2 = (m[1] === "-" ? -1 : 1) * (hh2 * 60 + mm2);
+      return { kind: "fixed", name: (m[1]) + _pad2(hh2) + ":" + _pad2(mm2), offset: off2, key: s };
+    }
+    m = _reExec(/^([+-])(\\d{1,2})$/, s);
+    if (m) {
+      var hh3 = _parseIntFn(m[2], 10);
+      if (hh3 > 23) throw new _RE("Invalid time zone");
+      var off3 = (m[1] === "-" ? -1 : 1) * hh3 * 60;
+      return { kind: "fixed", name: m[1] + _pad2(hh3) + ":00", offset: off3, key: s };
+    }
+    m = _reExec(/^(?:UTC|GMT)([+-])(\\d{1,2})(?::(\\d{2}))?$/i, s);
+    if (m) {
+      var hh4 = _parseIntFn(m[2], 10);
+      var mm4 = m[3] ? _parseIntFn(m[3], 10) : 0;
+      if (hh4 > 23 || mm4 > 59) throw new _RE("Invalid time zone");
+      var off4 = (m[1] === "-" ? -1 : 1) * (hh4 * 60 + mm4);
+      return { kind: "fixed", name: s, offset: off4, key: s };
+    }
+    m = _reExec(/^(?:UTC|GMT)$/i, s);
+    if (m) return { kind: "fixed", name: "UTC", offset: 0, key: "UTC" };
+    throw new _RE("Invalid time zone");
+  }
+  function _nthSundayDay(year, month, n) {
+    var dow = _getUTCDay.call(new _Date(_dateUTC(year, month, 1)));
+    return 1 + ((7 - dow) % 7) + (n - 1) * 7;
+  }
+  function _lastSundayDay(year, month) {
+    var last = _getUTCDate.call(new _Date(_dateUTC(year, month + 1, 0)));
+    var dow = _getUTCDay.call(new _Date(_dateUTC(year, month, last)));
+    return last - dow;
+  }
+  function _offsetForZone(zone, ms) {
+    if (zone.kind === "fixed") return zone.offset;
+    if (zone.kind === "local") return -_getTimezoneOffset.call(new _Date(ms));
+    var info = _tzMap[zone.key];
+    if (!info || info.rule === "none" || info.dst === info.std) return info ? info.std : 0;
+    var d = new _Date(ms);
+    var year = _getUTCFullYear.call(d);
+    var start, end;
+    if (info.rule === "us") {
+      start = _dateUTC(year, 2, _nthSundayDay(year, 2, 2), 2, 0, 0) - info.std * 60000;
+      end = _dateUTC(year, 10, _nthSundayDay(year, 10, 1), 2, 0, 0) - info.dst * 60000;
+      return ms >= start && ms < end ? info.dst : info.std;
+    }
+    if (info.rule === "eu") {
+      start = _dateUTC(year, 2, _lastSundayDay(year, 2), 1, 0, 0);
+      end = _dateUTC(year, 9, _lastSundayDay(year, 9), 1, 0, 0);
+      return ms >= start && ms < end ? info.dst : info.std;
+    }
+    if (info.rule === "au") {
+      start = _dateUTC(year, 9, _nthSundayDay(year, 9, 1), 2, 0, 0) - info.std * 60000;
+      end = _dateUTC(year, 3, _nthSundayDay(year, 3, 1), 3, 0, 0) - info.dst * 60000;
+      return ms >= start || ms < end ? info.dst : info.std;
+    }
+    if (info.rule === "nz") {
+      start = _dateUTC(year, 8, _lastSundayDay(year, 8), 2, 0, 0) - info.std * 60000;
+      end = _dateUTC(year, 3, _nthSundayDay(year, 3, 1), 3, 0, 0) - info.dst * 60000;
+      return ms >= start || ms < end ? info.dst : info.std;
+    }
+    if (info.rule === "south") {
+      start = _dateUTC(year, 8, _nthSundayDay(year, 8, 1), 2, 0, 0) - info.std * 60000;
+      end = _dateUTC(year, 3, _nthSundayDay(year, 3, 1), 3, 0, 0) - info.dst * 60000;
+      return ms >= start || ms < end ? info.dst : info.std;
+    }
+    return info.std;
+  }
+  function _zoneNameAt(zone, ms) {
+    if (zone.kind === "iana") return zone.name;
+    if (zone.kind === "fixed") return zone.name;
+    var off = _offsetForZone(zone, ms === undefined ? _dateNow() : ms);
+    if (off === 0) return "UTC";
+    var sign = off > 0 ? "-" : "+";
+    var a = _abs(off);
+    var h = _floor(a / 60);
+    var mm = a % 60;
+    return "Etc/GMT" + sign + h + (mm ? ":" + _pad2(mm) : "");
+  }
+  var _DIGIT_SETS = _create(null);
+  _DIGIT_SETS["arab"] = "٠١٢٣٤٥٦٧٨٩";
+  _DIGIT_SETS["arabext"] = "۰۱۲۳۴۵۶۷۸۹";
+  _DIGIT_SETS["beng"] = "০১২৩৪৫৬৭৮৯";
+  _DIGIT_SETS["deva"] = "०१२३४५६७८९";
+  _DIGIT_SETS["fullwide"] = "０１２３４５６７８９";
+  _DIGIT_SETS["gujr"] = "૦૧૨૩૪૫૬૭૮૯";
+  _DIGIT_SETS["guru"] = "੦੧੨੩੪੫੬੭੮੯";
+  _DIGIT_SETS["hanidec"] = "〇一二三四五六七八九";
+  _DIGIT_SETS["khmr"] = "០១២៣៤៥៦៧៨៩";
+  _DIGIT_SETS["knda"] = "೦೧೨೩೪೫೬೭೮೯";
+  _DIGIT_SETS["laoo"] = "໐໑໒໓໔໕໖໗໘໙";
+  _DIGIT_SETS["limb"] = "᥆᥇᥈᥉᥊᥋᥌᥍᥎᥏";
+  _DIGIT_SETS["mlym"] = "൦൧൨൩൪൫൬൭൮൯";
+  _DIGIT_SETS["mong"] = "᠐᠑᠒᠓᠔᠕᠖᠗᠘᠙";
+  _DIGIT_SETS["mymr"] = "၀၁၂၃၄၅၆၇၈၉";
+  _DIGIT_SETS["orya"] = "୦୧୨୩୪୫୬୭୮୯";
+  _DIGIT_SETS["tamldec"] = "೦೧೨೩೪೫೬೭೮೯";
+  _DIGIT_SETS["telu"] = "౦౧౨౩౪౫౬౭౮౯";
+  _DIGIT_SETS["thai"] = "๐๑๒๓๔๕๖๗๘๙";
+  _DIGIT_SETS["tibt"] = "༠༡༢༣༤༥༦༧༨༩";
+  function _convertDigits(s, numbering) {
+    if (!numbering || numbering === "latn") return s;
+    var set = _DIGIT_SETS[numbering];
+    if (!set) return s;
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var ch = _strSlice.call(s, i, i + 1);
+      var code = _strCharCodeAt.call(s, i);
+      if (code >= 48 && code <= 57) out += _strSlice.call(set, code - 48, code - 47);
+      else out += ch;
+    }
+    return out;
+  }
+  function _dayPeriodText(style, hour24) {
+    if (style === undefined) return hour24 < 12 ? "AM" : "PM";
+    if (style === "narrow" && hour24 === 12) return "n";
+    if (style !== "narrow" && hour24 === 12) return "noon";
+    if (hour24 === 0) return "in the morning";
+    if (hour24 < 12) return "in the morning";
+    if (hour24 >= 12 && hour24 < 18) return "in the afternoon";
+    if (hour24 >= 18 && hour24 < 23) return "in the evening";
+    return "at night";
+  }
+  function _tzNameText(state, offMin, isDst) {
+    var kind = state.fields.timeZoneName;
+    if (kind === "shortOffset") return "GMT" + _fmtSignedOffset(offMin, false);
+    if (kind === "longOffset") return "GMT" + _fmtSignedOffset(offMin, true);
+    var info = state.zone.kind === "iana" ? _tzMap[state.zone.key] : undefined;
+    if (kind === "shortGeneric") {
+      if (info && info.gs) return info.gs;
+      return "GMT" + _fmtSignedOffset(offMin, false);
+    }
+    if (kind === "longGeneric") {
+      if (info && info.gl) return info.gl;
+      if (info && (info.longStd || info.longDst)) return isDst ? info.longDst : info.longStd;
+      return "GMT" + _fmtSignedOffset(offMin, true);
+    }
+    if (kind === "long") {
+      if (info) { var lv = isDst ? info.longDst : info.longStd; if (lv) return lv; }
+      if (state.zone.kind === "fixed" && offMin === 0) return "Coordinated Universal Time";
+      return "GMT" + _fmtSignedOffset(offMin, true);
+    }
+    var _TZ_ABBR_OK = _create(null);
+    _TZ_ABBR_OK["America/New_York"] = 1; _TZ_ABBR_OK["America/Chicago"] = 1; _TZ_ABBR_OK["America/Denver"] = 1; _TZ_ABBR_OK["America/Phoenix"] = 1;
+    _TZ_ABBR_OK["America/Los_Angeles"] = 1; _TZ_ABBR_OK["America/Anchorage"] = 1; _TZ_ABBR_OK["America/Toronto"] = 1; _TZ_ABBR_OK["America/Vancouver"] = 1;
+    _TZ_ABBR_OK["America/Winnipeg"] = 1; _TZ_ABBR_OK["America/Halifax"] = 1; _TZ_ABBR_OK["America/St_Johns"] = 1; _TZ_ABBR_OK["America/Mexico_City"] = 1;
+    _TZ_ABBR_OK["America/Edmonton"] = 1; _TZ_ABBR_OK["Pacific/Honolulu"] = 1; _TZ_ABBR_OK["UTC"] = 1; _TZ_ABBR_OK["Atlantic/Bermuda"] = 1;
+    if (info && state.zone.key && _TZ_ABBR_OK[state.zone.key]) { var av = isDst ? info.abbrDst : info.abbrStd; if (av) return av; }
+    if (offMin === 0) return "GMT";
+    return "GMT" + _fmtSignedOffset(offMin, false);
+  }
+  function _dtfToMs(value, isDefaultable) {
+    if (value === undefined) {
+      if (isDefaultable) return _dateNow();
+      throw new _TE("DateTimeFormat requires a date");
+    }
+    var n = _toNum(value);
+    if (n !== n || !_isFiniteFn(n)) throw new _RE("Invalid time value");
+    return n;
+  }
+  function _dtfParts(state, ms) {
+    var off = _offsetForZone(state.zone, ms);
+    var info = state.zone.kind === "iana" ? _tzMap[state.zone.key] : undefined;
+    var isDst = info ? off === info.dst && info.dst !== info.std : false;
+    var shifted = new _Date(ms + off * 60000);
+    var f = state.fields;
+    var numSys = state.numberingSystem;
+    var yearRaw = _getUTCFullYear.call(shifted);
+    var month = _getUTCMonth.call(shifted);
+    var day = _getUTCDate.call(shifted);
+    var weekday = _getUTCDay.call(shifted);
+    var hour24 = _getUTCHours.call(shifted);
+    var minute = _getUTCMinutes.call(shifted);
+    var second = _getUTCSeconds.call(shifted);
+    var milli = _getUTCMilliseconds.call(shifted);
+    var dispYear = yearRaw;
+    if (state.calendar === "buddhist") dispYear = yearRaw + 543;
+    else if (state.calendar === "roc") dispYear = yearRaw - 1911;
+    else if (yearRaw <= 0) dispYear = 1 - yearRaw;
+    function numVal(n, style) {
+      var s = "" + n;
+      if (style === "2-digit" && n >= 0 && n < 10) s = "0" + n;
+      return _convertDigits(s, numSys);
+    }
+    var dateParts = [];
+    var core = [];
+    var monthNumeric = f.month === "numeric" || f.month === "2-digit";
+    if (f.month !== undefined) {
+      var mv;
+      if (f.month === "long") mv = _MONTHS_LONG[month];
+      else if (f.month === "short") mv = _MONTHS_SHORT[month];
+      else if (f.month === "narrow") mv = _MONTHS_NARROW[month];
+      else mv = numVal(month + 1, f.month);
+      _p(core, { type: "month", value: mv });
+    }
+    if (f.day !== undefined) _p(core, { type: "day", value: numVal(day, f.day) });
+    if (f.year !== undefined) {
+      var yv = dispYear;
+      var ys;
+      if (f.year === "2-digit") {
+        var yy = ((yv % 100) + 100) % 100;
+        ys = _convertDigits(_pad2(yy), numSys);
+      } else ys = _convertDigits(_toStr(yv), numSys);
+      _p(core, { type: "year", value: ys });
+    }
+    var joinedCore = [];
+    var idx;
+    for (idx = 0; idx < core.length; idx++) {
+      if (idx > 0) {
+        var prevT = core[idx - 1].type;
+        var curT = core[idx].type;
+        var sep = " ";
+        if (monthNumeric) {
+          if (prevT === "month" && curT === "day") sep = "/";
+          else if (prevT === "day" && curT === "year") sep = "/";
+          else if (prevT === "month" && curT === "year") sep = "/";
+          else sep = " ";
+        } else {
+          if (prevT === "month" && curT === "day") sep = " ";
+          else if (prevT === "day" && curT === "year") sep = ", ";
+          else if (prevT === "month" && curT === "year") sep = " ";
+          else sep = " ";
+        }
+        _p(joinedCore, { type: "literal", value: sep });
+      }
+      _p(joinedCore, core[idx]);
+    }
+    if (f.weekday !== undefined) {
+      var wv = f.weekday === "long" ? _WEEKDAYS_LONG[weekday] : f.weekday === "short" ? _WEEKDAYS_SHORT[weekday] : _WEEKDAYS_NARROW[weekday];
+      if (joinedCore.length) {
+        _p(dateParts, { type: "weekday", value: wv });
+        _p(dateParts, { type: "literal", value: ", " });
+        for (idx = 0; idx < joinedCore.length; idx++) _p(dateParts, joinedCore[idx]);
+      } else _p(dateParts, { type: "weekday", value: wv });
+    } else {
+      for (idx = 0; idx < joinedCore.length; idx++) _p(dateParts, joinedCore[idx]);
+    }
+    if ((f.era !== undefined && (state.calendar === "gregory" || state.calendar === "iso8601" || state.calendar === undefined)) || (state.calendar === "buddhist" && f.year !== undefined)) {
+      var bc = yearRaw <= 0;
+      var ev;
+      if (state.calendar === "buddhist") ev = "BE";
+      else if (f.era === "long") ev = bc ? "Before Christ" : "Anno Domini";
+      else if (f.era === "narrow") ev = bc ? "B" : "A";
+      else ev = bc ? "BC" : "AD";
+      if (dateParts.length) _p(dateParts, { type: "literal", value: " " });
+      _p(dateParts, { type: "era", value: ev });
+    }
+    var timeParts = [];
+    if (f.hour !== undefined) {
+      var hv;
+      var hc = state.hourCycle || "h12";
+      if (hc === "h23") hv = hour24;
+      else if (hc === "h24") hv = hour24 === 0 ? 24 : hour24;
+      else if (hc === "h11") hv = hour24 % 12;
+      else hv = ((hour24 + 11) % 12) + 1;
+      _p(timeParts, { type: "hour", value: numVal(hv, f.hour) });
+    }
+    if (f.minute !== undefined) {
+      if (timeParts.length) _p(timeParts, { type: "literal", value: ":" });
+      _p(timeParts, { type: "minute", value: f.hour !== undefined ? _convertDigits(_pad2(minute), numSys) : numVal(minute, "numeric") });
+    }
+    if (f.second !== undefined) {
+      if (timeParts.length) _p(timeParts, { type: "literal", value: ":" });
+      _p(timeParts, { type: "second", value: f.hour !== undefined ? _convertDigits(_pad2(second), numSys) : numVal(second, "numeric") });
+    }
+    if (state.fractionalSecondDigits !== undefined && state.fractionalSecondDigits !== null) {
+      var digs = state.fractionalSecondDigits;
+      if (digs > 0) {
+        var msStr = "" + milli;
+        while (msStr.length < 3) msStr = "0" + msStr;
+        if (digs < 3) msStr = _strSlice.call(msStr, 0, digs);
+        else if (digs > 3) { while (msStr.length < digs) msStr += "0"; }
+        if (timeParts.length) _p(timeParts, { type: "literal", value: "." });
+        _p(timeParts, { type: "fractionalSecond", value: _convertDigits(msStr, numSys) });
+      }
+    }
+    var wantDayPeriod = f.dayPeriod !== undefined || (f.hour !== undefined && (state.hourCycle === "h12" || state.hourCycle === "h11"));
+    if (wantDayPeriod && f.hour !== undefined) {
+      if (timeParts.length) _p(timeParts, { type: "literal", value: " " });
+      _p(timeParts, { type: "dayPeriod", value: (f.dayPeriod !== undefined ? _dayPeriodText(f.dayPeriod, hour24) : (hour24 < 12 ? "AM" : "PM")) });
+    } else if (wantDayPeriod && f.dayPeriod !== undefined && f.hour === undefined) {
+      _p(timeParts, { type: "dayPeriod", value: _dayPeriodText(f.dayPeriod, hour24) });
+    }
+    if (f.timeZoneName !== undefined) {
+      if (timeParts.length) _p(timeParts, { type: "literal", value: " " });
+      _p(timeParts, { type: "timeZoneName", value: _tzNameText(state, off, isDst) });
+    }
+    var all = [];
+    var i2;
+    for (i2 = 0; i2 < dateParts.length; i2++) _p(all, dateParts[i2]);
+    if (dateParts.length && timeParts.length) _p(all, { type: "literal", value: f.month === "long" ? " at " : ", " });
+    for (i2 = 0; i2 < timeParts.length; i2++) _p(all, timeParts[i2]);
+    return all;
+  }
+  function _partsToString(parts) {
+    var out = "";
+    for (var i = 0; i < parts.length; i++) out += parts[i].value;
+    return out;
+  }
+  var _dtfBrand = new _WeakMap();
+  function DateTimeFormat(locales, options) {
+    if (!new.target) return new DateTimeFormat(locales, options);
+    var opts = _opts(options);
+    var locale = _resolveLocale(locales, _SUPPORTED_EN);
+    _validateLocaleMatcher(opts);
+    var uni = _firstUnicode(locales);
+    var calendar = _validateCalendar(opts.calendar);
+    if (calendar === undefined && uni && uni["ca"]) calendar = _arrJoin.call(uni["ca"].values, "-") || "gregory";
+    if (!calendar) calendar = "gregory";
+    if (!_inList(_CALENDARS, calendar)) calendar = "gregory";
+    if (calendar !== "gregory" && calendar !== "iso8601") calendar = "gregory";
+    var numberingSystem = _validateNumbering(opts.numberingSystem);
+    if (numberingSystem === undefined && uni && uni["nu"]) numberingSystem = _arrJoin.call(uni["nu"].values, "-") || "latn";
+    if (!numberingSystem) numberingSystem = "latn";
+    var zone;
+    var tzRaw = opts.timeZone;
+    if (tzRaw === undefined) zone = _parseZone(undefined);
+    else zone = _parseZone(tzRaw);
+    var dateStyle = _enumOpt(opts, "dateStyle", ["full", "long", "medium", "short"], undefined);
+    var timeStyle = _enumOpt(opts, "timeStyle", ["full", "long", "medium", "short"], undefined);
+    var fields = {};
+    var explicit = {};
+    function comp(key, allowed) {
+      var v = _enumOpt(opts, key, allowed, undefined);
+      if (v !== undefined) { fields[key] = v; explicit[key] = v; }
+      return v;
+    }
+    comp("weekday", ["long", "short", "narrow"]);
+    comp("era", ["long", "short", "narrow"]);
+    comp("year", ["numeric", "2-digit"]);
+    comp("month", ["numeric", "2-digit", "long", "short", "narrow"]);
+    comp("day", ["numeric", "2-digit"]);
+    comp("hour", ["numeric", "2-digit"]);
+    comp("minute", ["numeric", "2-digit"]);
+    comp("second", ["numeric", "2-digit"]);
+    comp("dayPeriod", ["long", "short", "narrow"]);
+    comp("timeZoneName", ["long", "short", "longOffset", "shortOffset", "longGeneric", "shortGeneric"]);
+    var frac = opts.fractionalSecondDigits;
+    var fractionalSecondDigits;
+    if (frac !== undefined) {
+      var fn = _toNum(frac);
+      if (fn !== fn || !_isFiniteFn(fn)) throw new _RE("Invalid fractionalSecondDigits");
+      fn = _floor(fn);
+      if (fn < 1 || fn > 3) throw new _RE("Invalid fractionalSecondDigits");
+      fractionalSecondDigits = fn;
+    }
+    if (dateStyle !== undefined || timeStyle !== undefined) {
+      var hasComp = false;
+      var compKeys = ["weekday", "era", "year", "month", "day", "hour", "minute", "second", "dayPeriod", "timeZoneName"];
+      for (var cki = 0; cki < compKeys.length; cki++) if (_hasOwn.call(explicit, compKeys[cki])) hasComp = true;
+      if (frac !== undefined) hasComp = true;
+      if (hasComp) throw new _TE("Cannot combine dateStyle/timeStyle with component options");
+    }
+    if (dateStyle !== undefined) {
+      if (dateStyle === "full") { if (fields.weekday === undefined) fields.weekday = "long"; if (fields.month === undefined) fields.month = "long"; if (fields.day === undefined) fields.day = "numeric"; if (fields.year === undefined) fields.year = "numeric"; }
+      else if (dateStyle === "long") { if (fields.month === undefined) fields.month = "long"; if (fields.day === undefined) fields.day = "numeric"; if (fields.year === undefined) fields.year = "numeric"; }
+      else if (dateStyle === "medium") { if (fields.month === undefined) fields.month = "short"; if (fields.day === undefined) fields.day = "numeric"; if (fields.year === undefined) fields.year = "numeric"; }
+      else if (dateStyle === "short") { if (fields.month === undefined) fields.month = "numeric"; if (fields.day === undefined) fields.day = "numeric"; if (fields.year === undefined) fields.year = "2-digit"; }
+    }
+    if (timeStyle !== undefined) {
+      if (fields.hour === undefined) fields.hour = "numeric";
+      if (timeStyle === "full") { if (fields.minute === undefined) fields.minute = "2-digit"; if (fields.second === undefined) fields.second = "2-digit"; if (fields.timeZoneName === undefined) fields.timeZoneName = "long"; }
+      else if (timeStyle === "long") { if (fields.minute === undefined) fields.minute = "2-digit"; if (fields.second === undefined) fields.second = "2-digit"; if (fields.timeZoneName === undefined) fields.timeZoneName = "short"; }
+      else if (timeStyle === "medium") { if (fields.minute === undefined) fields.minute = "2-digit"; if (fields.second === undefined) fields.second = "2-digit"; }
+      else if (timeStyle === "short") { if (fields.minute === undefined) fields.minute = "2-digit"; }
+    }
+    var hasAnyField = fields.weekday !== undefined || fields.era !== undefined || fields.year !== undefined || fields.month !== undefined || fields.day !== undefined || fields.hour !== undefined || fields.minute !== undefined || fields.second !== undefined || fields.dayPeriod !== undefined;
+    if (!hasAnyField && fractionalSecondDigits === undefined && dateStyle === undefined && timeStyle === undefined) {
+      fields.year = "numeric"; fields.month = "numeric"; fields.day = "numeric";
+    }
+    if (fields.dayPeriod !== undefined && fields.hour === undefined && dateStyle === undefined && timeStyle === undefined) {
+      fields.hour = "numeric";
+    }
+    var hourCycleOpt = _enumOpt(opts, "hourCycle", ["h11", "h12", "h23", "h24"], undefined);
+    if (hourCycleOpt === undefined && opts.hour12 === undefined && uni && uni["hc"]) {
+      var hcUni = _arrJoin.call(uni["hc"].values, "-");
+      if (_inList(["h11", "h12", "h23", "h24"], hcUni)) hourCycleOpt = hcUni;
+    }
+    var hour12Opt = opts.hour12;
+    var hourCycle;
+    var hour12;
+    if (fields.hour !== undefined) {
+      if (hour12Opt !== undefined) { hour12 = _toBool(hour12Opt); hourCycle = hour12 ? "h12" : "h23"; }
+      else if (hourCycleOpt !== undefined) { hourCycle = hourCycleOpt; hour12 = hourCycle === "h12" || hourCycle === "h11"; }
+      else { hourCycle = "h12"; hour12 = true; }
+    } else {
+      hourCycle = hourCycleOpt;
+      if (hour12Opt !== undefined) hour12 = _toBool(hour12Opt);
+    }
+    if ((hourCycle === "h23" || hourCycle === "h24") && fields.hour !== undefined) {
+      if (explicit.hour === undefined) fields.hour = "2-digit";
+      if (fields.minute !== undefined && explicit.minute === undefined) fields.minute = "2-digit";
+      if (fields.second !== undefined && explicit.second === undefined) fields.second = "2-digit";
+    }
+    var state = {
+      locale: locale, calendar: calendar, numberingSystem: numberingSystem, zone: zone,
+      dateStyle: dateStyle, timeStyle: timeStyle, fields: fields, explicit: explicit,
+      hourCycle: hourCycle, hour12: hour12, fractionalSecondDigits: fractionalSecondDigits,
+      boundFormat: null
+    };
+    _wmSet(_dtfBrand, this, state);
+  }
+  function _dtfSelf(self) {
+    if (!_isObj(self) || !_wmHas(_dtfBrand, self)) throw new _TE("DateTimeFormat method called on incompatible receiver");
+    return _wmGet(_dtfBrand, self);
+  }
+  _defGet(DateTimeFormat.prototype, "format", function () {
+    var state = _dtfSelf(this);
+    if (!state.boundFormat) {
+      state.boundFormat = function (value) {
+        var ms = _dtfToMs(value, true);
+        return _partsToString(_dtfParts(state, ms));
+      };
+    }
+    return state.boundFormat;
+  });
+  _def(DateTimeFormat.prototype, "formatToParts", function (date) {
+    var state = _dtfSelf(this);
+    var ms = _dtfToMs(date, true);
+    return _dtfParts(state, ms);
+  });
+  _def(DateTimeFormat.prototype, "formatRange", function (start, end) {
+    var state = _dtfSelf(this);
+    return _partsToString(_dtfRangeParts(state, start, end));
+  });
+  _def(DateTimeFormat.prototype, "formatRangeToParts", function (start, end) {
+    var state = _dtfSelf(this);
+    return _dtfRangeParts(state, start, end);
+  });
+  function _dtfRangeParts(state, start, end) {
+    if (start === undefined || end === undefined) throw new _TE("formatRange requires start and end dates");
+    var ms1 = _dtfToMs(start, false);
+    var ms2 = _dtfToMs(end, false);
+    var p1 = _dtfParts(state, ms1);
+    var p2 = _dtfParts(state, ms2);
+    var identical = p1.length === p2.length;
+    if (identical) {
+      for (var _iq = 0; _iq < p1.length; _iq++) if (p1[_iq].type !== p2[_iq].type || p1[_iq].value !== p2[_iq].value) identical = false;
+    }
+    if (identical && !(ms1 === ms2 || (state.fields.month !== undefined && state.fields.day !== undefined && state.fields.year !== undefined) || (state.fields.year !== undefined && state.fields.era !== undefined))) identical = false;
+    if (identical) {
+      var out0 = [];
+      for (var _iq2 = 0; _iq2 < p1.length; _iq2++) { var _c0 = { type: p1[_iq2].type, value: p1[_iq2].value }; _c0.source = "shared"; _p(out0, _c0); }
+      return out0;
+    }
+    var out = [];
+    var i;
+    var sharedDayPeriod = null;
+    var sharedTz = null;
+    var onlyTime = state.fields.year === undefined && state.fields.month === undefined && state.fields.day === undefined && state.fields.weekday === undefined;
+    var hasTime = state.fields.hour !== undefined || state.fields.minute !== undefined || state.fields.second !== undefined;
+    var _sd1 = new _Date(ms1 + _offsetForZone(state.zone, ms1) * 60000);
+    var _sd2 = new _Date(ms2 + _offsetForZone(state.zone, ms2) * 60000);
+    var sameDay = _getUTCFullYear.call(_sd1) === _getUTCFullYear.call(_sd2) && _getUTCMonth.call(_sd1) === _getUTCMonth.call(_sd2) && _getUTCDate.call(_sd1) === _getUTCDate.call(_sd2);
+    var datesDiffer = !sameDay;
+    if (onlyTime && datesDiffer) {
+      var _ds = _create(null);
+      var _skeys = _keys(state);
+      for (var _ki = 0; _ki < _skeys.length; _ki++) _ds[_skeys[_ki]] = state[_skeys[_ki]];
+      _ds.fields = { month: "numeric", day: "numeric", year: "numeric" };
+      _ds.fractionalSecondDigits = undefined;
+      var _pre1 = _dtfParts(_ds, ms1);
+      _p(_pre1, { type: "literal", value: ", " });
+      var _pre2 = _dtfParts(_ds, ms2);
+      _p(_pre2, { type: "literal", value: ", " });
+      p1 = _arrConcat(_pre1, p1);
+      p2 = _arrConcat(_pre2, p2);
+    }
+    if (state.fields.timeZoneName === "shortOffset" || state.fields.timeZoneName === "longOffset") {
+      if (p1.length && p1[p1.length - 1].type === "timeZoneName") { p1 = _arrSlice.call(p1, 0, p1.length - 1); if (p1.length && p1[p1.length - 1].type === "literal" && p1[p1.length - 1].value === " ") p1 = _arrSlice.call(p1, 0, p1.length - 1); }
+      if (p2.length && p2[p2.length - 1].type === "timeZoneName") { p2 = _arrSlice.call(p2, 0, p2.length - 1); if (p2.length && p2[p2.length - 1].type === "literal" && p2[p2.length - 1].value === " ") p2 = _arrSlice.call(p2, 0, p2.length - 1); }
+    }
+    var _sharedIdx2 = -1;
+    var _sharedIdx2b = -1;
+    if (p1.length && p2.length && p1[p1.length - 1].type === "era" && p2[p2.length - 1].type === "era" && p1[p1.length - 1].value === p2[p2.length - 1].value) {
+      p1 = _arrSlice.call(p1, 0, p1.length - 1);
+      if (p1.length && p1[p1.length - 1].type === "literal" && p1[p1.length - 1].value === " ") p1 = _arrSlice.call(p1, 0, p1.length - 1);
+      if (p2.length >= 2 && p2[p2.length - 2].type === "literal") _sharedIdx2 = p2.length - 2;
+      _sharedIdx2b = p2.length - 1;
+    }
+    if (state.fields.hour === undefined && (state.fields.month === "long" || state.fields.month === "short" || state.fields.month === "narrow")) {
+      var _yi1 = -1, _yi2 = -1;
+      for (var _yj = 0; _yj < p1.length; _yj++) if (p1[_yj].type === "year") _yi1 = _yj;
+      for (var _yj2 = 0; _yj2 < p2.length; _yj2++) if (p2[_yj2].type === "year") _yi2 = _yj2;
+      if (_yi1 > 0 && _yi2 > 0 && p1[_yi1].value === p2[_yi2].value) {
+        var _cut = _yi1;
+        if (p1[_yi1 - 1].type === "literal") _cut = _yi1 - 1;
+        p1 = _arrConcat(_arrSlice.call(p1, 0, _cut), _arrSlice.call(p1, _yi1 + 1));
+        if (p2[_yi2 - 1].type === "literal") _sharedIdx2 = _yi2 - 1;
+        _sharedIdx2b = _yi2;
+      }
+    }
+    var _sharedUntil1 = -1;
+    if (sameDay && !onlyTime && hasTime) {
+      var _tIdx1 = -1, _tIdx2 = -1;
+      var _timeTypes = _create(null);
+      _timeTypes["hour"] = 1; _timeTypes["minute"] = 1; _timeTypes["second"] = 1; _timeTypes["dayPeriod"] = 1; _timeTypes["fractionalSecond"] = 1; _timeTypes["timeZoneName"] = 1;
+      for (var _tj = 0; _tj < p1.length; _tj++) if (_timeTypes[p1[_tj].type]) { _tIdx1 = _tj; break; }
+      for (var _tj2 = 0; _tj2 < p2.length; _tj2++) if (_timeTypes[p2[_tj2].type]) { _tIdx2 = _tj2; break; }
+      if (_tIdx1 > 0 && _tIdx2 > 0) {
+        if (p1[_tIdx1 - 1].type === "literal") { p1[_tIdx1 - 1].value = ", "; _sharedUntil1 = _tIdx1 - 1; }
+        else _sharedUntil1 = _tIdx1 - 1;
+        p2 = _arrSlice.call(p2, _tIdx2);
+        if (state.fields.timeZoneName === undefined) {
+          var _l1 = p1.length ? p1[p1.length - 1] : null;
+          var _l2 = p2.length ? p2[p2.length - 1] : null;
+          if (_l1 && _l2 && _l1.type === "dayPeriod" && _l2.type === "dayPeriod" && _l1.value === _l2.value) {
+            sharedDayPeriod = _l2.value;
+            p1 = _arrSlice.call(p1, 0, p1.length - 1);
+            p2 = _arrSlice.call(p2, 0, p2.length - 1);
+            if (p1.length && p1[p1.length - 1].type === "literal" && p1[p1.length - 1].value === " ") p1 = _arrSlice.call(p1, 0, p1.length - 1);
+            if (p2.length && p2[p2.length - 1].type === "literal" && p2[p2.length - 1].value === " ") p2 = _arrSlice.call(p2, 0, p2.length - 1);
+          }
+        }
+      }
+    }
+    if (onlyTime && sameDay) {
+      var last1 = p1.length ? p1[p1.length - 1] : null;
+      var last2 = p2.length ? p2[p2.length - 1] : null;
+      if (last1 && last2 && last1.type === "timeZoneName" && last2.type === "timeZoneName" && last1.value === last2.value) {
+        sharedTz = last2.value;
+        p1 = _arrSlice.call(p1, 0, p1.length - 1);
+        p2 = _arrSlice.call(p2, 0, p2.length - 1);
+        if (p1.length && p1[p1.length - 1].type === "literal" && p1[p1.length - 1].value === " ") p1 = _arrSlice.call(p1, 0, p1.length - 1);
+        if (p2.length && p2[p2.length - 1].type === "literal" && p2[p2.length - 1].value === " ") p2 = _arrSlice.call(p2, 0, p2.length - 1);
+        last1 = p1.length ? p1[p1.length - 1] : null;
+        last2 = p2.length ? p2[p2.length - 1] : null;
+      }
+      if (last1 && last2 && last1.type === "dayPeriod" && last2.type === "dayPeriod" && last1.value === last2.value) {
+        sharedDayPeriod = last2.value;
+        p1 = _arrSlice.call(p1, 0, p1.length - 1);
+        p2 = _arrSlice.call(p2, 0, p2.length - 1);
+        if (p1.length && p1[p1.length - 1].type === "literal" && p1[p1.length - 1].value === " ") p1 = _arrSlice.call(p1, 0, p1.length - 1);
+        if (p2.length && p2[p2.length - 1].type === "literal" && p2[p2.length - 1].value === " ") p2 = _arrSlice.call(p2, 0, p2.length - 1);
+      }
+    }
+    for (i = 0; i < p1.length; i++) { var cp1 = { type: p1[i].type, value: p1[i].value }; cp1.source = i <= _sharedUntil1 ? "shared" : "startRange"; _p(out, cp1); }
+    _p(out, { type: "literal", value: "\\u2009\\u2013\\u2009", source: "shared" });
+    for (i = 0; i < p2.length; i++) { var cp2 = { type: p2[i].type, value: p2[i].value }; cp2.source = (i === _sharedIdx2 || i === _sharedIdx2b) ? "shared" : "endRange"; _p(out, cp2); }
+    if (sharedDayPeriod !== null) { _p(out, { type: "literal", value: " ", source: "shared" }); _p(out, { type: "dayPeriod", value: sharedDayPeriod, source: "shared" }); }
+    if (sharedTz !== null) { _p(out, { type: "literal", value: " ", source: "shared" }); _p(out, { type: "timeZoneName", value: sharedTz, source: "shared" }); }
+    return out;
+  }
+  _def(DateTimeFormat.prototype, "resolvedOptions", function () {
+    var state = _dtfSelf(this);
+    var o = {};
+    o.locale = state.locale;
+    o.calendar = state.calendar;
+    o.numberingSystem = state.numberingSystem;
+    o.timeZone = _zoneNameAt(state.zone, _dateNow());
+    var f = state.fields;
+    var hasHour = f.hour !== undefined;
+    if (hasHour || state.hourCycle !== undefined) {
+      if (state.hourCycle !== undefined) o.hourCycle = state.hourCycle;
+      if (hasHour) o.hour12 = state.hour12;
+    }
+    if (state.dateStyle !== undefined) o.dateStyle = state.dateStyle;
+    if (state.timeStyle !== undefined) o.timeStyle = state.timeStyle;
+    var src = state.dateStyle !== undefined || state.timeStyle !== undefined ? state.explicit : f;
+    var order = ["weekday", "era", "year", "month", "day", "hour", "minute", "second", "dayPeriod", "timeZoneName"];
+    for (var i = 0; i < order.length; i++) {
+      var key = order[i];
+      var _rv;
+      if (src[key] !== undefined) _rv = src[key];
+      else if ((state.dateStyle !== undefined || state.timeStyle !== undefined) && f[key] !== undefined && state.explicit[key] !== undefined) _rv = f[key];
+      else _rv = undefined;
+      if (_rv !== undefined) {
+        if (key === "minute" || key === "second") _rv = f.hour !== undefined ? "2-digit" : "numeric";
+        o[key] = _rv;
+      }
+    }
+    if (state.fractionalSecondDigits !== undefined) o.fractionalSecondDigits = state.fractionalSecondDigits;
+    return o;
+  });
+  _def(DateTimeFormat, "supportedLocalesOf", function (locales) { return _supportedOf(locales, _SUPPORTED_EN); });
+  _tagCtor(DateTimeFormat, "Intl.DateTimeFormat");
+  var _CURRENCY_INFO = _create(null);
+  function _cur(code, sym, singular, plural, exp) {
+    _CURRENCY_INFO[code] = { sym: sym, singular: singular, plural: plural, exp: exp === undefined ? 2 : exp };
+  }
+  _cur("USD", "$", "US dollar", "US dollars");
+  _cur("EUR", "\\u20AC", "euro", "euros");
+  _cur("GBP", "\\u00A3", "British pound", "British pounds");
+  _cur("JPY", "\\u00A5", "Japanese yen", "Japanese yen", 0);
+  _cur("KRW", "\\u20A9", "South Korean won", "South Korean won", 0);
+  _cur("CNY", "\\u00A5", "Chinese yuan", "Chinese yuan");
+  _cur("INR", "\\u20B9", "Indian rupee", "Indian rupees");
+  _cur("RUB", "\\u20BD", "Russian ruble", "Russian rubles");
+  _cur("BRL", "R$", "Brazilian real", "Brazilian reals");
+  _cur("CAD", "CA$", "Canadian dollar", "Canadian dollars");
+  _cur("AUD", "A$", "Australian dollar", "Australian dollars");
+  _cur("CHF", "CHF", "Swiss franc", "Swiss francs");
+  _cur("SEK", "kr", "Swedish krona", "Swedish kronor");
+  _cur("NOK", "kr", "Norwegian krone", "Norwegian kroner");
+  _cur("DKK", "kr", "Danish krone", "Danish kroner");
+  _cur("PLN", "z\\u0142", "Polish zloty", "Polish zlotys");
+  _cur("HKD", "HK$", "Hong Kong dollar", "Hong Kong dollars");
+  _cur("SGD", "S$", "Singapore dollar", "Singapore dollars");
+  _cur("NZD", "NZ$", "New Zealand dollar", "New Zealand dollars");
+  _cur("MXN", "MX$", "Mexican peso", "Mexican pesos");
+  _cur("ZAR", "R", "South African rand", "South African rand");
+  _cur("TRY", "\\u20BA", "Turkish lira", "Turkish liras");
+  _cur("ILS", "\\u20AA", "Israeli new shekel", "Israeli new shekels");
+  _cur("AED", "AED", "United Arab Emirates dirham", "United Arab Emirates dirhams");
+  _cur("THB", "\\u0E3F", "Thai baht", "Thai baht");
+  _cur("MYR", "RM", "Malaysian ringgit", "Malaysian ringgit");
+  _cur("IDR", "Rp", "Indonesian rupiah", "Indonesian rupiah", 0);
+  _cur("PHP", "\\u20B1", "Philippine peso", "Philippine pesos");
+  _cur("CZK", "K\\u010D", "Czech koruna", "Czech koruna");
+  _cur("HUF", "Ft", "Hungarian forint", "Hungarian forints", 0);
+  _cur("ISK", "kr", "Icelandic kr\\u00F3na", "Icelandic kr\\u00F3nur", 0);
+  _cur("KHR", "\\u17DB", "Cambodian riel", "Cambodian riels");
+  _cur("VND", "\\u20AB", "Vietnamese dong", "Vietnamese dong", 0);
+  _cur("BHD", "BHD", "Bahraini dinar", "Bahraini dinars", 3);
+  _cur("IQD", "IQD", "Iraqi dinar", "Iraqi dinars", 3);
+  _cur("JOD", "JOD", "Jordanian dinar", "Jordanian dinars", 3);
+  _cur("KWD", "KWD", "Kuwaiti dinar", "Kuwaiti dinars", 3);
+  _cur("LYD", "LYD", "Libyan dinar", "Libyan dinars", 3);
+  _cur("OMR", "OMR", "Omani rial", "Omani rials", 3);
+  _cur("TND", "TND", "Tunisian dinar", "Tunisian dinars", 3);
+  _cur("CLP", "CLP$", "Chilean peso", "Chilean pesos", 0);
+  _cur("NGN", "\\u20A6", "Nigerian naira", "Nigerian nairas");
+  _cur("KES", "KSh", "Kenyan shilling", "Kenyan shillings");
+  _cur("EGP", "E\\u00A3", "Egyptian pound", "Egyptian pounds");
+  _cur("ARS", "$", "Argentine peso", "Argentine pesos");
+  _cur("COP", "$", "Colombian peso", "Colombian pesos");
+  _cur("PEN", "S/", "Peruvian sol", "Peruvian soles");
+  _cur("PKR", "Rs", "Pakistani rupee", "Pakistani rupees");
+  _cur("BDT", "\\u09F3", "Bangladeshi taka", "Bangladeshi taka");
+  _cur("LKR", "Rs", "Sri Lankan rupee", "Sri Lankan rupees");
+  _cur("UAH", "\\u20B4", "Ukrainian hryvnia", "Ukrainian hryvnias");
+  _cur("RON", "lei", "Romanian leu", "Romanian lei");
+  _cur("BGN", "\\u043B\\u0432.", "Bulgarian lev", "Bulgarian leva");
+  _cur("HRK", "kn", "Croatian kuna", "Croatian kuna");
+  var _UNIT_INFO = _create(null);
+  function _unit(key, short, narrow, singular, plural) {
+    _UNIT_INFO[key] = { short: short, narrow: narrow || short, singular: singular, plural: plural };
+  }
+  _unit("acre", "ac", "ac", "acre", "acres");
+  _unit("bit", "bit", "bit", "bit", "bits");
+  _unit("byte", "B", "B", "byte", "bytes");
+  _unit("celsius", "\\u00B0C", "\\u00B0C", "degree Celsius", "degrees Celsius");
+  _unit("centimeter", "cm", "cm", "centimeter", "centimeters");
+  _unit("day", "day", "day", "day", "days");
+  _unit("degree", "\\u00B0", "\\u00B0", "degree", "degrees");
+  _unit("fahrenheit", "\\u00B0F", "\\u00B0F", "degree Fahrenheit", "degrees Fahrenheit");
+  _unit("fluid-ounce", "fl oz", "fl oz", "fluid ounce", "fluid ounces");
+  _unit("foot", "ft", "\\u2032", "foot", "feet");
+  _unit("gallon", "gal", "gal", "gallon", "gallons");
+  _unit("gigabit", "Gb", "Gb", "gigabit", "gigabits");
+  _unit("gigabyte", "GB", "GB", "gigabyte", "gigabytes");
+  _unit("gram", "g", "g", "gram", "grams");
+  _unit("hectare", "ha", "ha", "hectare", "hectares");
+  _unit("hour", "hr", "h", "hour", "hours");
+  _unit("inch", "in", "\\u2033", "inch", "inches");
+  _unit("kilobit", "kb", "kb", "kilobit", "kilobits");
+  _unit("kilobyte", "KB", "KB", "kilobyte", "kilobytes");
+  _unit("kilogram", "kg", "kg", "kilogram", "kilograms");
+  _unit("kilometer", "km", "km", "kilometer", "kilometers");
+  _unit("liter", "L", "L", "liter", "liters");
+  _unit("megabit", "Mb", "Mb", "megabit", "megabits");
+  _unit("megabyte", "MB", "MB", "megabyte", "megabytes");
+  _unit("meter", "m", "m", "meter", "meters");
+  _unit("microsecond", "\\u00B5s", "\\u00B5s", "microsecond", "microseconds");
+  _unit("mile", "mi", "mi", "mile", "miles");
+  _unit("mile-scandinavian", "mil", "mil", "Scandinavian mile", "Scandinavian miles");
+  _unit("milliliter", "mL", "ml", "milliliter", "milliliters");
+  _unit("millimeter", "mm", "mm", "millimeter", "millimeters");
+  _unit("millisecond", "ms", "ms", "millisecond", "milliseconds");
+  _unit("minute", "min", "m", "minute", "minutes");
+  _unit("month", "mo", "mo", "month", "months");
+  _unit("nanosecond", "ns", "ns", "nanosecond", "nanoseconds");
+  _unit("ounce", "oz", "oz", "ounce", "ounces");
+  _unit("percent", "%", "%", "percent", "percent");
+  _unit("petabyte", "PB", "PB", "petabyte", "petabytes");
+  _unit("pound", "lb", "lb", "pound", "pounds");
+  _unit("second", "sec", "s", "second", "seconds");
+  _unit("stone", "st", "st", "stone", "stones");
+  _unit("terabit", "Tb", "Tb", "terabit", "terabits");
+  _unit("terabyte", "TB", "TB", "terabyte", "terabytes");
+  _unit("week", "wk", "wk", "week", "weeks");
+  _unit("yard", "yd", "yd", "yard", "yards");
+  _unit("year", "yr", "yr", "year", "years");
+  function _expandExponent(s) {
+    var epos = _strIndexOf.call(s, "e");
+    if (epos === -1) epos = _strIndexOf.call(s, "E");
+    if (epos === -1) return s;
+    var mant = _strSlice.call(s, 0, epos);
+    var exp = _parseIntFn(_strSlice.call(s, epos + 1), 10);
+    var neg = false;
+    if (_strSlice.call(mant, 0, 1) === "-") { neg = true; mant = _strSlice.call(mant, 1); }
+    var dot = _strIndexOf.call(mant, ".");
+    var intPart = dot === -1 ? mant : _strSlice.call(mant, 0, dot);
+    var fracPart = dot === -1 ? "" : _strSlice.call(mant, dot + 1);
+    var digits = intPart + fracPart;
+    var point = intPart.length + exp;
+    var out;
+    if (point <= 0) out = "0." + (function () { var z = ""; for (var i = 0; i < -point; i++) z += "0"; return z; })() + digits;
+    else if (point >= digits.length) {
+      out = digits;
+      for (var j = digits.length; j < point; j++) out += "0";
+    } else out = _strSlice.call(digits, 0, point) + "." + _strSlice.call(digits, point);
+    return (neg ? "-" : "") + out;
+  }
+  function _groupInteger(intStr, enabled) {
+    if (!enabled) return [intStr];
+    var groups = [];
+    var s = intStr;
+    while (s.length > 3) {
+      _arrUnshift(groups, _strSlice.call(s, s.length - 3));
+      s = _strSlice.call(s, 0, s.length - 3);
+    }
+    _arrUnshift(groups, s);
+    return groups;
+  }
+  function _padInteger(intStr, minInt) {
+    var s = intStr;
+    while (s.length < minInt) s = "0" + s;
+    return s;
+  }
+  function _formatFixedString(absVal, minFrac, maxFrac) {
+    var str;
+    if (absVal === 0) {
+      str = "0";
+      if (maxFrac > 0) {
+        str += ".";
+        for (var i = 0; i < maxFrac; i++) str += "0";
+      }
+    } else if (absVal < 1e21 && maxFrac <= 100) {
+      str = _numToFixed.call(absVal, maxFrac);
+      if (_strIndexOf.call(str, "e") !== -1 || _strIndexOf.call(str, "E") !== -1) str = _expandExponent(str);
+    } else {
+      str = _expandExponent(_numToString.call(absVal));
+      var dot = _strIndexOf.call(str, ".");
+      var intp = dot === -1 ? str : _strSlice.call(str, 0, dot);
+      var fracp = dot === -1 ? "" : _strSlice.call(str, dot + 1);
+      while (fracp.length < maxFrac) fracp += "0";
+      if (fracp.length > maxFrac) fracp = _strSlice.call(fracp, 0, maxFrac);
+      str = intp;
+      if (maxFrac > 0) str += "." + fracp;
+    }
+    var dpos = _strIndexOf.call(str, ".");
+    if (dpos !== -1) {
+      var ip = _strSlice.call(str, 0, dpos);
+      var fp = _strSlice.call(str, dpos + 1);
+      while (fp.length > minFrac && _strSlice.call(fp, fp.length - 1) === "0") fp = _strSlice.call(fp, 0, fp.length - 1);
+      return fp.length ? ip + "." + fp : ip;
+    }
+    return str;
+  }
+  function _formatSignificantString(absVal, minSig, maxSig) {
+    if (absVal === 0) {
+      var z = "0";
+      if (minSig > 1) {
+        z += ".";
+        for (var zi = 0; zi < minSig - 1; zi++) z += "0";
+      }
+      return z;
+    }
+    var sci = _numToExponential.call(absVal, maxSig - 1);
+    var epos = _strIndexOf.call(sci, "e");
+    var mant = _strSlice.call(sci, 0, epos);
+    var exp = _parseIntFn(_strSlice.call(sci, epos + 1), 10);
+    var digits = "";
+    for (var i = 0; i < mant.length; i++) if (_strSlice.call(mant, i, i + 1) !== ".") digits += _strSlice.call(mant, i, i + 1);
+    var point = exp + 1;
+    var intPart, fracPart = "";
+    if (point <= 0) {
+      intPart = "0";
+      for (var z2 = 0; z2 < -point; z2++) fracPart += "0";
+      fracPart += digits;
+    } else if (point >= digits.length) {
+      intPart = digits;
+      for (var z3 = digits.length; z3 < point; z3++) intPart += "0";
+    } else {
+      intPart = _strSlice.call(digits, 0, point);
+      fracPart = _strSlice.call(digits, point);
+    }
+    function sigCount(ip, fp) {
+      var all = ip + fp;
+      var started = false;
+      var cnt = 0;
+      for (var q = 0; q < all.length; q++) {
+        var ch = _strSlice.call(all, q, q + 1);
+        if (!started && ch === "0") continue;
+        started = true;
+        cnt++;
+      }
+      return cnt;
+    }
+    while (fracPart.length && _strSlice.call(fracPart, fracPart.length - 1) === "0" && sigCount(intPart, fracPart) > minSig) fracPart = _strSlice.call(fracPart, 0, fracPart.length - 1);
+    if (intPart === "0" && fracPart) {
+      while (fracPart.length && _strSlice.call(fracPart, fracPart.length - 1) === "0" && sigCount(intPart, fracPart) > minSig) fracPart = _strSlice.call(fracPart, 0, fracPart.length - 1);
+    }
+    return fracPart.length ? intPart + "." + fracPart : intPart;
+  }
+  function _splitIntFrac(str) {
+    var d = _strIndexOf.call(str, ".");
+    if (d === -1) return { int: str, frac: "" };
+    return { int: _strSlice.call(str, 0, d), frac: _strSlice.call(str, d + 1) };
+  }
+  function _numberParts(state, value) {
+    var n = _toNum(value);
+    var isNaN = n !== n;
+    var isInf = !isNaN && !_isFiniteFn(n);
+    var negative = false;
+    if (!isNaN) negative = n < 0 || (n === 0 && 1 / n === -Infinity);
+    var absN = _abs(n);
+    var accounting = state.style === "currency" && state.currencySign === "accounting";
+    var signMode = state.signDisplay;
+    var showSign = null;
+    if (!isNaN && !isInf) {
+      if (signMode === "never") showSign = null;
+      else if (signMode === "always") showSign = negative ? "minus" : "plus";
+      else if (signMode === "exceptZero") { if (absN !== 0) showSign = negative ? "minus" : "plus"; }
+      else if (negative) showSign = "minus";
+    } else if (signMode === "always" && isInf) showSign = negative ? "minus" : "plus";
+    if (accounting) showSign = null;
+    var parts = [];
+    function addPart(type, val) { if (val !== "") _p(parts, { type: type, value: _convertDigits(val, state.numberingSystem) }); }
+    function addSign() {
+      if (accounting && negative && !isNaN) _p(parts, { type: "literal", value: "(" });
+      else if (showSign === "minus") _p(parts, { type: "minusSign", value: "-" });
+      else if (showSign === "plus") _p(parts, { type: "plusSign", value: "+" });
+    }
+    function addCloseParen() { if (accounting && negative && !isNaN) _p(parts, { type: "literal", value: ")" }); }
+    if (isNaN || isInf) {
+      addSign();
+      var stylePrefix = "";
+      var prefixKind = "";
+      if (state.style === "currency") {
+        var ci0 = _CURRENCY_INFO[state.currency];
+        if (state.currencyDisplay === "code") { _p(parts, { type: "currency", value: state.currency }); _p(parts, { type: "literal", value: "\\u00A0" }); }
+        else if (ci0) { _p(parts, { type: "currency", value: _convertDigits(ci0.sym, state.numberingSystem) }); if (ci0.sym === state.currency) _p(parts, { type: "literal", value: "\\u00A0" }); }
+        else { _p(parts, { type: "currency", value: state.currency }); _p(parts, { type: "literal", value: "\\u00A0" }); }
+      }
+      var coreVal = isNaN ? "NaN" : "\\u221E";
+      _p(parts, { type: isNaN ? "nan" : "infinity", value: coreVal });
+      if (state.style === "percent") _p(parts, { type: "percentSign", value: "%" });
+      if (state.style === "unit") {
+        var ui0 = _UNIT_INFO[state.unit];
+        if (_unitNeedsSpace(state)) _p(parts, { type: "literal", value: " " });
+        _p(parts, { type: "unit", value: _unitDisplayText(state, ui0, _abs(1)) });
+      }
+      addCloseParen();
+      return parts;
+    }
+    var work = absN;
+    if (state.style === "percent") work = absN * 100;
+    var numStr;
+    var compactSuffix = null;
+    var sciParts = null;
+    var scaledForUnitSing = work;
+    if (state.notation === "compact") {
+      var tiers = [[1e15, "Qa"], [1e12, "T"], [1e9, "B"], [1e6, "M"], [1e3, "K"]];
+      var divisor = 1, suffix = "";
+      for (var ti = 0; ti < tiers.length; ti++) if (work >= tiers[ti][0]) { divisor = tiers[ti][0]; suffix = tiers[ti][1]; break; }
+      var scaled = divisor === 1 ? work : work / divisor;
+      if (state.hasSignificant) numStr = _formatSignificantString(scaled, state.minimumSignificantDigits, state.maximumSignificantDigits);
+      else if (state.hasFractionExplicit) numStr = _formatFixedString(scaled, state.minimumFractionDigits, state.maximumFractionDigits);
+      else if (divisor === 1) numStr = _formatFixedString(scaled, 0, 3);
+      else numStr = _formatSignificantString(scaled, 1, 2);
+      var chk = _splitIntFrac(numStr);
+      if (chk.int.length >= 4 && divisor !== 1 && suffix !== "Qa") {
+        var ni = _inList(["K"], suffix) ? 0 : 0;
+        var nextTiers = _create(null);
+        nextTiers["K"] = [1e6, "M"]; nextTiers["M"] = [1e9, "B"]; nextTiers["B"] = [1e12, "T"]; nextTiers["T"] = [1e15, "Qa"];
+        var nx = nextTiers[suffix];
+        if (nx) { divisor = nx[0]; suffix = nx[1]; scaled = work / divisor; if (state.hasSignificant || !state.hasFractionExplicit) numStr = _formatSignificantString(scaled, state.hasSignificant ? state.minimumSignificantDigits : 1, state.hasSignificant ? state.maximumSignificantDigits : 2); else numStr = _formatFixedString(scaled, state.minimumFractionDigits, state.maximumFractionDigits); }
+      }
+      compactSuffix = suffix;
+      scaledForUnitSing = work;
+    } else if (state.notation === "scientific" || state.notation === "engineering") {
+      var formatted = _formatScientific(state, work);
+      if (signMode === "exceptZero") {
+        var _mz = formatted.mantissaInt + formatted.mantissaFrac;
+        var _az = _mz.length > 0;
+        for (var _zi = 0; _zi < _mz.length; _zi++) if (_strSlice.call(_mz, _zi, _zi + 1) !== "0") _az = false;
+        if (_az) showSign = null;
+      }
+      return _assembleScientific(state, formatted, showSign, accounting, negative);
+    } else if (state.hasSignificant) {
+      numStr = _formatSignificantString(work, state.minimumSignificantDigits, state.maximumSignificantDigits);
+    } else {
+      numStr = _formatFixedString(work, state.minimumFractionDigits, state.maximumFractionDigits);
+    }
+    var sp = _splitIntFrac(numStr);
+    if (signMode === "exceptZero") {
+      var _az2 = true;
+      for (var _zi2 = 0; _zi2 < numStr.length; _zi2++) { var _zc = _strSlice.call(numStr, _zi2, _zi2 + 1); if (_zc !== "0" && _zc !== ".") _az2 = false; }
+      if (_az2) showSign = null;
+    }
+    var intPadded = _padInteger(sp.int, state.minimumIntegerDigits);
+    var useGrouping = state.useGrouping;
+    var groupingEnabled = useGrouping === true || useGrouping === "always" || useGrouping === "auto" || useGrouping === "min2";
+    if (useGrouping === "min2") groupingEnabled = intPadded.length >= 5;
+    if (useGrouping === false || useGrouping === "false") groupingEnabled = false;
+    function addNumberParts() {
+      var groups = _groupInteger(intPadded, groupingEnabled);
+      for (var gi = 0; gi < groups.length; gi++) {
+        if (gi > 0) _p(parts, { type: "group", value: "," });
+        _p(parts, { type: "integer", value: _convertDigits(groups[gi], state.numberingSystem) });
+      }
+      if (sp.frac.length) {
+        _p(parts, { type: "decimal", value: "." });
+        _p(parts, { type: "fraction", value: _convertDigits(sp.frac, state.numberingSystem) });
+      }
+      if (compactSuffix) {
+        if (state.compactDisplay === "long") {
+          var longNames = _create(null);
+          longNames["K"] = "thousand"; longNames["M"] = "million"; longNames["B"] = "billion"; longNames["T"] = "trillion"; longNames["Qa"] = "quadrillion";
+          _p(parts, { type: "literal", value: " " });
+          _p(parts, { type: "compact", value: longNames[compactSuffix] || compactSuffix });
+        } else _p(parts, { type: "compact", value: compactSuffix });
+      }
+    }
+    addSign();
+    if (state.style === "currency") {
+      var ci = _CURRENCY_INFO[state.currency];
+      if (state.currencyDisplay === "name") {
+        addNumberParts();
+        _p(parts, { type: "literal", value: " " });
+        var _isSingular = sp.int === "1" && !sp.frac.length;
+        var cname = ci ? (_isSingular ? ci.singular : ci.plural) : state.currency;
+        if (!ci) cname = state.currency;
+        _p(parts, { type: "currency", value: cname });
+      } else if (state.currencyDisplay === "code") {
+        _p(parts, { type: "currency", value: state.currency });
+        _p(parts, { type: "literal", value: "\\u00A0" });
+        addNumberParts();
+      } else {
+        if (ci) { _p(parts, { type: "currency", value: _convertDigits(ci.sym, state.numberingSystem) }); if (ci.sym === state.currency) _p(parts, { type: "literal", value: "\\u00A0" }); }
+        else { _p(parts, { type: "currency", value: state.currency }); _p(parts, { type: "literal", value: "\\u00A0" }); }
+        addNumberParts();
+      }
+    } else if (state.style === "percent") {
+      addNumberParts();
+      _p(parts, { type: "percentSign", value: "%" });
+    } else if (state.style === "unit") {
+      addNumberParts();
+      var ui = _UNIT_INFO[state.unit];
+      if (_unitNeedsSpace(state)) _p(parts, { type: "literal", value: " " });
+      var roundedWork = _toNum(sp.int + (sp.frac.length ? "." + sp.frac : ""));
+      _p(parts, { type: "unit", value: _unitDisplayText(state, ui, roundedWork) });
+    } else {
+      addNumberParts();
+    }
+    addCloseParen();
+    return parts;
+  }
+  function _unitNeedsSpace(state) {
+    if (state.unitDisplay === "long") return true;
+    if (state.unitDisplay === "narrow") return false;
+    return !(state.unit === "celsius" || state.unit === "fahrenheit" || state.unit === "degree");
+  }
+  function _unitDisplayText(state, ui, roundedValue) {
+    if (!ui) return state.unit;
+    if (state.unitDisplay === "long") return roundedValue === 1 ? ui.singular : ui.plural;
+    if (state.unitDisplay === "narrow") return ui.narrow;
+    return ui.short;
+  }
+  function _formatScientific(state, work) {
+    if (work === 0) return { mantissaInt: "0", mantissaFrac: state.minimumFractionDigits ? (function () { var z = ""; for (var i = 0; i < state.minimumFractionDigits; i++) z += "0"; return z; })() : "", exp: 0 };
+    if (state.hasSignificant) {
+      var sigStr = _formatSignificantString(work, state.minimumSignificantDigits, state.maximumSignificantDigits);
+      var sci2 = _numToExponential.call(work, state.maximumSignificantDigits - 1);
+      var ep = _strIndexOf.call(sci2, "e");
+      var mant2 = _strSlice.call(sci2, 0, ep);
+      var exp2 = _parseIntFn(_strSlice.call(sci2, ep + 1), 10);
+      if (state.notation === "engineering") {
+        var engExp2 = _floor(exp2 / 3) * 3;
+        var shift = exp2 - engExp2;
+        var digits2 = "";
+        for (var di = 0; di < mant2.length; di++) if (_strSlice.call(mant2, di, di + 1) !== ".") digits2 += _strSlice.call(mant2, di, di + 1);
+        while (digits2.length < shift + 1) digits2 += "0";
+        var ip2 = _strSlice.call(digits2, 0, shift + 1);
+        var fp2 = _strSlice.call(digits2, shift + 1);
+        while (fp2.length && _strSlice.call(fp2, fp2.length - 1) === "0" && (ip2 + fp2).length > state.minimumSignificantDigits) fp2 = _strSlice.call(fp2, 0, fp2.length - 1);
+        return { mantissaInt: ip2, mantissaFrac: fp2, exp: engExp2 };
+      }
+      var sp2 = _splitIntFrac(sigStr);
+      var plainExp = exp2;
+      if (sp2.frac.length || sp2.int.length > 1) {
+        var plain = _expandExponent(_numToExponential.call(work, state.maximumSignificantDigits - 1));
+        var psp = _splitIntFrac(plain);
+        var mantDigits = "";
+        var allDig = psp.int + psp.frac;
+        var firstSig = 0;
+        while (firstSig < allDig.length && _strSlice.call(allDig, firstSig, firstSig + 1) === "0") firstSig++;
+        mantDigits = _strSlice.call(allDig, firstSig);
+        var sciFrac = _strSlice.call(mantDigits, 1);
+        while (sciFrac.length && _strSlice.call(sciFrac, sciFrac.length - 1) === "0" && 1 + sciFrac.length > state.minimumSignificantDigits) sciFrac = _strSlice.call(sciFrac, 0, sciFrac.length - 1);
+        return { mantissaInt: _strSlice.call(mantDigits, 0, 1), mantissaFrac: sciFrac, exp: plainExp };
+      }
+      var sp3 = _splitIntFrac(mant2);
+      var sciFrac3 = sp3.frac;
+      while (sciFrac3.length && _strSlice.call(sciFrac3, sciFrac3.length - 1) === "0" && 1 + sciFrac3.length > state.minimumSignificantDigits) sciFrac3 = _strSlice.call(sciFrac3, 0, sciFrac3.length - 1);
+      return { mantissaInt: sp3.int, mantissaFrac: sciFrac3, exp: exp2 };
+    }
+    var maxF = state.maximumFractionDigits;
+    var minF = state.minimumFractionDigits;
+    if (state.notation === "engineering") {
+      var sci0 = _numToExponential.call(work, 0);
+      var ep0 = _strIndexOf.call(sci0, "e");
+      var exp0 = _parseIntFn(_strSlice.call(sci0, ep0 + 1), 10);
+      var shift0 = exp0 - _floor(exp0 / 3) * 3;
+      var sciE = _numToExponential.call(work, maxF + shift0);
+      var epE = _strIndexOf.call(sciE, "e");
+      var mantE = _strSlice.call(sciE, 0, epE);
+      var expEraw = _parseIntFn(_strSlice.call(sciE, epE + 1), 10);
+      var engExpE = _floor(expEraw / 3) * 3;
+      var shiftE2 = expEraw - engExpE;
+      var digsE = "";
+      for (var dei = 0; dei < mantE.length; dei++) if (_strSlice.call(mantE, dei, dei + 1) !== ".") digsE += _strSlice.call(mantE, dei, dei + 1);
+      var mIntE = _strSlice.call(digsE, 0, shiftE2 + 1);
+      var mFracE = _strSlice.call(digsE, shiftE2 + 1);
+      while (mFracE.length > minF && _strSlice.call(mFracE, mFracE.length - 1) === "0") mFracE = _strSlice.call(mFracE, 0, mFracE.length - 1);
+      return { mantissaInt: mIntE, mantissaFrac: mFracE, exp: engExpE };
+    }
+    var sci = _numToExponential.call(work, maxF);
+    var epos = _strIndexOf.call(sci, "e");
+    var mant = _strSlice.call(sci, 0, epos);
+    var exp = _parseIntFn(_strSlice.call(sci, epos + 1), 10);
+    var sp = _splitIntFrac(mant);
+    var mInt = sp.int, mFrac = sp.frac;
+    while (mFrac.length > minF && _strSlice.call(mFrac, mFrac.length - 1) === "0") mFrac = _strSlice.call(mFrac, 0, mFrac.length - 1);
+    return { mantissaInt: mInt, mantissaFrac: mFrac, exp: exp };
+  }
+  function _assembleScientific(state, fmt, showSign, accounting, negative) {
+    var parts = [];
+    if (showSign === "minus") _p(parts, { type: "minusSign", value: "-" });
+    else if (showSign === "plus") _p(parts, { type: "plusSign", value: "+" });
+    var intPadded = _padInteger(fmt.mantissaInt, state.minimumIntegerDigits);
+    _p(parts, { type: "integer", value: _convertDigits(intPadded, state.numberingSystem) });
+    if (fmt.mantissaFrac.length) {
+      _p(parts, { type: "decimal", value: "." });
+      _p(parts, { type: "fraction", value: _convertDigits(fmt.mantissaFrac, state.numberingSystem) });
+    }
+    _p(parts, { type: "exponentSeparator", value: "E" });
+    if (fmt.exp < 0) {
+      _p(parts, { type: "exponentMinusSign", value: "-" });
+      _p(parts, { type: "exponentInteger", value: _convertDigits(_toStr(-fmt.exp), state.numberingSystem) });
+    } else {
+      _p(parts, { type: "exponentInteger", value: _convertDigits(_toStr(fmt.exp), state.numberingSystem) });
+    }
+    if (state.style === "currency") {
+      var pre = [];
+      var ci = _CURRENCY_INFO[state.currency];
+      return _wrapScientificCurrency(state, parts, ci, negative, accounting);
+    }
+    return parts;
+  }
+  function _wrapScientificCurrency(state, numParts, ci, negative, accounting) {
+    var out = [];
+    var i;
+    if (accounting && negative) _p(out, { type: "literal", value: "(" });
+    else {
+      for (i = 0; i < numParts.length; i++) if (numParts[i].type === "minusSign" || numParts[i].type === "plusSign") { _p(out, numParts[i]); break; }
+    }
+    if (state.currencyDisplay === "code") {
+      _p(out, { type: "currency", value: state.currency });
+      _p(out, { type: "literal", value: " " });
+    } else if (state.currencyDisplay === "name") {
+      // name is appended after the number below
+    } else {
+      if (ci) { _p(out, { type: "currency", value: _convertDigits(ci.sym, state.numberingSystem) }); if (ci.sym === state.currency) _p(out, { type: "literal", value: "\\u00A0" }); }
+      else { _p(out, { type: "currency", value: state.currency }); _p(out, { type: "literal", value: "\\u00A0" }); }
+    }
+    for (i = 0; i < numParts.length; i++) if (numParts[i].type !== "minusSign" && numParts[i].type !== "plusSign") _p(out, numParts[i]);
+    if (state.currencyDisplay === "name") {
+      var curNameSci = state.currency;
+      if (ci) {
+        var sciIsOne = false;
+        var sciHasFrac = false;
+        var sciIntVal = "";
+        var sciExpVal = "0";
+        for (var ni2 = 0; ni2 < numParts.length; ni2++) {
+          if (numParts[ni2].type === "integer") sciIntVal = numParts[ni2].value;
+          if (numParts[ni2].type === "fraction") sciHasFrac = true;
+          if (numParts[ni2].type === "exponentInteger") sciExpVal = numParts[ni2].value;
+        }
+        sciIsOne = sciIntVal === "1" && !sciHasFrac && sciExpVal === "0";
+        curNameSci = sciIsOne ? ci.singular : ci.plural;
+      }
+      _p(out, { type: "literal", value: " " });
+      _p(out, { type: "currency", value: curNameSci });
+    }
+    if (accounting && negative) _p(out, { type: "literal", value: ")" });
+    return out;
+  }
+  var _nfBrand = new _WeakMap();
+  function NumberFormat(locales, options) {
+    if (!new.target) return new NumberFormat(locales, options);
+    var opts = _opts(options);
+    var locale = _resolveLocale(locales, _SUPPORTED_EN);
+    _validateLocaleMatcher(opts);
+    var uni = _firstUnicode(locales);
+    var numberingSystem = _validateNumbering(opts.numberingSystem);
+    if (numberingSystem === undefined && uni && uni["nu"]) numberingSystem = _arrJoin.call(uni["nu"].values, "-") || "latn";
+    if (!numberingSystem) numberingSystem = "latn";
+    var style = _enumOpt(opts, "style", ["decimal", "currency", "percent", "unit"], "decimal");
+    var currency;
+    var currencyDisplay = "symbol";
+    var currencySign = "standard";
+    if (opts.currency !== undefined) {
+      var curRaw = _toStr(opts.currency);
+      currency = _upper(curRaw);
+      if (currency.length !== 3 || !_isAlpha(currency)) throw new _RE("Invalid currency code");
+    }
+    if (style === "currency") {
+      if (currency === undefined) throw new _TE("Currency code is required with currency style");
+      currencyDisplay = _enumOpt(opts, "currencyDisplay", ["code", "symbol", "narrowSymbol", "name"], "symbol");
+      currencySign = _enumOpt(opts, "currencySign", ["standard", "accounting"], "standard");
+    }
+    var unit;
+    var unitDisplay = "short";
+    if (style === "unit") {
+      var uRaw = opts.unit;
+      if (uRaw === undefined) throw new _TE("Invalid unit argument for Intl.NumberFormat()");
+      unit = _toStr(uRaw);
+      if (!_inList(_UNITS_SV, unit)) throw new _RE("Invalid unit");
+      unitDisplay = _enumOpt(opts, "unitDisplay", ["short", "narrow", "long"], "short");
+    } else if (opts.unit !== undefined) {
+      var uRaw2 = _toStr(opts.unit);
+      if (!_inList(_UNITS_SV, uRaw2)) throw new _RE("Invalid unit");
+      unit = uRaw2;
+      unitDisplay = _enumOpt(opts, "unitDisplay", ["short", "narrow", "long"], "short");
+    }
+    var notation = _enumOpt(opts, "notation", ["standard", "scientific", "engineering", "compact"], "standard");
+    var compactDisplay = "short";
+    if (notation === "compact") compactDisplay = _enumOpt(opts, "compactDisplay", ["short", "long"], "short");
+    var signDisplay = _enumOpt(opts, "signDisplay", ["auto", "always", "exceptZero", "never", "negative"], "auto");
+    if (signDisplay === "negative") signDisplay = "auto";
+    var useGroupingRaw = opts.useGrouping;
+    var useGrouping;
+    if (useGroupingRaw === undefined) useGrouping = "auto";
+    else if (typeof useGroupingRaw === "string") {
+      var ug = useGroupingRaw;
+      if (ug === "false") useGrouping = false;
+      else if (!_inList(["auto", "always", "min2"], ug)) useGrouping = _toBool(useGroupingRaw);
+      else useGrouping = ug;
+    } else useGrouping = _toBool(useGroupingRaw);
+    var minimumIntegerDigits = _digitOpt(opts, "minimumIntegerDigits", 1, 1, 21);
+    var hasFractionExplicit = opts.minimumFractionDigits !== undefined || opts.maximumFractionDigits !== undefined;
+    var hasSignificant = opts.minimumSignificantDigits !== undefined || opts.maximumSignificantDigits !== undefined;
+    var minSig, maxSig;
+    if (hasSignificant) {
+      minSig = _digitOpt(opts, "minimumSignificantDigits", 1, 1, 21);
+      maxSig = _digitOpt(opts, "maximumSignificantDigits", 21, 1, 21);
+      if (maxSig < minSig) { var tmp = maxSig; maxSig = minSig; minSig = tmp; }
+    }
+    var defMinFrac, defMaxFrac;
+    if ((notation === "scientific" || notation === "engineering") && !hasSignificant) { defMinFrac = 0; defMaxFrac = 3; }
+    else if (style === "currency") {
+      var ciDef = _CURRENCY_INFO[currency];
+      var expDef = ciDef ? ciDef.exp : 2;
+      defMinFrac = expDef; defMaxFrac = expDef;
+    } else if (style === "percent") { defMinFrac = 0; defMaxFrac = 0; }
+    else if (notation === "compact" && !hasSignificant) { defMinFrac = 0; defMaxFrac = 0; }
+    else { defMinFrac = 0; defMaxFrac = 3; }
+    var minimumFractionDigits = _digitOpt(opts, "minimumFractionDigits", defMinFrac, 0, 100);
+    var maximumFractionDigits = _digitOpt(opts, "maximumFractionDigits", defMaxFrac, 0, 100);
+    if (!hasSignificant && maximumFractionDigits < minimumFractionDigits) maximumFractionDigits = minimumFractionDigits;
+    var riRaw = opts.roundingIncrement;
+    if (riRaw !== undefined) {
+      var ri = _toNum(riRaw);
+      if (!_inList([1, 2, 5, 10, 20, 25, 50, 100, 200, 250, 500, 1000, 2000, 2500, 5000], ri)) throw new _RE("Invalid roundingIncrement");
+    }
+    var roundingModeRaw = opts.roundingMode;
+    if (roundingModeRaw !== undefined && !_inList(["ceil", "floor", "expand", "trunc", "halfCeil", "halfFloor", "halfExpand", "halfTrunc", "halfEven"], _toStr(roundingModeRaw))) throw new _RE("Invalid roundingMode");
+    var trailingZeroDisplayRaw = opts.trailingZeroDisplay;
+    if (trailingZeroDisplayRaw !== undefined && !_inList(["auto", "stripIfInteger"], _toStr(trailingZeroDisplayRaw))) throw new _RE("Invalid trailingZeroDisplay");
+    var state = {
+      locale: locale, numberingSystem: numberingSystem, style: style, currency: currency,
+      currencyDisplay: currencyDisplay, currencySign: currencySign, unit: unit, unitDisplay: unitDisplay,
+      notation: notation, compactDisplay: compactDisplay, signDisplay: signDisplay, useGrouping: useGrouping,
+      minimumIntegerDigits: minimumIntegerDigits, minimumFractionDigits: minimumFractionDigits, maximumFractionDigits: maximumFractionDigits,
+      minimumSignificantDigits: minSig, maximumSignificantDigits: maxSig, hasSignificant: hasSignificant, hasFractionExplicit: hasFractionExplicit,
+      boundFormat: null
+    };
+    _wmSet(_nfBrand, this, state);
+  }
+  function _nfSelf(self) {
+    if (!_isObj(self) || !_wmHas(_nfBrand, self)) throw new _TE("NumberFormat method called on incompatible receiver");
+    return _wmGet(_nfBrand, self);
+  }
+  _defGet(NumberFormat.prototype, "format", function () {
+    var state = _nfSelf(this);
+    if (!state.boundFormat) {
+      state.boundFormat = function (value) {
+        return _partsToString(_numberParts(state, value));
+      };
+    }
+    return state.boundFormat;
+  });
+  _def(NumberFormat.prototype, "formatToParts", function (value) {
+    var state = _nfSelf(this);
+    return _numberParts(state, value);
+  });
+  _def(NumberFormat.prototype, "formatRange", function (start, end) {
+    var state = _nfSelf(this);
+    if (start === undefined || end === undefined) throw new _TE("formatRange requires start and end values");
+    var a = _toNum(start), b = _toNum(end);
+    if (a !== a || b !== b) throw new _RE("Invalid numeric value in formatRange");
+    return _partsToString(_numberParts(state, a)) + " \\u2013 " + _partsToString(_numberParts(state, b));
+  });
+  _def(NumberFormat.prototype, "resolvedOptions", function () {
+    var state = _nfSelf(this);
+    var o = {};
+    o.locale = state.locale;
+    o.numberingSystem = state.numberingSystem;
+    o.style = state.style;
+    if (state.style === "currency") {
+      o.currency = state.currency;
+      o.currencyDisplay = state.currencyDisplay;
+      o.currencySign = state.currencySign;
+    }
+    if (state.style === "unit") {
+      o.unit = state.unit;
+      o.unitDisplay = state.unitDisplay;
+    }
+    o.minimumIntegerDigits = state.minimumIntegerDigits;
+    if (state.hasSignificant) {
+      o.minimumSignificantDigits = state.minimumSignificantDigits;
+      o.maximumSignificantDigits = state.maximumSignificantDigits;
+    } else {
+      o.minimumFractionDigits = state.minimumFractionDigits;
+      o.maximumFractionDigits = state.maximumFractionDigits;
+    }
+    o.useGrouping = state.useGrouping;
+    o.notation = state.notation;
+    if (state.notation === "compact") o.compactDisplay = state.compactDisplay;
+    o.signDisplay = state.signDisplay;
+    return o;
+  });
+  _def(NumberFormat, "supportedLocalesOf", function (locales) { return _supportedOf(locales, _SUPPORTED_EN); });
+  _tagCtor(NumberFormat, "Intl.NumberFormat");
+  var _prBrand = new _WeakMap();
+  function PluralRules(locales, options) {
+    if (!new.target) throw new _TE("Intl.PluralRules constructor requires 'new'");
+    var opts = _opts(options);
+    var locale = _strSplit.call(_resolveLocale(locales, _SUPPORTED_EN), "-")[0];
+    _validateLocaleMatcher(opts);
+    var uni = _firstUnicode(locales);
+    var numberingSystem = _validateNumbering(opts.numberingSystem);
+    if (numberingSystem === undefined && uni && uni["nu"]) numberingSystem = _arrJoin.call(uni["nu"].values, "-") || "latn";
+    if (!numberingSystem) numberingSystem = "latn";
+    var type = _enumOpt(opts, "type", ["cardinal", "ordinal"], "cardinal");
+    var notation = _enumOpt(opts, "notation", ["standard", "scientific", "engineering", "compact"], "standard");
+    var minimumIntegerDigits = _digitOpt(opts, "minimumIntegerDigits", 1, 1, 21);
+    var minimumFractionDigits = _digitOpt(opts, "minimumFractionDigits", 0, 0, 100);
+    var maximumFractionDigits = _digitOpt(opts, "maximumFractionDigits", 3, 0, 100);
+    _wmSet(_prBrand, this, { locale: locale, type: type, numberingSystem: numberingSystem, notation: notation, minimumIntegerDigits: minimumIntegerDigits, minimumFractionDigits: minimumFractionDigits, maximumFractionDigits: maximumFractionDigits });
+  }
+  function _prSelf(self) {
+    if (!_isObj(self) || !_wmHas(_prBrand, self)) throw new _TE("PluralRules method called on incompatible receiver");
+    return _wmGet(_prBrand, self);
+  }
+  _def(PluralRules.prototype, "select", function (value) {
+    var state = _prSelf(this);
+    var n = _toNum(value);
+    if (n !== n || !_isFiniteFn(n)) return "other";
+    var a = _abs(n);
+    var isInt = _floor(a) === a;
+    if (state.type === "ordinal") {
+      if (!isInt || state.minimumFractionDigits > 0) return "other";
+      var mod10 = a % 10;
+      var mod100 = a % 100;
+      if (mod10 === 1 && mod100 !== 11) return "one";
+      if (mod10 === 2 && mod100 !== 12) return "two";
+      if (mod10 === 3 && mod100 !== 13) return "few";
+      return "other";
+    }
+    if (state.minimumFractionDigits > 0) return "other";
+    return a === 1 ? "one" : "other";
+  });
+  _def(PluralRules.prototype, "resolvedOptions", function () {
+    var state = _prSelf(this);
+    var cats = state.type === "ordinal" ? ["one", "two", "few", "other"] : ["one", "other"];
+    return {
+      locale: state.locale, type: state.type, numberingSystem: state.numberingSystem,
+      notation: state.notation, minimumIntegerDigits: state.minimumIntegerDigits,
+      minimumFractionDigits: state.minimumFractionDigits, maximumFractionDigits: state.maximumFractionDigits,
+      pluralCategories: cats
+    };
+  });
+  _def(PluralRules, "supportedLocalesOf", function (locales) { return _supportedOf(locales, _SUPPORTED_EN); });
+  _tagCtor(PluralRules, "Intl.PluralRules");
+  var _rtfBrand = new _WeakMap();
+  var _RTF_UNITS = ["year", "quarter", "month", "week", "day", "hour", "minute", "second"];
+  var _RTF_LONG = _create(null);
+  _RTF_LONG["year"] = ["year", "years"]; _RTF_LONG["quarter"] = ["quarter", "quarters"]; _RTF_LONG["month"] = ["month", "months"]; _RTF_LONG["week"] = ["week", "weeks"];
+  _RTF_LONG["day"] = ["day", "days"]; _RTF_LONG["hour"] = ["hour", "hours"]; _RTF_LONG["minute"] = ["minute", "minutes"]; _RTF_LONG["second"] = ["second", "seconds"];
+  var _RTF_SHORT = _create(null);
+  _RTF_SHORT["year"] = ["yr.", "yr."]; _RTF_SHORT["quarter"] = ["qtr.", "qtrs."]; _RTF_SHORT["month"] = ["mo.", "mo."]; _RTF_SHORT["week"] = ["wk.", "wk."];
+  _RTF_SHORT["day"] = ["day", "days"]; _RTF_SHORT["hour"] = ["hr.", "hr."]; _RTF_SHORT["minute"] = ["min.", "min."]; _RTF_SHORT["second"] = ["sec.", "sec."];
+  var _RTF_NARROW = _create(null);
+  _RTF_NARROW["year"] = ["y", "y"]; _RTF_NARROW["quarter"] = ["q", "q"]; _RTF_NARROW["month"] = ["mo", "mo"]; _RTF_NARROW["week"] = ["w", "w"];
+  _RTF_NARROW["day"] = ["d", "d"]; _RTF_NARROW["hour"] = ["h", "h"]; _RTF_NARROW["minute"] = ["m", "m"]; _RTF_NARROW["second"] = ["s", "s"];
+  function _rtfUnitName(state, unit, isOne) {
+    if (state.style === "short") return isOne ? _RTF_SHORT[unit][0] : _RTF_SHORT[unit][1];
+    if (state.style === "narrow") return isOne ? _RTF_NARROW[unit][0] : _RTF_NARROW[unit][1];
+    return isOne ? _RTF_LONG[unit][0] : _RTF_LONG[unit][1];
+  }
+  function _rtfAutoWord(unit, value, style) {
+    function uw(u) {
+      if (style === "long" || style === undefined) return u;
+      if (u === "week") return "wk.";
+      if (u === "month") return "mo.";
+      if (u === "quarter") return "qtr.";
+      if (u === "year") return "yr.";
+      return u;
+    }
+    if (value === 0) {
+      if (unit === "day") return "today";
+      if (unit === "second") return "now";
+      if (unit === "week" || unit === "month" || unit === "quarter" || unit === "year") return "this " + uw(unit);
+      if (unit === "hour") return "this hour";
+      if (unit === "minute") return "this minute";
+      return null;
+    }
+    if (value === -1) {
+      if (unit === "day") return "yesterday";
+      if (unit === "week" || unit === "month" || unit === "quarter" || unit === "year") return "last " + uw(unit);
+      return null;
+    }
+    if (value === 1) {
+      if (unit === "day") return "tomorrow";
+      if (unit === "week" || unit === "month" || unit === "quarter" || unit === "year") return "next " + uw(unit);
+      return null;
+    }
+    return null;
+  }
+  function RelativeTimeFormat(locales, options) {
+    if (!new.target) throw new _TE("Intl.RelativeTimeFormat constructor requires 'new'");
+    var opts = _opts(options);
+    var locale = _resolveLocale(locales, _SUPPORTED_EN);
+    _validateLocaleMatcher(opts);
+    var uni = _firstUnicode(locales);
+    var numberingSystem = _validateNumbering(opts.numberingSystem);
+    if (numberingSystem === undefined && uni && uni["nu"]) numberingSystem = _arrJoin.call(uni["nu"].values, "-") || "latn";
+    if (!numberingSystem) numberingSystem = "latn";
+    var style = _enumOpt(opts, "style", ["long", "short", "narrow"], "long");
+    var numeric = _enumOpt(opts, "numeric", ["always", "auto"], "always");
+    _wmSet(_rtfBrand, this, { locale: locale, style: style, numeric: numeric, numberingSystem: numberingSystem });
+  }
+  function _rtfSelf(self) {
+    if (!_isObj(self) || !_wmHas(_rtfBrand, self)) throw new _TE("RelativeTimeFormat method called on incompatible receiver");
+    return _wmGet(_rtfBrand, self);
+  }
+  function _rtfParts(state, value, unit) {
+    var n = _toNum(value);
+    if (n !== n || !_isFiniteFn(n)) throw new _RE("Invalid time value");
+    var u = _toStr(unit);
+    var base = u;
+    if (!_inList(_RTF_UNITS, base)) {
+      if (_strSlice.call(base, base.length - 1) === "s") {
+        var sing = _strSlice.call(base, 0, base.length - 1);
+        if (_inList(_RTF_UNITS, sing)) base = sing;
+      }
+    }
+    if (!_inList(_RTF_UNITS, base)) throw new _RE("Invalid unit");
+    if (state.numeric === "auto") {
+      var auto = _rtfAutoWord(base, n, state.style);
+      if (auto !== null) return [{ type: "literal", value: auto }];
+    }
+    var absN = _abs(n);
+    var numStr = _formatFixedString(absN, 0, 3);
+    var sp = _splitIntFrac(numStr);
+    var isOne = absN === 1;
+    var unitText = _rtfUnitName(state, base, isOne);
+    var parts = [];
+    var grouped = _groupInteger(sp.int, true);
+    var intValue = "";
+    var gi;
+    for (gi = 0; gi < grouped.length; gi++) intValue += (gi ? "," : "") + grouped[gi];
+    if (sp.frac.length) intValue += "." + sp.frac;
+    intValue = _convertDigits(intValue, state.numberingSystem);
+    var narrowJoin = state.style === "narrow" ? "" : " ";
+    function addValueParts() {
+      if (sp.frac.length) {
+        var intOnly = "";
+        for (var gi2 = 0; gi2 < grouped.length; gi2++) intOnly += (gi2 ? "," : "") + grouped[gi2];
+        _p(parts, { type: "integer", value: _convertDigits(intOnly, state.numberingSystem), unit: base });
+        _p(parts, { type: "decimal", value: ".", unit: base });
+        _p(parts, { type: "fraction", value: _convertDigits(sp.frac, state.numberingSystem), unit: base });
+      } else {
+        _p(parts, { type: "integer", value: intValue, unit: base });
+      }
+    }
+    if (n < 0) {
+      addValueParts();
+      _p(parts, { type: "literal", value: narrowJoin + unitText + " ago" });
+    } else {
+      _p(parts, { type: "literal", value: "in " });
+      addValueParts();
+      _p(parts, { type: "literal", value: narrowJoin + unitText });
+    }
+    return parts;
+  }
+  _def(RelativeTimeFormat.prototype, "format", function (value, unit) {
+    var state = _rtfSelf(this);
+    return _partsToString(_rtfParts(state, value, unit));
+  });
+  _def(RelativeTimeFormat.prototype, "formatToParts", function (value, unit) {
+    var state = _rtfSelf(this);
+    return _rtfParts(state, value, unit);
+  });
+  _def(RelativeTimeFormat.prototype, "resolvedOptions", function () {
+    var state = _rtfSelf(this);
+    return { locale: state.locale, style: state.style, numeric: state.numeric, numberingSystem: state.numberingSystem };
+  });
+  _def(RelativeTimeFormat, "supportedLocalesOf", function (locales) { return _supportedOf(locales, _SUPPORTED_EN); });
+  _tagCtor(RelativeTimeFormat, "Intl.RelativeTimeFormat");
+  var _coBrand = new _WeakMap();
+  function _stripDiacritics(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var cp = _strCodePointAt.call(s, i);
+      if (cp === 0x0300 || (cp >= 0x0301 && cp <= 0x036F)) continue;
+      if (cp >= 0x0483 && cp <= 0x0489) continue;
+      if (cp >= 0x0591 && cp <= 0x05BD) continue;
+      if (cp >= 0x0610 && cp <= 0x061A) continue;
+      if (cp >= 0x064B && cp <= 0x065F) continue;
+      if (cp >= 0x20D0 && cp <= 0x20F0) continue;
+      if (cp >= 0xFE00 && cp <= 0xFE0F) continue;
+      if (cp >= 0xFE20 && cp <= 0xFE2F) continue;
+      var w = cp > 0xFFFF ? 2 : 1;
+      out += _strSlice.call(s, i, i + w);
+      i += w - 1;
+    }
+    return out;
+  }
+  function _decompose(s) {
+    try {
+      if (_strNormalize) return _strNormalize(s, "NFD");
+    } catch (e) {}
+    return s;
+  }
+  function _stripPunct(s) {
+    var out = "";
+    for (var i = 0; i < s.length; i++) {
+      var cp = _strCodePointAt.call(s, i);
+      var w = cp > 0xFFFF ? 2 : 1;
+      var isAlnum = (cp >= 0x30 && cp <= 0x39) || (cp >= 0x41 && cp <= 0x5A) || (cp >= 0x61 && cp <= 0x7A) || cp >= 0xAA;
+      if (isAlnum) out += _strSlice.call(s, i, i + w);
+      i += w - 1;
+    }
+    return out;
+  }
+  function _collateLevel(a, b, state, level) {
+    var ka, kb;
+    function prep(s, lvl) {
+      var t = s;
+      if (state.ignorePunctuation) t = _stripPunct(t);
+      if (lvl === 1) t = _lower(_stripDiacritics(_decompose(t)));
+      else if (lvl === 2) t = _lower(_decompose(t));
+      else if (lvl === 3) t = _stripDiacritics(_decompose(t));
+      else t = _decompose(t);
+      return t;
+    }
+    ka = prep(a, level);
+    kb = prep(b, level);
+    if (state.numeric) return _numericCompare(ka, kb, state, level);
+    return _strCmp(ka, kb);
+  }
+  function _numericCompare(a, b, state, level) {
+    function chunks(s) {
+      var out = [];
+      var cur = "";
+      var isDig = false;
+      var started = false;
+      for (var i = 0; i < s.length; i++) {
+        var cp = _strCodePointAt.call(s, i);
+        var d = cp >= 0x30 && cp <= 0x39;
+        if (!started) { cur = _strSlice.call(s, i, i + 1); isDig = d; started = true; }
+        else if (d === isDig) cur += _strSlice.call(s, i, i + 1);
+        else { _p(out, { text: cur, num: isDig }); cur = _strSlice.call(s, i, i + 1); isDig = d; }
+      }
+      if (started) _p(out, { text: cur, num: isDig });
+      return out;
+    }
+    var ca = chunks(a), cb = chunks(b);
+    var n = _min(ca.length, cb.length);
+    for (var i = 0; i < n; i++) {
+      if (ca[i].num && cb[i].num) {
+        var ta = ca[i].text, tb = cb[i].text;
+        while (ta.length > 1 && _strSlice.call(ta, 0, 1) === "0") ta = _strSlice.call(ta, 1);
+        while (tb.length > 1 && _strSlice.call(tb, 0, 1) === "0") tb = _strSlice.call(tb, 1);
+        if (ta.length !== tb.length) return ta.length < tb.length ? -1 : 1;
+        var c = _strCmp(ta, tb);
+        if (c) return c;
+      } else {
+        var c2 = _strCmp(ca[i].text, cb[i].text);
+        if (c2) return c2;
+      }
+    }
+    if (ca.length !== cb.length) return ca.length < cb.length ? -1 : 1;
+    return 0;
+  }
+  function _caseCompare(a, b, caseFirst) {
+    var n = _min(a.length, b.length);
+    for (var i = 0; i < n; i++) {
+      var ca = _strSlice.call(a, i, i + 1);
+      var cb = _strSlice.call(b, i, i + 1);
+      if (_lower(ca) !== _lower(cb)) return _strCmp(ca, cb);
+      if (ca === cb) continue;
+      var aUpper = ca === _upper(ca) && ca !== _lower(ca);
+      var bUpper = cb === _upper(cb) && cb !== _lower(cb);
+      if (aUpper && !bUpper) return caseFirst === "upper" ? -1 : 1;
+      if (!aUpper && bUpper) return caseFirst === "upper" ? 1 : -1;
+    }
+    return a.length < b.length ? -1 : a.length > b.length ? 1 : 0;
+  }
+  function _collatorCompare(state, aRaw, bRaw) {
+    var a = _toStr(aRaw);
+    var b = _toStr(bRaw);
+    var r;
+    r = _collateLevel(a, b, state, 1);
+    if (r !== 0 || state.sensitivity === "base") return r;
+    if (state.sensitivity !== "case") {
+      r = _collateLevel(a, b, state, 2);
+      if (r !== 0 || state.sensitivity === "accent") return r;
+      if (state.sensitivity === "accent") return 0;
+    }
+    {
+      var pa = state.ignorePunctuation ? _stripPunct(a) : a;
+      var pb = state.ignorePunctuation ? _stripPunct(b) : b;
+      var cr = _caseCompare(_stripDiacritics(_decompose(pa)), _stripDiacritics(_decompose(pb)), state.caseFirst === "upper" ? "upper" : "lower");
+      if (cr !== 0 || state.sensitivity === "case") return cr;
+    }
+    if (state.sensitivity === "case") return 0;
+    return _collateLevel(a, b, state, 4);
+  }
+  function Collator(locales, options) {
+    if (!new.target) return new Collator(locales, options);
+    var opts = _opts(options);
+    var locale = _resolveLocale(locales, _SUPPORTED_EN);
+    _validateLocaleMatcher(opts);
+    var uni = _firstUnicode(locales);
+    var usage = _enumOpt(opts, "usage", ["sort", "search"], "sort");
+    var sensitivity = _enumOpt(opts, "sensitivity", ["base", "accent", "case", "variant"], "variant");
+    var ignorePunctuation = _boolOpt(opts, "ignorePunctuation", false);
+    var numeric = _boolOpt(opts, "numeric", false);
+    if (uni && uni["kn"] && opts.numeric === undefined) {
+      var knv = _arrJoin.call(uni["kn"].values, "-");
+      numeric = knv === "" || knv === "true";
+    }
+    var caseFirst = _enumOpt(opts, "caseFirst", ["upper", "lower", "false"], "false");
+    if (uni && uni["kf"] && opts.caseFirst === undefined) {
+      var kfv = _arrJoin.call(uni["kf"].values, "-");
+      if (_inList(["upper", "lower", "false"], kfv)) caseFirst = kfv;
+    }
+    var collation = "default";
+    if (opts.collation !== undefined) {
+      collation = _lower(_toStr(opts.collation));
+      if (!_inList(_COLLATIONS_SV, collation) && collation !== "default") throw new _RE("Invalid collation");
+    }
+    if (uni && uni["co"] && opts.collation === undefined) {
+      var cov = _arrJoin.call(uni["co"].values, "-");
+      if (cov) collation = cov;
+    }
+    var state = { locale: locale, usage: usage, sensitivity: sensitivity, ignorePunctuation: ignorePunctuation, numeric: numeric, caseFirst: caseFirst, collation: collation, boundCompare: null };
+    _wmSet(_coBrand, this, state);
+  }
+  function _coSelf(self) {
+    if (!_isObj(self) || !_wmHas(_coBrand, self)) throw new _TE("Collator method called on incompatible receiver");
+    return _wmGet(_coBrand, self);
+  }
+  _defGet(Collator.prototype, "compare", function () {
+    var state = _coSelf(this);
+    if (!state.boundCompare) {
+      state.boundCompare = function (a, b) { return _collatorCompare(state, a, b); };
+    }
+    return state.boundCompare;
+  });
+  _def(Collator.prototype, "resolvedOptions", function () {
+    var state = _coSelf(this);
+    return {
+      locale: state.locale, usage: state.usage, sensitivity: state.sensitivity,
+      ignorePunctuation: state.ignorePunctuation, collation: state.collation,
+      numeric: state.numeric, caseFirst: state.caseFirst
+    };
+  });
+  _def(Collator, "supportedLocalesOf", function (locales) { return _supportedOf(locales, _SUPPORTED_EN); });
+  _tagCtor(Collator, "Intl.Collator");
+  var _intlObj = _create(_objProto);
+  _def(_intlObj, "getCanonicalLocales", function (locales) { return _canonicalizeList(locales); });
+  _def(_intlObj, "supportedValuesOf", function (key) { return _supportedValuesOf(key); });
+  _def(_intlObj, "Locale", Locale);
+  _def(_intlObj, "ListFormat", ListFormat);
+  _def(_intlObj, "Segmenter", Segmenter);
+  _def(_intlObj, "DateTimeFormat", DateTimeFormat);
+  _def(_intlObj, "NumberFormat", NumberFormat);
+  _def(_intlObj, "PluralRules", PluralRules);
+  _def(_intlObj, "RelativeTimeFormat", RelativeTimeFormat);
+  _def(_intlObj, "Collator", Collator);
+  _defConst(_intlObj, _SYM_TAG, "Intl");
+  _dp(_g, "Intl", { __proto__: null, value: _intlObj, writable: true, enumerable: false, configurable: true });
+})();
+"""
+
+/// Returns the self-contained JS source that builds and installs `globalThis.Intl`.
+pub fn intl_bootstrap_js() -> str {
+    let src = INTL_BOOTSTRAP_JS
+    src.clone()
+}
+
+/// Tiny lazy-accessor snippet (modeled on
+/// `vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_LAZY_JS`) defining a configurable,
+/// non-enumerable `globalThis.Intl` accessor that installs the bootstrap on
+/// first access and supports assignment before access.
+pub const INTL_LAZY_INSTALLER_JS: str = """
+(function () {
+  var _g = globalThis;
+  var _defineProperty = Object.defineProperty;
+  var _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+  var _hasOwn = Object.hasOwn;
+  var _op = _g.__vael_op;
+  var _eval = eval;
+  var _installed = false;
+  var _installing = false;
+  var _hasFailure = false;
+  var _failedError = null;
+  function install() {
+    if (_installed || _installing) return;
+    if (_hasFailure) throw _failedError;
+    _installing = true;
+    try {
+      var src = _op(53, "__intl__");
+      var run = function () { (0, _eval)(src); };
+      var _wr = _g.__vael_with_restored_intrinsics;
+      if (typeof _wr === "function") _wr(run);
+      else run();
+      _installed = true;
+    } catch (e) {
+      _hasFailure = true;
+      _failedError = e;
+      throw e;
+    } finally {
+      _installing = false;
+    }
+  }
+  try {
+    if (!_getOwnPropertyDescriptor(_g, "Intl")) {
+      var _getter = function () {
+        if (_installing) return undefined;
+        install();
+        var d = _getOwnPropertyDescriptor(_g, "Intl");
+        if (!d) return undefined;
+        if (_hasOwn(d, "value")) return d.value;
+        if (d.get && d.get !== _getter) return d.get.call(_g);
+        try { delete _g.Intl; } catch (e) {}
+        return undefined;
+      };
+      _defineProperty(_g, "Intl", {
+        __proto__: null,
+        configurable: true,
+        enumerable: false,
+        get: _getter,
+        set: function (v) {
+          _defineProperty(_g, "Intl", { __proto__: null, value: v, writable: true, enumerable: false, configurable: true });
+        },
+      });
+    }
+  } catch (e) {}
+})();
+"""
+
+/// Returns the lazy installer snippet evaluated at lite-core startup.
+pub fn intl_lazy_installer_js() -> str {
+    let src = INTL_LAZY_INSTALLER_JS
+    src.clone()
+}

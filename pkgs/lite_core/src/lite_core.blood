@@ -641,19 +641,58 @@ priv fn resolve_hash_import(perms: vaeljs.module_policy.Permissions, current_pat
 priv fn build_lazy_facade_module(specifier: str, names: Vec<str>, has_default: bool) -> str {
     let out = std.bytes.Bytes.with_capacity(512)
     let spec_lit = vaeljs.swc.js_string_literal(specifier)
+    // Node built-in facades expose live `export let` bindings plus a
+    // sync hook: `syncBuiltinESMExports()` (node:module) copies CJS
+    // patches (e.g. `require("node:fs").readFileSync = fn`, adopted by
+    // the real module's own hook into its live `let` binding, which
+    // `__ns` exposes through a getter) into these facade bindings.
+    // A plain `export const $name = __ns.$name` snapshot could never
+    // observe them. The hook body is unrolled direct assignments, so
+    // it consults no Array/List methods a guest may have poisoned.
+    // `node:module`'s `_cache` is deliberately never synced: the ESM
+    // binding stays the inert empty object (only the guarded
+    // `Module._cache` getter exposes the real local cache).
+    let is_node = specifier.starts_with("node:")
     out.push_str("const __ns = globalThis.__vael_lazy_load_ns($spec_lit);\n")
     for name in names.view_of() {
         // Reserved words (e.g. `delete` in vael:os/env) cannot be const
         // bindings; export them through a local alias instead.
         match name {
             "arguments" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "eval" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "implements" | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null" | "package" | "private" | "protected" | "public" | "return" | "static" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "abstract" | "boolean" | "byte" | "char" | "double" | "final" | "float" | "goto" | "int" | "long" | "native" | "short" | "synchronized" | "transient" | "volatile" => {
-                out.push_str("const __vael_exp_$name = __ns.$name;\n")
+                if is_node {
+                    out.push_str("let __vael_exp_$name = __ns.$name;\n")
+                } else {
+                    out.push_str("const __vael_exp_$name = __ns.$name;\n")
+                }
                 out.push_str("export { __vael_exp_$name as $name };\n")
             },
             _ => {
-                out.push_str("export const $name = __ns.$name;\n")
+                if is_node {
+                    out.push_str("export let $name = __ns.$name;\n")
+                } else {
+                    out.push_str("export const $name = __ns.$name;\n")
+                }
             },
         }
+    }
+    if is_node {
+        out.push_str("try {\n")
+        out.push_str("  globalThis.__vael_register_esm_sync_hook(function __vaelSyncFacade() {\n")
+        for name in names.view_of() {
+            if specifier == "node:module" && name == "_cache" {
+                continue
+            }
+            match name {
+                "arguments" | "await" | "break" | "case" | "catch" | "class" | "const" | "continue" | "debugger" | "default" | "delete" | "do" | "else" | "enum" | "eval" | "export" | "extends" | "false" | "finally" | "for" | "function" | "if" | "implements" | "import" | "in" | "instanceof" | "interface" | "let" | "new" | "null" | "package" | "private" | "protected" | "public" | "return" | "static" | "super" | "switch" | "this" | "throw" | "true" | "try" | "typeof" | "var" | "void" | "while" | "with" | "yield" | "abstract" | "boolean" | "byte" | "char" | "double" | "final" | "float" | "goto" | "int" | "long" | "native" | "short" | "synchronized" | "transient" | "volatile" => {
+                    out.push_str("    try { __vael_exp_$name = __ns.$name; } catch {}\n")
+                },
+                _ => {
+                    out.push_str("    try { $name = __ns.$name; } catch {}\n")
+                },
+            }
+        }
+        out.push_str("  });\n")
+        out.push_str("} catch {}\n")
     }
     if has_default {
         out.push_str("export default __ns.default;\n")
@@ -678,6 +717,8 @@ const _ObjectGetOwnPropertyNames = Object.getOwnPropertyNames;
 const _ObjectGetOwnPropertySymbols = Object.getOwnPropertySymbols;
 const _ObjectGetOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
 const _ObjectHasOwn = Object.hasOwn;
+const _ObjectIs = Object.is;
+const _SymbolFor = Symbol.for;
 const _StringProtoIndexOf = String.prototype.indexOf;
 const _ObjectGetPrototypeOf = Object.getPrototypeOf;
 const _ObjectPrototype = Object.prototype;
@@ -702,7 +743,18 @@ const _strFromCharCode = String.fromCharCode;
 // _withRestoredIntrinsics) that temporarily reinstates these genuine
 // descriptors and re-applies the guest's afterwards.
 const _intrinsicSnapshot = [];
+const _intrinsicTargets = [String.prototype, Array.prototype, Object, Reflect, Number, Math, Promise, Function.prototype, Map.prototype, Set.prototype, Object.prototype, Array, String, Map, Set, Date, Date.prototype, RegExp, RegExp.prototype, WeakMap, WeakMap.prototype, Number.prototype, Symbol, Boolean, Error, TypeError, RangeError, JSON];
+const _snapKeySets = new WeakMap();
+const _snapSetHas = Function.prototype.call.bind(Set.prototype.has);
+const _snapMapGet = Function.prototype.call.bind(WeakMap.prototype.get);
+const _snapMapSet = Function.prototype.call.bind(WeakMap.prototype.set);
+function _snapKeysFor(target) {
+  let set = _snapMapGet(_snapKeySets, target);
+  if (!set) { set = new Set(); _snapMapSet(_snapKeySets, target, set); }
+  return set;
+}
 function _snapshotIntrinsicTarget(target) {
+  const keysForTarget = _snapKeysFor(target);
   const names = _ObjectGetOwnPropertyNames(target);
   for (let i = 0; i < names.length; i++) {
     const k = names[i];
@@ -711,10 +763,11 @@ function _snapshotIntrinsicTarget(target) {
     const rec = _ObjectCreate(null);
     rec.t = target;
     rec.k = k;
-    if ("value" in d) { rec.isData = true; rec.value = d.value; rec.writable = d.writable; }
+    if (_ObjectHasOwn(d, "value")) { rec.isData = true; rec.value = d.value; rec.writable = d.writable; }
     else { rec.isData = false; rec.get = d.get; rec.set = d.set; }
     rec.enumerable = d.enumerable;
     rec.configurable = d.configurable;
+    keysForTarget.add(k);
     _ReflectApply(_arrPush, _intrinsicSnapshot, [rec]);
   }
   const syms = _ObjectGetOwnPropertySymbols(target);
@@ -725,46 +778,93 @@ function _snapshotIntrinsicTarget(target) {
     const rec2 = _ObjectCreate(null);
     rec2.t = target;
     rec2.k = k;
-    if ("value" in d) { rec2.isData = true; rec2.value = d.value; rec2.writable = d.writable; }
+    if (_ObjectHasOwn(d, "value")) { rec2.isData = true; rec2.value = d.value; rec2.writable = d.writable; }
     else { rec2.isData = false; rec2.get = d.get; rec2.set = d.set; }
     rec2.enumerable = d.enumerable;
     rec2.configurable = d.configurable;
+    keysForTarget.add(k);
     _ReflectApply(_arrPush, _intrinsicSnapshot, [rec2]);
   }
 }
 function _descFromRec(rec) {
-  if (rec.isData) return { value: rec.value, writable: rec.writable, enumerable: rec.enumerable, configurable: rec.configurable };
-  return { get: rec.get, set: rec.set, enumerable: rec.enumerable, configurable: rec.configurable };
+  if (rec.isData) return { __proto__: null, value: rec.value, writable: rec.writable, enumerable: rec.enumerable, configurable: rec.configurable };
+  return { __proto__: null, get: rec.get, set: rec.set, enumerable: rec.enumerable, configurable: rec.configurable };
 }
-_snapshotIntrinsicTarget(String.prototype);
-_snapshotIntrinsicTarget(Array.prototype);
-_snapshotIntrinsicTarget(Object);
-_snapshotIntrinsicTarget(Reflect);
-_snapshotIntrinsicTarget(Number);
-_snapshotIntrinsicTarget(Math);
-_snapshotIntrinsicTarget(Promise);
-_snapshotIntrinsicTarget(Function.prototype);
-_snapshotIntrinsicTarget(Map.prototype);
-_snapshotIntrinsicTarget(Set.prototype);
-_snapshotIntrinsicTarget(Object.prototype);
-_snapshotIntrinsicTarget(Array);
-_snapshotIntrinsicTarget(String);
-_snapshotIntrinsicTarget(Map);
-_snapshotIntrinsicTarget(Set);
+function _descCopy(d) {
+  if (!d) return d;
+  const out = _ObjectCreate(null);
+  if (_ObjectHasOwn(d, "value")) out.value = d.value;
+  if (_ObjectHasOwn(d, "writable")) out.writable = d.writable;
+  if (_ObjectHasOwn(d, "get")) out.get = d.get;
+  if (_ObjectHasOwn(d, "set")) out.set = d.set;
+  if (_ObjectHasOwn(d, "enumerable")) out.enumerable = d.enumerable;
+  if (_ObjectHasOwn(d, "configurable")) out.configurable = d.configurable;
+  return out;
+}
+for (let ti = 0; ti < _intrinsicTargets.length; ti++) _snapshotIntrinsicTarget(_intrinsicTargets[ti]);
 function _descEquals(a, b) {
   if (!a || !b) return a === b;
-  const aData = "value" in a;
-  const bData = "value" in b;
+  const aData = _ObjectHasOwn(a, "value");
+  const bData = _ObjectHasOwn(b, "value");
   if (aData !== bData) return false;
   if (aData) {
-    if (a.value !== b.value || a.writable !== b.writable) return false;
+    if (!_ObjectIs(a.value, b.value) || a.writable !== b.writable) return false;
   } else if (a.get !== b.get || a.set !== b.set) {
     return false;
   }
   return a.enumerable === b.enumerable && a.configurable === b.configurable;
 }
+// Null-prototype indexed store: entries are installed with the captured
+// Object.defineProperty, so recording state never assigns through a
+// (possibly poisoned) Array.prototype[index] setter or push.
+function _restoredStorePut(store, value) {
+  const n = store._n;
+  _ObjectDefineProperty(store, "" + n, { __proto__: null, value: value, writable: true, enumerable: true, configurable: true });
+  _ObjectDefineProperty(store, "_n", { __proto__: null, value: n + 1, writable: true, enumerable: true, configurable: true });
+}
 function _withRestoredIntrinsics(fn) {
-  const saved = [];
+  const saved = _ObjectCreate(null);
+  saved._n = 0;
+  const extras = _ObjectCreate(null);
+  extras._n = 0;
+  try {
+  // Strip guest-added own properties on the snapshotted targets (e.g. a
+  // poisoned Array.prototype["0"] accessor) for the duration of the
+  // window; they are restored in `finally` below. Snapshot keys are
+  // handled by the restore loop that follows.
+  for (let ti = 0; ti < _intrinsicTargets.length; ti++) {
+    const target = _intrinsicTargets[ti];
+    const snapKeys = _snapMapGet(_snapKeySets, target);
+    if (!snapKeys) continue;
+    const names = _ObjectGetOwnPropertyNames(target);
+    for (let i = 0; i < names.length; i++) {
+      const k = names[i];
+      if (_snapSetHas(snapKeys, k)) continue;
+      let d;
+      try { d = _ObjectGetOwnPropertyDescriptor(target, k); } catch { d = undefined; }
+      if (!d) continue;
+      const rec = _ObjectCreate(null);
+      rec.t = target;
+      rec.k = k;
+      rec.d = d;
+      _restoredStorePut(extras, rec);
+      try { delete target[k]; } catch {}
+    }
+    const syms = _ObjectGetOwnPropertySymbols(target);
+    for (let i = 0; i < syms.length; i++) {
+      const k = syms[i];
+      if (_snapSetHas(snapKeys, k)) continue;
+      let d;
+      try { d = _ObjectGetOwnPropertyDescriptor(target, k); } catch { d = undefined; }
+      if (!d) continue;
+      const rec = _ObjectCreate(null);
+      rec.t = target;
+      rec.k = k;
+      rec.d = d;
+      _restoredStorePut(extras, rec);
+      try { delete target[k]; } catch {}
+    }
+  }
   for (let i = 0; i < _intrinsicSnapshot.length; i++) {
     const rec = _intrinsicSnapshot[i];
     let cur;
@@ -774,13 +874,12 @@ function _withRestoredIntrinsics(fn) {
     entry.k = rec.k;
     entry.d = cur;
     entry.snap = _descFromRec(rec);
-    _ReflectApply(_arrPush, saved, [entry]);
+    _restoredStorePut(saved, entry);
     try { _ObjectDefineProperty(rec.t, rec.k, entry.snap); } catch {}
   }
-  try {
     return fn();
   } finally {
-    for (let i = saved.length - 1; i >= 0; i--) {
+    for (let i = saved._n - 1; i >= 0; i--) {
       const s = saved[i];
       try {
         // Keep properties the evaluated module itself patched during the
@@ -789,14 +888,44 @@ function _withRestoredIntrinsics(fn) {
         let now;
         try { now = _ObjectGetOwnPropertyDescriptor(s.t, s.k); } catch { now = undefined; }
         if (!_descEquals(now, s.snap)) continue;
-        if (s.d) _ObjectDefineProperty(s.t, s.k, s.d);
+        if (s.d) _ObjectDefineProperty(s.t, s.k, _descCopy(s.d));
         else delete s.t[s.k];
+      } catch {}
+    }
+    // Restore stripped guest-added properties, unless the evaluated
+    // module installed its own property under the same key.
+    for (let i = extras._n - 1; i >= 0; i--) {
+      const s = extras[i];
+      try {
+        let now;
+        try { now = _ObjectGetOwnPropertyDescriptor(s.t, s.k); } catch { now = undefined; }
+        if (now !== undefined) continue;
+        _ObjectDefineProperty(s.t, s.k, _descCopy(s.d));
       } catch {}
     }
   }
 }
 _ObjectDefineProperty(globalThis, "__vael_with_restored_intrinsics", {
   value: _withRestoredIntrinsics,
+  enumerable: false, configurable: false, writable: false,
+});
+const _esmSyncHooksSym = _SymbolFor("__vael_esm_sync_hooks__");
+const _esmSyncHooks = new _Set();
+const _esmSyncSetAdd = Function.prototype.call.bind(_Set.prototype.add);
+function _vaelRegisterEsmSyncHook(fn) {
+  let hooks;
+  try { hooks = globalThis[_esmSyncHooksSym]; } catch { hooks = undefined; }
+  let valid = false;
+  try { _snapSetHas(hooks, null); valid = true; } catch { valid = false; }
+  if (!valid) {
+    hooks = _esmSyncHooks;
+    try { _ObjectDefineProperty(globalThis, _esmSyncHooksSym, { __proto__: null, value: hooks, writable: true, configurable: true, enumerable: false }); } catch {}
+  }
+  _esmSyncSetAdd(hooks, fn);
+}
+_ObjectDefineProperty(globalThis, "__vael_register_esm_sync_hook", {
+  __proto__: null,
+  value: _vaelRegisterEsmSyncHook,
   enumerable: false, configurable: false, writable: false,
 });
 
@@ -2042,6 +2171,7 @@ pub fn Runtime.with_options(
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS, "<bootstrap:console>")?
         let _ = ctx.eval(vaeljs.builtins.bootstrap_web_globals_core_js(), "<bootstrap:web>")?
         let _ = ctx.eval(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_LAZY_JS, "<bootstrap:web-lazy>")?
+        let _ = ctx.eval(vaeljs.intl_lite.intl_lazy_installer_js(), "<bootstrap:intl-lazy>")?
         let mods = vaeljs.builtins.all_builtin_modules()
         for m in mods {
             rt.register_module(m.specifier, build_lazy_facade_module(m.specifier, vaeljs.builtins.builtin_export_names(m.specifier), vaeljs.builtins.builtin_has_default(m.specifier)))?

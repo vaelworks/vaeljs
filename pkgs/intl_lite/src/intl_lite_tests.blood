@@ -1,0 +1,26 @@
+/// Tests for `vaeljs.intl_lite`.
+namespace vaeljs.intl_lite
+
+test "intl bootstrap js is non-empty and contains ECMA-402 constructors" {
+    let src = intl_bootstrap_js()
+    assert(src.len() > 0)
+    assert(src.contains("getCanonicalLocales"))
+    assert(src.contains("supportedValuesOf"))
+    assert(src.contains("Locale"))
+    assert(src.contains("ListFormat"))
+    assert(src.contains("Segmenter"))
+    assert(src.contains("DateTimeFormat"))
+    assert(src.contains("NumberFormat"))
+    assert(src.contains("PluralRules"))
+    assert(src.contains("RelativeTimeFormat"))
+    assert(src.contains("Collator"))
+}
+
+test "intl lazy installer js is non-empty and wires host op 53" {
+    let src = intl_lazy_installer_js()
+    assert(src.len() > 0)
+    assert(src.contains("__intl__"))
+    assert(src.contains("Intl"))
+    assert(src.contains("__vael_with_restored_intrinsics"))
+    assert(src.contains("53"))
+}

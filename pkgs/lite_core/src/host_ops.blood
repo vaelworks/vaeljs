@@ -4146,6 +4146,8 @@ priv fn host_op_builtin_source(info: vaeljs.quickjs.CallInfo) -> i32 needs { vae
     let src = ""
     if spec == "__web_deferred__" {
         src = vaeljs.builtins.bootstrap_web_globals_deferred_js()
+    } else if spec == "__intl__" {
+        src = vaeljs.intl_lite.intl_bootstrap_js()
     } else if vaeljs.builtins.builtin_module_source(spec) is .Some(found) {
         src = found
     } else if spec == "node:process" {

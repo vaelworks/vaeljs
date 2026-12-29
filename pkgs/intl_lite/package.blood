@@ -1,0 +1,6 @@
+/// `vaeljs.intl_lite`: Tier 1 ECMA-402 `Intl` implementation for `vaeljs.lite_core` (QuickJS-NG).
+Package {
+    name: "vaeljs.intl_lite"
+    caps: []
+    deps: []
+}
