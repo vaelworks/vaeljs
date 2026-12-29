@@ -1,6 +1,6 @@
 MIT License
 
-Copyright (c) 2026 NeoTales and x0craft
+Copyright (c) 2026 [x0craft](https://github.com/x0craft), [Neotales](https://github.com/neotales), and [Vaelworks](https://github.com/vaelworks)
 
 Permission is hereby granted, free of charge, to any person obtaining a copy
 of this software and associated documentation files (the "Software"), to deal
