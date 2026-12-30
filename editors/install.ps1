@@ -332,7 +332,7 @@ function Resolve-SourceDir {
         exit 1
     }
     foreach ($cloneEditorName in $Script:EditorsSelected) {
-        if (@('neovim', 'zed', 'fresh', 'vscode', 'visual-studio') -contains $cloneEditorName) {
+        if (@('neovim', 'zed', 'fresh', 'vscode', 'visual-studio', 'helix') -contains $cloneEditorName) {
             & git -C $repoDir submodule update --init --depth 1 "editors/$cloneEditorName"
             if ($LASTEXITCODE -ne 0) {
                 Write-ErrorLine "error: failed to init submodule editors/$cloneEditorName"

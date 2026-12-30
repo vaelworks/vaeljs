@@ -264,7 +264,7 @@ function cloneRemoteSources(): void {
   ) {
     fatal(`failed to clone ${repoValue} at ${refValue}`);
   }
-  const submoduleEditors = ["fresh", "neovim", "visual-studio", "vscode", "zed"];
+  const submoduleEditors = ["fresh", "helix", "neovim", "visual-studio", "vscode", "zed"];
   for (const name of selected) {
     if (submoduleEditors.includes(name)) {
       if (
