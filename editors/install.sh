@@ -6,7 +6,15 @@
 # working directory: sources are resolved relative to this script.
 set -euo pipefail
 
-SCRIPT_DIR=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
+# BASH_SOURCE[0] is empty when piped via stdin (`curl ... | bash -s --`);
+# fall back to the current directory then (local-checkout detection and
+# remote-clone source resolution below handle the stdin case).
+_script_source="${BASH_SOURCE[0]:-}"
+if [ -n "$_script_source" ] && [ -f "$_script_source" ]; then
+  SCRIPT_DIR=$(cd -- "$(dirname -- "$_script_source")" && pwd)
+else
+  SCRIPT_DIR="$PWD"
+fi
 SRC_DIR="$SCRIPT_DIR"
 
 ALL_EDITORS="bat emacs fresh helix jetbrains nano neovim openidea ttt vi vim visual-studio vscode zed"
@@ -17,12 +25,19 @@ FORCE=0
 LIST_ONLY=0
 HELP=0
 EDITORS_SELECTED=""
+REF="${VAELJS_REF:-dev}"
+REPO="${VAELJS_REPO:-https://github.com/vaelworks/vaeljs.git}"
+SOURCE_DIR_OVERRIDE="${VAELJS_SOURCE_DIR:-}"
+CLONE_DIR=""
 
 # Temp files created during the run are removed on EXIT (including on
 # error paths that exit via clobber_error/usage_error), so no temp-file
 # leaks remain if an install step fails part-way through.
 VAELJS_TMP_FILES=()
 cleanup_tmp_files() {
+  if [ -n "${CLONE_DIR:-}" ] && [ -d "$CLONE_DIR" ]; then
+    rm -rf -- "$CLONE_DIR"
+  fi
   if [ "${#VAELJS_TMP_FILES[@]}" -gt 0 ]; then
     for tmp_file in "${VAELJS_TMP_FILES[@]}"; do
       rm -f -- "$tmp_file"
@@ -95,6 +110,13 @@ Options:
   --uninstall       remove installed files/dirs and managed config blocks
   --force           overwrite existing non-managed files/dirs if needed
                     (also passed to `code --install-extension`)
+  --ref <git-ref>   git ref (branch/tag) to clone when piped remotely
+                    (env VAELJS_REF, default dev)
+  --repo <url>        git repository to clone (env VAELJS_REPO,
+                    default https://github.com/vaelworks/vaeljs.git)
+  --source-dir <dir>  use local editor sources from <dir> instead of
+                    cloning (env VAELJS_SOURCE_DIR; <dir> may be an
+                    editors/ directory or a repository root)
   --help, -h        show this help and exit
 
 Examples:
@@ -104,6 +126,7 @@ Examples:
   ./editors/install.sh --list
   ./editors/install.sh --dry-run --editor all
   ./editors/install.sh --uninstall --editor nano
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh | bash -s -- --editor all
 EOF
 }
 
@@ -111,6 +134,76 @@ usage_error() {
   printf '%s\n' "error: $1" >&2
   print_usage >&2
   exit 2
+}
+
+is_editors_dir() {
+  [ -f "$1/nano/vaeljs.nanorc" ]
+}
+
+# Resolve SRC_DIR for an install run. --source-dir/VAELJS_SOURCE_DIR
+# wins; otherwise a local checkout next to this script (or in the
+# current directory, for piped runs) is used directly with zero
+# network. When piped remotely with no local sources, shallow-clone
+# $REPO at $REF into a temp directory (removed on EXIT by the trap
+# above) and init only the submodules for the selected editors.
+# --help/--list/--uninstall never clone: uninstall needs no sources.
+resolve_source_dir() {
+  if [ "$HELP" -eq 1 ] || [ "$LIST_ONLY" -eq 1 ] || [ "$UNINSTALL" -eq 1 ]; then
+    return 0
+  fi
+  if [ -n "$SOURCE_DIR_OVERRIDE" ]; then
+    if is_editors_dir "$SOURCE_DIR_OVERRIDE"; then
+      SRC_DIR="$SOURCE_DIR_OVERRIDE"
+      return 0
+    fi
+    if is_editors_dir "$SOURCE_DIR_OVERRIDE/editors"; then
+      SRC_DIR="$SOURCE_DIR_OVERRIDE/editors"
+      return 0
+    fi
+    usage_error "--source-dir '$SOURCE_DIR_OVERRIDE' is not an editors directory (expected nano/vaeljs.nanorc under it or under $SOURCE_DIR_OVERRIDE/editors)"
+  fi
+  if is_editors_dir "$SCRIPT_DIR"; then
+    SRC_DIR="$SCRIPT_DIR"
+    return 0
+  fi
+  if is_editors_dir "$SCRIPT_DIR/editors"; then
+    SRC_DIR="$SCRIPT_DIR/editors"
+    return 0
+  fi
+  if is_editors_dir "$PWD"; then
+    SRC_DIR="$PWD"
+    return 0
+  fi
+  if is_editors_dir "$PWD/editors"; then
+    SRC_DIR="$PWD/editors"
+    return 0
+  fi
+  if ! command -v git >/dev/null 2>&1; then
+    printf '%s\n' "error: git is required to install from a remote script (or pass --source-dir <dir>)" >&2
+    exit 1
+  fi
+  CLONE_DIR=$(mktemp -d "${TMPDIR:-/tmp}/vaeljs-editors.XXXXXX")
+  repo_dir="$CLONE_DIR/repo"
+  printf '%s\n' "cloning $REPO at $REF ..."
+  if ! git clone --depth 1 --branch "$REF" "$REPO" "$repo_dir"; then
+    printf '%s\n' "error: failed to clone $REPO at $REF" >&2
+    exit 1
+  fi
+  for editor_name in $EDITORS_SELECTED; do
+    case "$editor_name" in
+      neovim|zed|fresh|vscode|visual-studio)
+        if ! git -C "$repo_dir" submodule update --init --depth 1 "editors/$editor_name"; then
+          printf '%s\n' "error: failed to init submodule editors/$editor_name" >&2
+          exit 1
+        fi
+        ;;
+    esac
+  done
+  SRC_DIR="$repo_dir/editors"
+  if ! is_editors_dir "$SRC_DIR"; then
+    printf '%s\n' "error: cloned repository does not contain editors/nano/vaeljs.nanorc: $SRC_DIR" >&2
+    exit 1
+  fi
 }
 
 is_supported_editor() {
@@ -893,6 +986,48 @@ while [ $# -gt 0 ]; do
       FORCE=1
       shift
       ;;
+    --ref)
+      if [ $# -lt 2 ]; then
+        usage_error "--ref requires a value"
+      fi
+      REF="$2"
+      shift 2
+      ;;
+    --ref=*)
+      REF="${1#--ref=}"
+      if [ -z "$REF" ]; then
+        usage_error "--ref requires a value"
+      fi
+      shift
+      ;;
+    --repo)
+      if [ $# -lt 2 ]; then
+        usage_error "--repo requires a value"
+      fi
+      REPO="$2"
+      shift 2
+      ;;
+    --repo=*)
+      REPO="${1#--repo=}"
+      if [ -z "$REPO" ]; then
+        usage_error "--repo requires a value"
+      fi
+      shift
+      ;;
+    --source-dir)
+      if [ $# -lt 2 ]; then
+        usage_error "--source-dir requires a value"
+      fi
+      SOURCE_DIR_OVERRIDE="$2"
+      shift 2
+      ;;
+    --source-dir=*)
+      SOURCE_DIR_OVERRIDE="${1#--source-dir=}"
+      if [ -z "$SOURCE_DIR_OVERRIDE" ]; then
+        usage_error "--source-dir requires a value"
+      fi
+      shift
+      ;;
     --editor)
       if [ $# -lt 2 ]; then
         usage_error "--editor requires a value"
@@ -940,6 +1075,8 @@ fi
 if [ -z "$EDITORS_SELECTED" ]; then
   usage_error "no editor specified (use --editor <name>, a positional <name>, or --editor all)"
 fi
+
+resolve_source_dir
 
 for editor_name in $EDITORS_SELECTED; do
   if [ "$UNINSTALL" -eq 1 ]; then

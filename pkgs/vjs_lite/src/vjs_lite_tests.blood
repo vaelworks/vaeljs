@@ -419,3 +419,50 @@ test "vjs-lite CLI --local-cjs-root is passed through to RuntimeOptions for op 4
         }
     }
 }
+
+test "vjs-lite CLI '-' stdin target, trailing script-arg forwarding, and argv injection helpers" {
+    assert(USAGE.contains("vjs-lite [options] - [args...]"))
+    assert(USAGE.contains("curl <url> | vjs-lite - -- --editor all"))
+    assert(USAGE.contains("process.argv[2...]"))
+
+    let script_args = Vec.new<str>()
+    script_args.push("foo")
+    script_args.push("bar")
+    let argv = build_script_argv("vjs-lite", "-", script_args)
+    assert(argv.len() == 4u64)
+    assert((argv.get(0) ?? "") == "vjs-lite")
+    assert((argv.get(1) ?? "") == "-")
+    assert((argv.get(2) ?? "") == "foo")
+    assert((argv.get(3) ?? "") == "bar")
+
+    let injection = build_argv_injection(argv)
+    assert(injection.contains("\"vjs-lite\""))
+    assert(injection.contains("VAEL_ARGV_JSON"))
+    assert(injection.contains("\"foo\""))
+    assert(injection.contains("\"bar\""))
+    assert(injection.contains("p.argv.length=0"))
+    assert(build_argv_injection(build_script_argv("vjs-lite", "a\"b", Vec.new<str>())).contains("a\\\"b"))
+
+    provide { std.sys.Host } {
+        provide { std.sys.MemFs } {
+            provide { vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
+                std.sys.Fs.make_dir_all("/cli_argv")?
+                std.sys.write_text("/cli_argv/argv.js", "import process from 'node:process';\nif (process.argv[0] !== 'vjs-lite') throw new Error('argv0:' + process.argv[0]);\nif (process.argv[1] !== '/cli_argv/argv.js') throw new Error('argv1:' + process.argv[1]);\nif (process.argv.slice(2).join(',') !== 'foo,bar') throw new Error('argv:' + process.argv.join('|'));\n")?
+                assert(run_cli(neotales.args.Args.from_vec(["/cli_argv/argv.js", "--", "foo", "bar"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["/cli_argv/argv.js", "foo", "bar"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["run", "/cli_argv/argv.js", "--", "foo", "bar"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["/cli_argv/argv.js", "--", "nope"])) == 1u8)
+
+                std.sys.write_text("/cli_argv/global.js", "if (globalThis.process.argv.slice(2).join(',') !== 'x,y') throw new Error('global argv:' + globalThis.process.argv.join('|'));\n")?
+                assert(run_cli(neotales.args.Args.from_vec(["--allow-all", "--node-globals", "/cli_argv/global.js", "--", "x", "y"])) == 0u8)
+
+                // `-` reads the script from stdin; the test harness
+                // stdin is at EOF, so this runs an empty source to
+                // success (real piped content is covered by the
+                // built-binary verification in the change notes).
+                assert(run_cli(neotales.args.Args.from_vec(["-"])) == 0u8)
+                assert(run_cli(neotales.args.Args.from_vec(["run", "-", "--", "foo"])) == 0u8)
+            }
+        }
+    }
+}
