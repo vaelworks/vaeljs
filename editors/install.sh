@@ -191,7 +191,7 @@ resolve_source_dir() {
   fi
   for editor_name in $EDITORS_SELECTED; do
     case "$editor_name" in
-      neovim|zed|fresh|vscode|visual-studio)
+      neovim|zed|fresh|vscode|visual-studio|helix)
         if ! git -C "$repo_dir" submodule update --init --depth 1 "editors/$editor_name"; then
           printf '%s\n' "error: failed to init submodule editors/$editor_name" >&2
           exit 1

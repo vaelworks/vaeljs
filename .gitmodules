@@ -13,3 +13,6 @@
 [submodule "editors/visual-studio"]
 	path = editors/visual-studio
 	url = https://github.com/vaelworks/vaeljs-vs-plugin.git
+[submodule "editors/helix"]
+	path = editors/helix
+	url = https://github.com/vaelworks/helix-vaeljs.git

@@ -171,7 +171,7 @@ fn cloneRemoteSources() {
     exit(1)
   }
   for name in $selectedEditors {
-    if ($name == "neovim" || $name == "zed" || $name == "fresh" || $name == "vscode" || $name == "visual-studio") {
+    if ($name == "neovim" || $name == "zed" || $name == "fresh" || $name == "vscode" || $name == "visual-studio" || $name == "helix") {
       let subPath = "editors/" + $name
       try {
         git -C $repoCloneDir submodule update --init --depth 1 $subPath
