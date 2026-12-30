@@ -7,6 +7,9 @@
 [CmdletBinding(PositionalBinding = $false)]
 param(
     [string[]]$Editor = @(),
+    [string]$Ref = '',
+    [string]$Repo = '',
+    [string]$SourceDir = '',
     [switch]$List,
     [switch]$DryRun,
     [switch]$Uninstall,
@@ -19,8 +22,28 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
-$ScriptDir = $PSScriptRoot
-$SrcDir = $ScriptDir
+# $PSScriptRoot (and $MyInvocation.MyCommand.Path) are empty when the
+# script is piped via stdin, e.g. `irm <url> | iex`; fall back to the
+# current directory then (local-checkout detection and remote-clone
+# source resolution below handle the stdin case).
+$ScriptDir = ''
+try {
+    if (-not [string]::IsNullOrEmpty($PSScriptRoot)) {
+        $ScriptDir = $PSScriptRoot
+    } elseif (($null -ne $MyInvocation) -and ($null -ne $MyInvocation.MyCommand) -and (-not [string]::IsNullOrEmpty($MyInvocation.MyCommand.Path))) {
+        $ScriptDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+    }
+} catch {
+    $ScriptDir = ''
+}
+if ([string]::IsNullOrEmpty($ScriptDir)) {
+    $ScriptDir = (Get-Location).Path
+}
+$Script:SrcDir = $ScriptDir
+$Script:RefValue = $Ref
+$Script:RepoValue = $Repo
+$Script:SourceDirValue = $SourceDir
+$Script:CloneDir = ''
 
 $AllEditors = @(
     'bat', 'emacs', 'fresh', 'helix', 'jetbrains', 'nano', 'neovim',
@@ -79,6 +102,16 @@ Options:
   -Force (also --force)
                     overwrite existing non-managed files/dirs if needed
                     (also passed to `code --install-extension`)
+  -Ref <git-ref> (also --ref <git-ref>)
+                    git ref (branch/tag) to clone when piped remotely
+                    (env VAELJS_REF, default dev)
+  -Repo <url> (also --repo <url>)
+                    git repository to clone (env VAELJS_REPO,
+                    default https://github.com/vaelworks/vaeljs.git)
+  -SourceDir <dir> (also --source-dir <dir>)
+                    use local editor sources from <dir> instead of
+                    cloning (env VAELJS_SOURCE_DIR; <dir> may be an
+                    editors/ directory or a repository root)
   -Help, --help, -h show this help and exit
 
 Examples:
@@ -89,6 +122,7 @@ Examples:
   pwsh ./editors/install.ps1 -List
   pwsh ./editors/install.ps1 -DryRun -Editor all
   pwsh ./editors/install.ps1 -Uninstall -Editor nano
+  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1))) -Editor all
 '@
     if ($ToError) {
         [Console]::Error.WriteLine($text)
@@ -201,6 +235,115 @@ function Resolve-Paths {
         }
     } else {
         $Script:DataDir = Join-PathParts $Script:HomeDir @('.local', 'share')
+    }
+}
+
+function Test-IsEditorsDir {
+    param([string]$Dir)
+    if ([string]::IsNullOrEmpty($Dir)) {
+        return $false
+    }
+    $marker = Join-PathParts $Dir @('nano', 'vaeljs.nanorc')
+    return [System.IO.File]::Exists($marker)
+}
+
+function Get-NearestEditorsDir {
+    param([string]$Dir)
+    if ([string]::IsNullOrEmpty($Dir)) {
+        return ''
+    }
+    if (Test-IsEditorsDir $Dir) {
+        return $Dir
+    }
+    $nested = Join-PathParts $Dir @('editors')
+    if (Test-IsEditorsDir $nested) {
+        return $nested
+    }
+    return ''
+}
+
+# Resolve $Script:SrcDir for an install run. -SourceDir/--source-dir
+# (or env VAELJS_SOURCE_DIR) wins; otherwise a local checkout next to
+# this script (or in the current directory, for piped runs) is used
+# directly with zero network. When piped remotely with no local
+# sources, shallow-clone the repo at the requested ref into a temp
+# directory (removed in the finally block at the end of this script)
+# and init only the submodules for the selected editors.
+# -Help/-List/-Uninstall never clone: uninstall needs no sources.
+function Resolve-SourceDir {
+    if ($Script:HelpRequested -or $Script:ListOnly -or $Script:Uninstall) {
+        return
+    }
+    if ([string]::IsNullOrEmpty($Script:RefValue)) {
+        $envRef = Get-EnvValue 'VAELJS_REF'
+        if ($envRef -ne '') {
+            $Script:RefValue = $envRef
+        } else {
+            $Script:RefValue = 'dev'
+        }
+    }
+    if ([string]::IsNullOrEmpty($Script:RepoValue)) {
+        $envRepo = Get-EnvValue 'VAELJS_REPO'
+        if ($envRepo -ne '') {
+            $Script:RepoValue = $envRepo
+        } else {
+            $Script:RepoValue = 'https://github.com/vaelworks/vaeljs.git'
+        }
+    }
+    if ([string]::IsNullOrEmpty($Script:SourceDirValue)) {
+        $Script:SourceDirValue = Get-EnvValue 'VAELJS_SOURCE_DIR'
+    }
+    if (-not [string]::IsNullOrEmpty($Script:SourceDirValue)) {
+        $candidate = $Script:SourceDirValue
+        if (-not [System.IO.Path]::IsPathRooted($candidate)) {
+            $candidate = Join-PathParts (Get-Location).Path @($candidate)
+        }
+        $foundDir = Get-NearestEditorsDir $candidate
+        if ($foundDir -eq '') {
+            Write-ErrorLine "error: --source-dir '$($Script:SourceDirValue)' is not an editors directory (expected nano/vaeljs.nanorc under it or under it/editors)"
+            exit 1
+        }
+        $Script:SrcDir = $foundDir
+        return
+    }
+    $localDir = Get-NearestEditorsDir $Script:SrcDir
+    if ($localDir -ne '') {
+        $Script:SrcDir = $localDir
+        return
+    }
+    $cwdDir = Get-NearestEditorsDir (Get-Location).Path
+    if ($cwdDir -ne '') {
+        $Script:SrcDir = $cwdDir
+        return
+    }
+    $gitCommand = Get-Command 'git' -ErrorAction SilentlyContinue
+    if ($null -eq $gitCommand) {
+        Write-ErrorLine 'error: git is required to install from a remote script (or pass --source-dir <dir>)'
+        exit 1
+    }
+    $tmpRoot = Join-Path ([System.IO.Path]::GetTempPath()) ("vaeljs-editors-" + [System.Guid]::NewGuid().ToString('N'))
+    New-Item -ItemType Directory -Force -Path $tmpRoot | Out-Null
+    $Script:CloneDir = $tmpRoot
+    $repoDir = Join-PathParts $tmpRoot @('repo')
+    Write-Log "cloning $($Script:RepoValue) at $($Script:RefValue) ..."
+    & git clone --depth 1 --branch $Script:RefValue $Script:RepoValue $repoDir
+    if ($LASTEXITCODE -ne 0) {
+        Write-ErrorLine "error: failed to clone $($Script:RepoValue) at $($Script:RefValue)"
+        exit 1
+    }
+    foreach ($cloneEditorName in $Script:EditorsSelected) {
+        if (@('neovim', 'zed', 'fresh', 'vscode', 'visual-studio') -contains $cloneEditorName) {
+            & git -C $repoDir submodule update --init --depth 1 "editors/$cloneEditorName"
+            if ($LASTEXITCODE -ne 0) {
+                Write-ErrorLine "error: failed to init submodule editors/$cloneEditorName"
+                exit 1
+            }
+        }
+    }
+    $Script:SrcDir = Join-PathParts $repoDir @('editors')
+    if (-not (Test-IsEditorsDir $Script:SrcDir)) {
+        Write-ErrorLine "error: cloned repository does not contain editors/nano/vaeljs.nanorc: $($Script:SrcDir)"
+        exit 1
     }
 }
 
@@ -878,7 +1021,7 @@ function Rebuild-BatCache {
 
 function Install-Bat {
     $dest = Join-PathParts (Get-BatConfigDir) @('syntaxes', 'VaelJS.sublime-syntax')
-    Copy-FileItem (Join-PathParts $SrcDir @('bat', 'VaelJS.sublime-syntax')) $dest
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('bat', 'VaelJS.sublime-syntax')) $dest
     Rebuild-BatCache
 }
 function Uninstall-Bat {
@@ -889,7 +1032,7 @@ function Uninstall-Bat {
 
 function Install-Emacs {
     $dest = Join-PathParts $Script:ConfigDir @('emacs', 'site-lisp', 'vaeljs-mode.el')
-    Copy-FileItem (Join-PathParts $SrcDir @('emacs', 'vaeljs-mode.el')) $dest
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('emacs', 'vaeljs-mode.el')) $dest
 }
 function Uninstall-Emacs {
     $dest = Join-PathParts $Script:ConfigDir @('emacs', 'site-lisp', 'vaeljs-mode.el')
@@ -899,8 +1042,8 @@ function Uninstall-Emacs {
 function Install-Fresh {
     $target = Join-PathParts $Script:ConfigDir @('fresh', 'packages', 'vaeljs-fresh')
     Assert-ManagedDir $target
-    Copy-FileItem (Join-PathParts $SrcDir @('fresh', 'package.json')) (Join-PathParts $target @('package.json')) -Managed
-    Copy-Tree (Join-PathParts $SrcDir @('fresh', 'grammars')) (Join-PathParts $target @('grammars'))
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('fresh', 'package.json')) (Join-PathParts $target @('package.json')) -Managed
+    Copy-Tree (Join-PathParts $Script:SrcDir @('fresh', 'grammars')) (Join-PathParts $target @('grammars'))
     Write-Marker $target
 }
 function Uninstall-Fresh {
@@ -908,7 +1051,7 @@ function Uninstall-Fresh {
 }
 
 function Install-Helix {
-    $bodySource = Join-PathParts $SrcDir @('helix', 'languages.toml')
+    $bodySource = Join-PathParts $Script:SrcDir @('helix', 'languages.toml')
     if (-not [System.IO.File]::Exists($bodySource)) {
         Write-ErrorLine "error: source not found: $bodySource"
         exit 1
@@ -925,8 +1068,8 @@ function Uninstall-Helix {
 function Install-Jetbrains {
     $target = Join-PathParts $Script:ConfigDir @('vaeljs-textmate-bundle')
     Assert-ManagedDir $target
-    Copy-FileItem (Join-PathParts $SrcDir @('jetbrains', 'package.json')) (Join-PathParts $target @('package.json')) -Managed
-    Copy-FileItem (Join-PathParts $SrcDir @('jetbrains', 'syntaxes', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('syntaxes', 'vaeljs.tmLanguage.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('jetbrains', 'package.json')) (Join-PathParts $target @('package.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('jetbrains', 'syntaxes', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('syntaxes', 'vaeljs.tmLanguage.json')) -Managed
     Write-Marker $target
 }
 function Uninstall-Jetbrains {
@@ -935,7 +1078,7 @@ function Uninstall-Jetbrains {
 
 function Install-Nano {
     $dest = Join-PathParts $Script:HomeDir @('.nano', 'vaeljs.nanorc')
-    Copy-FileItem (Join-PathParts $SrcDir @('nano', 'vaeljs.nanorc')) $dest
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('nano', 'vaeljs.nanorc')) $dest
     $body = [string[]]@('include "~/.nano/vaeljs.nanorc"')
     $nanorc = Join-PathParts $Script:HomeDir @('.nanorc')
     Install-ManagedBlock $nanorc '# >>> vaeljs >>>' '# <<< vaeljs <<<' $body
@@ -951,7 +1094,7 @@ function Install-Neovim {
     $target = Get-NeovimTarget
     Assert-ManagedDir $target
     foreach ($sub in @('after', 'ftdetect', 'lua', 'plugin', 'syntax')) {
-        $subSrc = Join-PathParts $SrcDir @('neovim', $sub)
+        $subSrc = Join-PathParts $Script:SrcDir @('neovim', $sub)
         if ([System.IO.Directory]::Exists($subSrc)) {
             Copy-Tree $subSrc (Join-PathParts $target @($sub))
         }
@@ -965,8 +1108,8 @@ function Uninstall-Neovim {
 function Install-OpenIdea {
     $target = Join-PathParts $Script:ConfigDir @('openidea', 'vaeljs')
     Assert-ManagedDir $target
-    Copy-FileItem (Join-PathParts $SrcDir @('openidea', 'vaeljs.json')) (Join-PathParts $target @('vaeljs.json')) -Managed
-    Copy-FileItem (Join-PathParts $SrcDir @('openidea', 'syntaxes', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('syntaxes', 'vaeljs.tmLanguage.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('openidea', 'vaeljs.json')) (Join-PathParts $target @('vaeljs.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('openidea', 'syntaxes', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('syntaxes', 'vaeljs.tmLanguage.json')) -Managed
     Write-Marker $target
 }
 function Uninstall-OpenIdea {
@@ -975,7 +1118,7 @@ function Uninstall-OpenIdea {
 
 function Install-Ttt {
     $dest = Join-PathParts $Script:ConfigDir @('ttt', 'grammars', 'vaeljs.tmLanguage.json')
-    Copy-FileItem (Join-PathParts $SrcDir @('ttt', 'vaeljs.tmLanguage.json')) $dest
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('ttt', 'vaeljs.tmLanguage.json')) $dest
 }
 function Uninstall-Ttt {
     $dest = Join-PathParts $Script:ConfigDir @('ttt', 'grammars', 'vaeljs.tmLanguage.json')
@@ -983,7 +1126,7 @@ function Uninstall-Ttt {
 }
 
 function Install-Vi {
-    $bodySource = Join-PathParts $SrcDir @('vi', 'vaeljs.exrc')
+    $bodySource = Join-PathParts $Script:SrcDir @('vi', 'vaeljs.exrc')
     if (-not [System.IO.File]::Exists($bodySource)) {
         Write-ErrorLine "error: source not found: $bodySource"
         exit 1
@@ -1000,8 +1143,8 @@ function Uninstall-Vi {
 function Install-Vim {
     $target = Get-VimTarget
     Assert-ManagedDir $target
-    Copy-FileItem (Join-PathParts $SrcDir @('vim', 'ftdetect', 'vaeljs.vim')) (Join-PathParts $target @('ftdetect', 'vaeljs.vim')) -Managed
-    Copy-FileItem (Join-PathParts $SrcDir @('vim', 'syntax', 'vaeljs.vim')) (Join-PathParts $target @('syntax', 'vaeljs.vim')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('vim', 'ftdetect', 'vaeljs.vim')) (Join-PathParts $target @('ftdetect', 'vaeljs.vim')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('vim', 'syntax', 'vaeljs.vim')) (Join-PathParts $target @('syntax', 'vaeljs.vim')) -Managed
     Write-Marker $target
 }
 function Uninstall-Vim {
@@ -1015,8 +1158,8 @@ function Install-VisualStudio {
     }
     $target = Get-VisualStudioTarget
     Assert-ManagedDir $target
-    Copy-FileItem (Join-PathParts $SrcDir @('visual-studio', 'Grammars', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('Grammars', 'vaeljs.tmLanguage.json')) -Managed
-    Copy-FileItem (Join-PathParts $SrcDir @('visual-studio', 'Grammars', 'language-configuration.json')) (Join-PathParts $target @('Grammars', 'language-configuration.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('visual-studio', 'Grammars', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('Grammars', 'vaeljs.tmLanguage.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('visual-studio', 'Grammars', 'language-configuration.json')) (Join-PathParts $target @('Grammars', 'language-configuration.json')) -Managed
     Write-Marker $target
 }
 function Uninstall-VisualStudio {
@@ -1030,12 +1173,12 @@ function Uninstall-VisualStudio {
 function Install-VsCode {
     $pnpmCommand = Get-Command 'pnpm' -ErrorAction SilentlyContinue
     $codeCommand = Get-Command 'code' -ErrorAction SilentlyContinue
-    $packageJson = Join-PathParts $SrcDir @('vscode', 'package.json')
+    $packageJson = Join-PathParts $Script:SrcDir @('vscode', 'package.json')
     if (($null -eq $pnpmCommand) -or ($null -eq $codeCommand) -or (-not [System.IO.File]::Exists($packageJson))) {
         Write-Log 'skip: vscode (requires pnpm and code on PATH)'
         return
     }
-    $vscodeDir = Join-PathParts $SrcDir @('vscode')
+    $vscodeDir = Join-PathParts $Script:SrcDir @('vscode')
     if ($Script:DryRun) {
         Write-DryLog "cd $vscodeDir && pnpm install && pnpm package"
         if ($Script:Force) {
@@ -1098,8 +1241,8 @@ function Uninstall-VsCode {
 function Install-Zed {
     $target = Get-ZedTarget
     Assert-ManagedDir $target
-    Copy-FileItem (Join-PathParts $SrcDir @('zed', 'extension.toml')) (Join-PathParts $target @('extension.toml')) -Managed
-    Copy-Tree (Join-PathParts $SrcDir @('zed', 'languages')) (Join-PathParts $target @('languages'))
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('zed', 'extension.toml')) (Join-PathParts $target @('extension.toml')) -Managed
+    Copy-Tree (Join-PathParts $Script:SrcDir @('zed', 'languages')) (Join-PathParts $target @('languages'))
     Write-Marker $target
 }
 function Uninstall-Zed {
@@ -1177,6 +1320,45 @@ while ($index -lt $remaining.Count) {
     } elseif ($token -eq '--force') {
         $Script:Force = $true
         $index++
+    } elseif ($token -eq '--ref') {
+        if (($index + 1) -ge $remaining.Count) {
+            Exit-UsageError '--ref requires a value'
+        }
+        $Script:RefValue = [string]$remaining[$index + 1]
+        $index += 2
+    } elseif ($token.StartsWith('--ref=')) {
+        $refArgValue = $token.Substring('--ref='.Length)
+        if ($refArgValue -eq '') {
+            Exit-UsageError '--ref requires a value'
+        }
+        $Script:RefValue = $refArgValue
+        $index++
+    } elseif ($token -eq '--repo') {
+        if (($index + 1) -ge $remaining.Count) {
+            Exit-UsageError '--repo requires a value'
+        }
+        $Script:RepoValue = [string]$remaining[$index + 1]
+        $index += 2
+    } elseif ($token.StartsWith('--repo=')) {
+        $repoArgValue = $token.Substring('--repo='.Length)
+        if ($repoArgValue -eq '') {
+            Exit-UsageError '--repo requires a value'
+        }
+        $Script:RepoValue = $repoArgValue
+        $index++
+    } elseif ($token -eq '--source-dir') {
+        if (($index + 1) -ge $remaining.Count) {
+            Exit-UsageError '--source-dir requires a value'
+        }
+        $Script:SourceDirValue = [string]$remaining[$index + 1]
+        $index += 2
+    } elseif ($token.StartsWith('--source-dir=')) {
+        $sourceDirArgValue = $token.Substring('--source-dir='.Length)
+        if ($sourceDirArgValue -eq '') {
+            Exit-UsageError '--source-dir requires a value'
+        }
+        $Script:SourceDirValue = $sourceDirArgValue
+        $index++
     } elseif ($token -eq '--editor') {
         if (($index + 1) -ge $remaining.Count) {
             Exit-UsageError '--editor requires a value'
@@ -1220,10 +1402,18 @@ if ($Script:EditorsSelected.Count -eq 0) {
     Exit-UsageError 'no editor specified (use --editor <name>, a positional <name>, or --editor all)'
 }
 
-foreach ($editorName in $Script:EditorsSelected) {
-    if ($Script:Uninstall) {
-        Uninstall-Editor $editorName
-    } else {
-        Install-Editor $editorName
+Resolve-SourceDir
+
+try {
+    foreach ($editorName in $Script:EditorsSelected) {
+        if ($Script:Uninstall) {
+            Uninstall-Editor $editorName
+        } else {
+            Install-Editor $editorName
+        }
+    }
+} finally {
+    if (-not [string]::IsNullOrEmpty($Script:CloneDir)) {
+        Remove-Item -LiteralPath $Script:CloneDir -Recurse -Force -ErrorAction SilentlyContinue
     }
 }

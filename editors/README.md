@@ -28,6 +28,94 @@ All integrations target the same file types: `.vts` and `.vjs` scripts
 | Emacs | [`editors/emacs`](emacs) | In-repo `vaeljs-mode.el` major modes (`vaeljs-ts-mode`/`vaeljs-mode`) with Eglot + lsp-mode registration for `vjs lsp` — see [`editors/emacs/README.md`](emacs/README.md) |
 | bat / delta | [`editors/bat`](bat) | In-repo `VaelJS.sublime-syntax` for bat and git-delta (highlighting only) — see [`editors/bat/README.md`](bat/README.md) |
 
+## Remote install (no local clone required)
+
+No local checkout needed: pipe the installer script straight from
+GitHub and it will shallow-clone the repository at the requested ref
+into a temporary directory (cleaned up when it exits), initialising
+only the editor submodules you selected. Run `--help` or `--list`
+(and `--uninstall`, which needs no sources) without any cloning.
+
+```sh
+# Bash — Linux/macOS/WSL/Git Bash
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh | bash -s -- --editor all
+```
+
+```powershell
+# PowerShell — Windows/macOS/Linux: install all editors
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1))) -Editor all
+```
+
+```sh
+# VaelJS (vjs needs --allow-all; vjs-lite works without it)
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vts | vjs --allow-all - -- --editor all
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vts | vjs-lite - -- --editor all
+
+# VaelShell
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vsh | vsh - -- --editor all
+```
+
+Plain `irm ... | iex` runs the installer interactively with its
+defaults (no `-Editor all`, so it asks via its usage error unless you
+pass arguments through the scriptblock form above):
+
+```powershell
+irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1 | iex
+```
+
+Select specific editors, pin a tag/ref, preview with `--dry-run`, or
+remove installed integrations with `--uninstall`:
+
+```sh
+# Specific editors instead of `all` (same selection syntax everywhere)
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh | bash -s -- --editor neovim,helix
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vts | vjs --allow-all - -- --editor neovim,helix
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vsh | vsh - -- --editor neovim,helix
+
+# Pin a specific tag/ref (the default ref is `dev`)
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh | bash -s -- --ref v0.0.0 --editor all
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh | VAELJS_REF=v0.0.0 bash -s -- --editor all
+export VAELJS_REF=v0.0.0   # order matters: export before the pipe, or set it on the right-hand side
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vts | vjs --allow-all - -- --ref v0.0.0 --editor all
+
+# Preview every action, then uninstall later
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh | bash -s -- --dry-run --editor all
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh | bash -s -- --uninstall --editor all
+```
+
+```powershell
+# PowerShell equivalents
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1))) -Editor neovim,helix
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1))) -Ref v0.0.0 -Editor all
+$env:VAELJS_REF = 'v0.0.0'
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1))) -Editor all
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1))) -DryRun -Editor all
+& ([scriptblock]::Create((irm https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1))) -Uninstall -Editor all
+```
+
+Prefer to inspect before executing? Download the script first, read
+it, then run the local copy — the safety guarantees are identical:
+
+```sh
+curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.sh -o /tmp/vaeljs-install.sh
+less /tmp/vaeljs-install.sh        # inspect before executing
+bash /tmp/vaeljs-install.sh --editor all
+```
+
+```powershell
+$installerPath = Join-Path $env:TEMP 'vaeljs-install.ps1'
+Invoke-WebRequest https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.ps1 -OutFile $installerPath
+Get-Content $installerPath         # inspect before executing
+& $installerPath -Editor all
+```
+
+The clone source can be overridden with `--repo <url>`
+(`VAELJS_REPO`), and offline/local runs can point the scripts at an
+existing checkout with `--source-dir <dir>` (`VAELJS_SOURCE_DIR`)
+instead of cloning. Local checkouts are detected automatically when
+the script sits next to (or is piped from within) a tree containing
+`editors/nano/vaeljs.nanorc`, in which case no network is used at all.
+
 ## Install from Source
 
 All 14 editors can be installed (or uninstalled) from this checkout with

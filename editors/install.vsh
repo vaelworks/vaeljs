@@ -10,7 +10,10 @@ import std/paths
 
 let allEditors = ["bat", "emacs", "fresh", "helix", "jetbrains", "nano", "neovim", "openidea", "ttt", "vi", "vim", "visual-studio", "vscode", "zed"]
 let allEditorsString = "bat emacs fresh helix jetbrains nano neovim openidea ttt vi vim visual-studio vscode zed"
-let srcDir = $SCRIPT_DIR
+var srcDir = ""
+let scriptDirVal = $SCRIPT_DIR
+if (!is-undefined($scriptDirVal)) { $srcDir = $scriptDirVal }
+if (is-empty($srcDir)) { $srcDir = "." }
 
 let usageText = 'Usage: install.vsh [--editor <name[,name...]>] [<name>...] [options]
 
@@ -30,6 +33,13 @@ Options:
   --uninstall       remove installed files/dirs and managed config blocks
   --force           overwrite existing non-managed files/dirs if needed
                     (also passed to `code --install-extension`)
+  --ref <git-ref>   git ref (branch/tag) to clone when piped remotely
+                    (env VAELJS_REF, default dev)
+  --repo <url>        git repository to clone (env VAELJS_REPO,
+                    default https://github.com/vaelworks/vaeljs.git)
+  --source-dir <dir>  use local editor sources from <dir> instead of
+                    cloning (env VAELJS_SOURCE_DIR; <dir> may be an
+                    editors/ directory or a repository root)
   --help, -h        show this help and exit
 
 Examples:
@@ -39,8 +49,13 @@ Examples:
   vsh ./editors/install.vsh -- --list
   vsh ./editors/install.vsh -- --dry-run --editor all
   vsh ./editors/install.vsh -- --uninstall --editor nano
-  vsh ./editors/install.vsh -- --help'
+  vsh ./editors/install.vsh -- --help
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vsh | vsh - -- --editor all'
 
+var refValue = ""
+var repoValue = ""
+var sourceDirValue = ""
+var cloneDir = ""
 var dryRun = false
 var uninstallFlag = false
 var forceFlag = false
@@ -123,6 +138,97 @@ fn resolvePaths() {
     eprintln "error: cannot determine home directory (HOME/USERPROFILE unset)"
     exit(2)
   }
+}
+
+fn isEditorsDir(dir: string) bool {
+  let marker = join-path $dir "nano" "vaeljs.nanorc"
+  is-file($marker)
+}
+
+fn nearestEditorsDir(dir: string) string {
+  if (isEditorsDir($dir)) { return $dir }
+  let nested = join-path $dir "editors"
+  if (isEditorsDir($nested)) { return $nested }
+  ""
+}
+
+// Clone $repoValue at $refValue into a temp directory (removed after
+// the install loop) and init only the submodules for the selected
+// editors.
+fn cloneRemoteSources() {
+  if (!hasCmd("git")) {
+    eprintln "error: git is required to install from a remote script (or pass --source-dir <dir>)"
+    exit(1)
+  }
+  let tmpRoot = mktemp --dir
+  $cloneDir = $tmpRoot
+  let repoCloneDir = join-path $tmpRoot "repo"
+  println "cloning $repoValue at $refValue ..."
+  try {
+    git clone --depth 1 --branch $refValue $repoValue $repoCloneDir
+  } catch (err) {
+    eprintln "error: failed to clone $repoValue at $refValue"
+    exit(1)
+  }
+  for name in $selectedEditors {
+    if ($name == "neovim" || $name == "zed" || $name == "fresh" || $name == "vscode" || $name == "visual-studio") {
+      let subPath = "editors/" + $name
+      try {
+        git -C $repoCloneDir submodule update --init --depth 1 $subPath
+      } catch (err) {
+        eprintln "error: failed to init submodule $subPath"
+        exit(1)
+      }
+    }
+  }
+  $srcDir = join-path $repoCloneDir "editors"
+  if (!isEditorsDir($srcDir)) {
+    eprintln "error: cloned repository does not contain editors/nano/vaeljs.nanorc: $srcDir"
+    exit(1)
+  }
+}
+
+// Resolve $srcDir for an install run. --source-dir/VAELJS_SOURCE_DIR
+// wins; otherwise a local checkout next to this script (or in the
+// current directory, for piped runs) is used directly with zero
+// network. When piped remotely with no local sources, clone remotely.
+// --help/--list/--uninstall never clone: uninstall needs no sources.
+fn resolveSourceDir() {
+  if ($helpFlag || $listOnly || $uninstallFlag) { return }
+  if (is-empty($refValue)) {
+    let refEnv = $env.VAELJS_REF
+    if (!is-undefined($refEnv)) { $refValue = $refEnv }
+    if (is-empty($refValue)) { $refValue = "dev" }
+  }
+  if (is-empty($repoValue)) {
+    let repoEnv = $env.VAELJS_REPO
+    if (!is-undefined($repoEnv)) { $repoValue = $repoEnv }
+    if (is-empty($repoValue)) { $repoValue = "https://github.com/vaelworks/vaeljs.git" }
+  }
+  if (is-empty($sourceDirValue)) {
+    let sourceDirEnv = $env.VAELJS_SOURCE_DIR
+    if (!is-undefined($sourceDirEnv)) { $sourceDirValue = $sourceDirEnv }
+  }
+  if (!is-empty($sourceDirValue)) {
+    let foundDir = nearestEditorsDir($sourceDirValue)
+    if (is-empty($foundDir)) {
+      eprintln "error: --source-dir '$sourceDirValue' is not an editors directory (expected nano/vaeljs.nanorc under it or under it/editors)"
+      exit(1)
+    }
+    $srcDir = $foundDir
+    return
+  }
+  let localDir = nearestEditorsDir($srcDir)
+  if (!is-empty($localDir)) {
+    $srcDir = $localDir
+    return
+  }
+  let cwdDir = nearestEditorsDir(".")
+  if (!is-empty($cwdDir)) {
+    $srcDir = $cwdDir
+    return
+  }
+  cloneRemoteSources()
 }
 
 fn usageError(msg: string) {
@@ -1167,6 +1273,39 @@ while ($argIndex < length($argList)) {
     $uninstallFlag = true
   } else if ($arg == "--force") {
     $forceFlag = true
+  } else if ($arg == "--ref") {
+    if ($argIndex + 1 >= length($argList)) {
+      usageError "--ref requires a value"
+    }
+    let refArgVal = $argList[$argIndex + 1]
+    $refValue = $refArgVal
+    $argIndex = $argIndex + 1
+  } else if (startsWith($arg, "--ref=")) {
+    let refArgVal = substr($arg, 6, length($arg) - 6)
+    if (is-empty($refArgVal)) { usageError "--ref requires a value" }
+    $refValue = $refArgVal
+  } else if ($arg == "--repo") {
+    if ($argIndex + 1 >= length($argList)) {
+      usageError "--repo requires a value"
+    }
+    let repoArgVal = $argList[$argIndex + 1]
+    $repoValue = $repoArgVal
+    $argIndex = $argIndex + 1
+  } else if (startsWith($arg, "--repo=")) {
+    let repoArgVal = substr($arg, 7, length($arg) - 7)
+    if (is-empty($repoArgVal)) { usageError "--repo requires a value" }
+    $repoValue = $repoArgVal
+  } else if ($arg == "--source-dir") {
+    if ($argIndex + 1 >= length($argList)) {
+      usageError "--source-dir requires a value"
+    }
+    let sourceDirArgVal = $argList[$argIndex + 1]
+    $sourceDirValue = $sourceDirArgVal
+    $argIndex = $argIndex + 1
+  } else if (startsWith($arg, "--source-dir=")) {
+    let sourceDirArgVal = substr($arg, 13, length($arg) - 13)
+    if (is-empty($sourceDirArgVal)) { usageError "--source-dir requires a value" }
+    $sourceDirValue = $sourceDirArgVal
   } else if ($arg == "--editor") {
     if ($argIndex + 1 >= length($argList)) {
       usageError "--editor requires a value"
@@ -1210,10 +1349,16 @@ if (is-empty($selectedEditors)) {
   usageError "no editor specified (use --editor <name>, a positional <name>, or --editor all)"
 }
 
+resolveSourceDir()
+
 for editorName in $selectedEditors {
   if ($uninstallFlag) {
     uninstallEditor($editorName)
   } else {
     installEditor($editorName)
   }
+}
+
+if (!is-empty($cloneDir)) {
+  rm-all $cloneDir
 }

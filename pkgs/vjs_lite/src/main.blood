@@ -5,9 +5,10 @@ priv const USAGE: str = """
 vjs-lite - VaelJS Lite runtime (Blood / QuickJS-NG)
 
 Usage:
-  vjs-lite [options] <file>
-  vjs-lite run [options] <file>
-  vjs-lite eval [--module] <code>
+  vjs-lite [options] <file> [args...]
+  vjs-lite run [options] <file|-> [args...]
+  vjs-lite [options] - [args...]
+  vjs-lite eval [--module] <code> [args...]
   vjs-lite -e <code>
   vjs-lite test [--filter <pattern>] <file...>
   vjs-lite check <file...>
@@ -45,6 +46,11 @@ Options:
   --module, -m        Evaluate `eval` input as an ES module (enables top-level await)
   -V, --version       Print version information
   -h, --help          Print this help message
+  -                   Read the script source from stdin, e.g.
+                      `curl <url> | vjs-lite - -- --editor all`;
+                      trailing arguments after <file> or `-`
+                      (optionally separated by `--`) are passed to
+                      the script as process.argv[2...]
 """
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -389,6 +395,117 @@ priv fn build_test_runner(filter: Option<str>) -> str {
     }
     out.push_str(" }); export const res = { passed: s.passed, failed: s.failed, skipped: s.skipped, total: s.total, pending: s.pending, unhandled: s.unhandled, unsettled: s.unsettled };")
     out.to_str() ?? ""
+}
+
+/// Builds the `process.argv` vector for a script run:
+/// `[prog, target, ...script_args]`, so `process.argv.slice(2)` in
+/// user code yields exactly the trailing script arguments.
+priv fn build_script_argv(prog: str, target: str, script_args: Vec<str>) -> Vec<str> {
+    let argv = Vec.new<str>()
+    argv.push(prog.clone())
+    argv.push(target.clone())
+    let idx: u64 = 0
+    while idx < script_args.len() {
+        argv.push(script_args.get(idx) ?? "")
+        idx += 1u64
+    }
+    argv
+}
+
+/// Builds the host-side JavaScript snippet that publishes `argv` to the
+/// runtime before any user code runs: it records the argv JSON (a bare
+/// JSON array) in the `VAEL_ARGV_JSON` env overlay so a lazily loaded
+/// `node:process` picks it up, and it mutates an already-loaded
+/// `process.argv` array in place so both the default export and the
+/// named `argv` export observe the trailing script arguments.
+priv fn build_argv_injection(argv: Vec<str>) -> str {
+    let list = std.bytes.Bytes.with_capacity(128)
+    list.push_str("[")
+    let idx: u64 = 0
+    while idx < argv.len() {
+        if idx > 0u64 {
+            list.push_str(",")
+        }
+        list.push_str(vaeljs.swc.js_string_literal(argv.get(idx) ?? ""))
+        idx += 1u64
+    }
+    list.push_str("]")
+    let argv_json = list.to_str() ?? "[]"
+    let out = std.bytes.Bytes.with_capacity(argv_json.len() + 320)
+    out.push_str("(function(){var argv=")
+    out.push_str(argv_json)
+    out.push_str(";try{globalThis.__vael_env_set(\"VAEL_ARGV_JSON\", JSON.stringify(argv));}catch(e){}try{var p=globalThis.process||globalThis[Symbol.for(\"__vael_node_process__\")];if(p&&Array.isArray(p.argv)){p.argv.length=0;for(var i=0;i<argv.length;i++){p.argv.push(argv[i]);}}}catch(e){}})();")
+    out.to_str() ?? ""
+}
+
+/// Publishes the script argv (see `build_argv_injection`) on `rt` before
+/// user code runs. Best-effort: a failed injection eval (for example
+/// under `--deny-all` env rules) leaves the runtime's default argv.
+priv fn inject_script_argv(rt: vaeljs.lite_core.Runtime, argv: Vec<str>) needs { std.sys.Stdio, vaeljs.quickjs.Native } {
+    let _ = rt.eval_script(build_argv_injection(argv), "<argv>") catch {
+        e => {
+            std.sys.Stdio.eprintln("vjs-lite: argv injection failed (script arguments may be unavailable): ${std.text.show(e)}")
+            ""
+        }
+    }
+}
+
+/// Reads the whole of stdin as UTF-8 source text for a `-` script run.
+/// Returns `.None` on an I/O error or when stdin is not valid UTF-8.
+priv fn read_stdin_source() -> Option<str> needs { std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    loop {
+        let nread = std.sys.Stdio.read_in(mut buf) catch {
+            std.sys.IoError { .. } => return .None
+        }
+        if nread == 0u64 {
+            break
+        }
+    }
+    let text = buf.to_str() catch {
+        std.Malformed { .. } => return .None
+    }
+    .Some(text)
+}
+
+/// Runs stdin script `source` on `rt`, mirroring the `eval` path: ES
+/// modules (or `--module`) go through `eval_module` with a `.ts`
+/// filename so erasable TypeScript is stripped, and classic scripts go
+/// through TypeScript stripping plus `eval_script`.
+priv fn run_stdin_source(rt: vaeljs.lite_core.Runtime, source: str, as_module: bool) -> u8 needs { std.sys.Stdio, vaeljs.quickjs.Native } {
+    if as_module || looks_like_esm(source) {
+        let _ = rt.eval_module(source, "<stdin>.ts") catch {
+            e => {
+                let msg = std.text.show(e)
+                if extract_process_exit_code(msg) is .Some(code) {
+                    return code
+                }
+                std.sys.Stdio.eprintln("vjs-lite: $msg")
+                return 1u8
+            }
+        }
+        return read_process_exit_code(rt)
+    }
+    let stripped = vaeljs.swc.strip_typescript("<stdin>.ts", source) catch {
+        vaeljs.swc.StripError { message } => {
+            std.sys.Stdio.eprintln("vjs-lite: $message")
+            return 1u8
+        }
+    }
+    let out = rt.eval_script(stripped, "<stdin>.ts") catch {
+        e => {
+            let msg = std.text.show(e)
+            if extract_process_exit_code(msg) is .Some(code) {
+                return code
+            }
+            std.sys.Stdio.eprintln("vjs-lite: $msg")
+            return 1u8
+        }
+    }
+    if out != "undefined" {
+        write_line(out)
+    }
+    read_process_exit_code(rt)
 }
 
 priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, vaeljs.quickjs.Native, vaeljs.lite_core.HostOps } {
@@ -1160,14 +1277,30 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let local_cjs_root = ""
     let seen_local_cjs_root = false
     let after_dashdash = false
+    let after_target_dashdash = false
     let start_idx: u64 = if is_eval || first == "run" { 1 } else { 0 }
     let target = ""
     let has_target = false
+    let script_args = Vec.new<str>()
 
     let n = raw_args.len()
     let i = start_idx
     while i < n {
         let a = raw_args.get(i) ?? ""
+        if has_target {
+            // Trailing arguments after the script target are script
+            // arguments (process.argv[2...]), never runtime flags. A
+            // single `--` separator immediately after the target is
+            // consumed so `vjs-lite - -- --editor all` and
+            // `vjs-lite script.js -- --editor all` forward `--editor all`.
+            if a == "--" && !after_target_dashdash {
+                after_target_dashdash = true
+            } else {
+                script_args.push(a.clone())
+            }
+            i += 1
+            continue
+        }
         if after_dashdash {
             if !has_target {
                 target = a
@@ -1322,6 +1455,9 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     }
     defer rt.close()
 
+    let is_stdin = !is_eval && target == "-"
+    inject_script_argv(rt, build_script_argv("vjs-lite", target, script_args))
+
     if is_eval {
         if as_module || looks_like_esm(target) {
             let ns = rt.eval_module(target, "<eval>") catch {
@@ -1353,6 +1489,15 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             write_line(out)
         }
         return read_process_exit_code(rt)
+    }
+
+    if is_stdin {
+        let source_opt = read_stdin_source()
+        let .Some(source) = source_opt else {
+            std.sys.Stdio.eprintln("vjs-lite: stdin script is not valid UTF-8")
+            return 1u8
+        }
+        return run_stdin_source(rt, source, as_module)
     }
 
     if allow_remote && !offline && !is_eval {

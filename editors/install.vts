@@ -47,6 +47,13 @@ Options:
   --uninstall       remove installed files/dirs and managed config blocks
   --force           overwrite existing non-managed files/dirs if needed
                     (also passed to \`code --install-extension\`)
+  --ref <git-ref>   git ref (branch/tag) to clone when piped remotely
+                    (env VAELJS_REF, default dev)
+  --repo <url>        git repository to clone (env VAELJS_REPO,
+                    default https://github.com/vaelworks/vaeljs.git)
+  --source-dir <dir>  use local editor sources from <dir> instead of
+                    cloning (env VAELJS_SOURCE_DIR; <dir> may be an
+                    editors/ directory or a repository root)
   --help, -h        show this help and exit
 
 Examples:
@@ -57,6 +64,7 @@ Examples:
   vjs --allow-all ./editors/install.vts --list
   vjs --allow-all ./editors/install.vts --dry-run --editor all
   vjs --allow-all ./editors/install.vts --uninstall --editor nano
+  curl -fsSL https://raw.githubusercontent.com/vaelworks/vaeljs/dev/editors/install.vts | vjs --allow-all - -- --editor all
 
 With \`vjs\` pass --allow-all (e.g. \`vjs --allow-all ./editors/install.vts ...\`);
 with \`vjs-lite\` no --allow-all is needed (\`vjs-lite ./editors/install.vts ...\`).
@@ -78,11 +86,12 @@ const IS_WINDOWS: boolean =
   os.platform() === "win32" || envGet("OS") === "Windows_NT";
 const IS_MACOS: boolean = !IS_WINDOWS && os.platform() === "darwin";
 
-// Source directory: resolved relative to this script, never the CWD.
+// Source directory: resolved relative to this script, never the CWD
+// (except for the stdin/remote fallbacks in resolveSourceDir()).
 // NOTE: import.meta.dirname/filename are undefined on vjs-lite, while
 // import.meta.url is a file:// string, so derive the dir from the URL
 // (falling back to argv[1]).
-const SRC_DIR: string = resolveSrcDir();
+let SRC_DIR: string = resolveSrcDir();
 
 function resolveSrcDir(): string {
   try {
@@ -94,11 +103,14 @@ function resolveSrcDir(): string {
     // fall through to argv[1]
   }
   const argv = procArgv();
-  if (argv[1]) {
+  // `-` means the script arrived on stdin (`curl ... | vjs -`): there
+  // is no script directory, so fall through to the cwd/local-checkout
+  // and remote-clone resolution in resolveSourceDir().
+  if (argv[1] && argv[1] !== "-") {
     return path.dirname(path.resolve(argv[1]));
   }
   const envArgv = argvFromEnv();
-  if (envArgv !== null && envArgv.length >= 2) {
+  if (envArgv !== null && envArgv.length >= 2 && envArgv[1] !== "-") {
     return path.dirname(path.resolve(envArgv[1]));
   }
   return process.cwd();
@@ -154,6 +166,11 @@ function scriptArgs(): string[] {
   return [];
 }
 
+let refValue: string = envGet("VAELJS_REF") || "dev";
+let repoValue: string =
+  envGet("VAELJS_REPO") || "https://github.com/vaelworks/vaeljs.git";
+let sourceDirValue: string = envGet("VAELJS_SOURCE_DIR") || "";
+let cloneDirValue = "";
 let dryRun = false;
 let uninstall = false;
 let force = false;
@@ -193,6 +210,124 @@ function resolvePaths(): void {
     );
     process.exit(2);
   }
+}
+
+function isEditorsDir(dir: string): boolean {
+  try {
+    return fs.existsSync(path.join(dir, "nano", "vaeljs.nanorc"));
+  } catch {
+    return false;
+  }
+}
+
+function nearestEditorsDir(dir: string): string | null {
+  if (isEditorsDir(dir)) {
+    return dir;
+  }
+  const nested = path.join(dir, "editors");
+  if (isEditorsDir(nested)) {
+    return nested;
+  }
+  return null;
+}
+
+// Clone $VAELJS_REPO at $VAELJS_REF into a temp directory (removed on
+// process exit) and init only the submodules for the selected editors.
+function cloneRemoteSources(): void {
+  if (!hasCmd("git")) {
+    fatal("git is required to install from a remote script (or pass --source-dir <dir>)");
+  }
+  let tmpRoot = "";
+  try {
+    tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "vaeljs-editors-"));
+  } catch {
+    fatal("failed to create a temporary directory for the remote clone");
+  }
+  cloneDirValue = tmpRoot;
+  try {
+    process.on("exit", cleanupCloneDir);
+  } catch {
+    // best-effort cleanup registration only
+  }
+  const repoDir = path.join(tmpRoot, "repo");
+  console.log(`cloning ${repoValue} at ${refValue} ...`);
+  if (
+    runCommand("git", [
+      "clone",
+      "--depth",
+      "1",
+      "--branch",
+      refValue,
+      repoValue,
+      repoDir,
+    ]) !== 0
+  ) {
+    fatal(`failed to clone ${repoValue} at ${refValue}`);
+  }
+  const submoduleEditors = ["fresh", "neovim", "visual-studio", "vscode", "zed"];
+  for (const name of selected) {
+    if (submoduleEditors.includes(name)) {
+      if (
+        runCommand("git", [
+          "-C",
+          repoDir,
+          "submodule",
+          "update",
+          "--init",
+          "--depth",
+          "1",
+          `editors/${name}`,
+        ]) !== 0
+      ) {
+        fatal(`failed to init submodule editors/${name}`);
+      }
+    }
+  }
+  SRC_DIR = path.join(repoDir, "editors");
+  if (!isEditorsDir(SRC_DIR)) {
+    fatal(`cloned repository does not contain editors/nano/vaeljs.nanorc: ${SRC_DIR}`);
+  }
+}
+
+// Remove the remote-clone temp directory, if any. Registered on
+// process exit and also called explicitly at the end of a successful
+// run (some runtimes do not fire exit handlers on fall-through).
+function cleanupCloneDir(): void {
+  if (cloneDirValue) {
+    try {
+      fs.rmSync(cloneDirValue, { recursive: true, force: true });
+    } catch {
+      // already gone
+    }
+    cloneDirValue = "";
+  }
+}
+
+// Resolve SRC_DIR for an install run. --source-dir/VAELJS_SOURCE_DIR
+// wins; otherwise a local checkout next to this script (or in the
+// current directory, for piped runs) is used directly with zero
+// network. When piped remotely with no local sources, clone remotely.
+// --help/--list/--uninstall never clone: uninstall needs no sources.
+function resolveSourceDir(): void {
+  if (help || listOnly || uninstall) {
+    return;
+  }
+  if (sourceDirValue) {
+    const found = nearestEditorsDir(path.resolve(sourceDirValue));
+    if (found === null) {
+      fatal(
+        `--source-dir '${sourceDirValue}' is not an editors directory (expected nano/vaeljs.nanorc under it or under it/editors)`,
+      );
+    }
+    SRC_DIR = found;
+    return;
+  }
+  const local = nearestEditorsDir(SRC_DIR) || nearestEditorsDir(process.cwd());
+  if (local !== null) {
+    SRC_DIR = local;
+    return;
+  }
+  cloneRemoteSources();
 }
 
 function usageError(message: string): never {
@@ -1278,6 +1413,45 @@ function parseArgs(argv: string[]): void {
     } else if (arg === "--force") {
       force = true;
       i += 1;
+    } else if (arg === "--ref") {
+      if (i + 1 >= argv.length) {
+        usageError("--ref requires a value");
+      }
+      refValue = argv[i + 1];
+      i += 2;
+    } else if (arg.startsWith("--ref=")) {
+      const refValueArg = arg.slice("--ref=".length);
+      if (refValueArg === "") {
+        usageError("--ref requires a value");
+      }
+      refValue = refValueArg;
+      i += 1;
+    } else if (arg === "--repo") {
+      if (i + 1 >= argv.length) {
+        usageError("--repo requires a value");
+      }
+      repoValue = argv[i + 1];
+      i += 2;
+    } else if (arg.startsWith("--repo=")) {
+      const repoValueArg = arg.slice("--repo=".length);
+      if (repoValueArg === "") {
+        usageError("--repo requires a value");
+      }
+      repoValue = repoValueArg;
+      i += 1;
+    } else if (arg === "--source-dir") {
+      if (i + 1 >= argv.length) {
+        usageError("--source-dir requires a value");
+      }
+      sourceDirValue = argv[i + 1];
+      i += 2;
+    } else if (arg.startsWith("--source-dir=")) {
+      const sourceDirArg = arg.slice("--source-dir=".length);
+      if (sourceDirArg === "") {
+        usageError("--source-dir requires a value");
+      }
+      sourceDirValue = sourceDirArg;
+      i += 1;
     } else if (arg === "--editor") {
       if (i + 1 >= argv.length) {
         usageError("--editor requires a value");
@@ -1351,6 +1525,8 @@ if (selected.length === 0) {
   );
 }
 
+resolveSourceDir();
+
 for (const editorName of selected) {
   if (uninstall) {
     uninstallEditor(editorName);
@@ -1358,3 +1534,5 @@ for (const editorName of selected) {
     installEditor(editorName);
   }
 }
+
+cleanupCloneDir();
