@@ -28,6 +28,52 @@ All integrations target the same file types: `.vts` and `.vjs` scripts
 | Emacs | [`editors/emacs`](emacs) | In-repo `vaeljs-mode.el` major modes (`vaeljs-ts-mode`/`vaeljs-mode`) with Eglot + lsp-mode registration for `vjs lsp` — see [`editors/emacs/README.md`](emacs/README.md) |
 | bat / delta | [`editors/bat`](bat) | In-repo `VaelJS.sublime-syntax` for bat and git-delta (highlighting only) — see [`editors/bat/README.md`](bat/README.md) |
 
+## Mixed Node/Deno + VaelJS repos (per-path LSP fallback)
+
+In a mixed repository, configure the VaelJS LSP as the server for both
+VaelJS and ordinary TypeScript/JavaScript files. The built-in server keeps
+`.vts`, `.vjs`, and `vael*.jsonc` files; `.ts`/`.js` paths can route to an
+external server:
+
+```sh
+vjs lsp --fallback-ts
+```
+
+`--fallback-ts` auto-detects `vtsls`, `typescript-language-server`, or
+`tsc --lsp --stdio` on `PATH`. Or choose the process explicitly with
+`vjs lsp --fallback <cmd> [--fallback-arg <arg>...]`, for example
+`vjs lsp --fallback vtsls --fallback-arg --stdio`. The verbatim form
+`vjs lsp -- <cmd> [args...]` also sets the fallback command.
+
+Routing for TypeScript/JavaScript paths is ordered: `disablePaths` wins,
+then `enablePaths` (when non-empty), then an ancestor `vael.jsonc` or
+`vaeljs.jsonc` selects VaelJS; other paths use the fallback. `.vts`,
+`.vjs`, and VaelJS manifest files always stay with VaelJS. With no
+fallback configured, bare `vjs lsp` keeps its backwards-compatible
+standalone `.ts`/`.js` behavior.
+
+Workspace manifests may safely select paths but cannot select a fallback:
+their `lsp` section honors only `enablePaths` and `disablePaths`. Configure
+the fallback on the CLI or through the editor's LSP `initializationOptions`.
+For example, in `vael.jsonc`:
+
+```jsonc
+{
+  "lsp": {
+    "enablePaths": ["src/vael"],
+    "disablePaths": ["src/legacy"]
+  }
+}
+```
+
+Zed, Helix, TTT, OpenIDEA, Fresh, Emacs, and Neovim can all use this
+per-path routing; set the VaelJS server command to `vjs` with these args
+(using each editor's equivalent command/args fields):
+
+```json
+["lsp", "--fallback-ts"]
+```
+
 ## Remote install (no local clone required)
 
 No local checkout needed: pipe the installer script straight from
