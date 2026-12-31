@@ -264,7 +264,7 @@ function cloneRemoteSources(): void {
   ) {
     fatal(`failed to clone ${repoValue} at ${refValue}`);
   }
-  const submoduleEditors = ["fresh", "helix", "neovim", "visual-studio", "vscode", "zed"];
+  const submoduleEditors = ["fresh", "helix", "neovim", "ttt", "visual-studio", "vscode", "zed"];
   for (const name of selected) {
     if (submoduleEditors.includes(name)) {
       if (
@@ -437,7 +437,7 @@ function editorTargetPath(name: string): string {
     case "openidea":
       return path.join(CONFIG_DIR, "openidea", "vaeljs");
     case "ttt":
-      return path.join(CONFIG_DIR, "ttt", "grammars", "vaeljs.tmLanguage.json");
+      return path.join(CONFIG_DIR, "ttt", "plugins", "ttt-vaeljs");
     case "vi":
       return path.join(HOME_DIR, ".exrc");
     case "vim":
@@ -1140,7 +1140,8 @@ function uninstallNeovim(): void {
 function installOpenidea(): void {
   const target = path.join(CONFIG_DIR, "openidea", "vaeljs");
   checkManagedDir(target);
-  copyFile(path.join(SRC_DIR, "openidea", "vaeljs.json"), path.join(target, "vaeljs.json"), true);
+  copyFile(path.join(SRC_DIR, "openidea", "vaeljs.toml"), path.join(target, "vaeljs.toml"), true);
+  copyFile(path.join(SRC_DIR, "openidea", "vaeljs-js.toml"), path.join(target, "vaeljs-js.toml"), true);
   copyFile(
     path.join(SRC_DIR, "openidea", "syntaxes", "vaeljs.tmLanguage.json"),
     path.join(target, "syntaxes", "vaeljs.tmLanguage.json"),
@@ -1154,6 +1155,18 @@ function uninstallOpenidea(): void {
 }
 
 function installTtt(): void {
+  const target = path.join(CONFIG_DIR, "ttt", "plugins", "ttt-vaeljs");
+  checkManagedDir(target);
+  copyFile(path.join(SRC_DIR, "ttt", "plugin.ttt.json"), path.join(target, "plugin.ttt.json"), true);
+  copyFile(path.join(SRC_DIR, "ttt", "init.lua"), path.join(target, "init.lua"), true);
+  copyFile(
+    path.join(SRC_DIR, "ttt", "vaeljs.tmLanguage.json"),
+    path.join(target, "vaeljs.tmLanguage.json"),
+    true,
+  );
+  writeMarker(target);
+  // Keep the grammar available even before the plugin is approved: the
+  // plugin copies the identical file here itself on approval.
   copyFile(
     path.join(SRC_DIR, "ttt", "vaeljs.tmLanguage.json"),
     path.join(CONFIG_DIR, "ttt", "grammars", "vaeljs.tmLanguage.json"),
@@ -1161,6 +1174,7 @@ function installTtt(): void {
 }
 
 function uninstallTtt(): void {
+  removeManagedDir("ttt", path.join(CONFIG_DIR, "ttt", "plugins", "ttt-vaeljs"));
   removeFileTarget(path.join(CONFIG_DIR, "ttt", "grammars", "vaeljs.tmLanguage.json"));
 }
 

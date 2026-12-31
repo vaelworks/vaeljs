@@ -16,3 +16,7 @@
 [submodule "editors/helix"]
 	path = editors/helix
 	url = https://github.com/vaelworks/helix-vaeljs.git
+[submodule "editors/ttt"]
+	path = editors/ttt
+	url = https://github.com/vaelworks/ttt-vaeljs.git
+	branch = dev

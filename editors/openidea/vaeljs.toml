@@ -1,0 +1,14 @@
+id = "vaeljs"
+name = "VaelJS"
+extensions = ["vts"]
+line-comment = "//"
+block-comment = ["/*", "*/"]
+indent = { tab-size = 2, insert-spaces = true }
+tree-sitter = "typescript"
+
+[[language-servers]]
+name = "vaeljs-lsp"
+command = "vjs"
+args = ["lsp"]
+root-markers = ["vael.jsonc", "vael.json", "vael.lock"]
+install-hint = "https://vaeljs.com/getting-started/installation/"

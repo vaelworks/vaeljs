@@ -4,11 +4,22 @@ Syntax highlighting and LSP support for VaelJS (`.vts`, `.vjs`) in [OpenIDEA](ht
 
 ## Contents
 
-- `vaeljs.json` — reference configuration wiring up:
-  - file associations: `*.vts` → `vaeljs` (TypeScript grammar), `*.vjs` → `vaeljs-js` (JavaScript grammar), `vael.jsonc`/`vael.json` → `jsonc`, and `vjs`/`vjs-lite` shebang detection (`firstLineMatch: "^#!.*\\bvjs(?:-lite)?\\b"`);
-  - one language server, `vaeljs-lsp`: `command: "vjs"`, `args: ["lsp"]`, for `*.vts`, `*.vjs`, `vael.jsonc`, and `vael.json`;
-  - the reused TextMate grammar registration (`scopeName: "source.vts"`, `fileTypes: ["vts", "vjs"]`).
-- `syntaxes/vaeljs.tmLanguage.json` — the TextMate grammar, reused verbatim from [`editors/ttt/vaeljs.tmLanguage.json`](../ttt/vaeljs.tmLanguage.json): `vael:*` and `node:*` module specifiers, the `Vael` global, TypeScript/JavaScript keywords, types, strings and template literals (with `${...}` interpolation), comments, numbers, functions, and operators, including `source.ts` for the remaining TypeScript constructs.
+Upstream OpenIDEA defines languages with `languages/*.toml` files (see
+[`l0ng-ai/openidea/languages/`](https://github.com/l0ng-ai/openidea/tree/main/languages),
+e.g. `typescript.toml` / `javascript.toml`). This directory follows that
+upstream schema:
+
+- `vaeljs.toml` — upstream-schema language definition: `id = "vaeljs"`,
+  `name = "VaelJS"`, `extensions = ["vts"]`, `line-comment = "//"`,
+  `block-comment = ["/*", "*/"]`, `indent = { tab-size = 2, insert-spaces = true }`,
+  `tree-sitter = "typescript"`, and one `[[language-servers]]` entry
+  (`name = "vaeljs-lsp"`, `command = "vjs"`, `args = ["lsp"]`,
+  `root-markers = ["vael.jsonc", "vael.json", "vael.lock"]`,
+  `install-hint = "https://vaeljs.com/getting-started/installation/"`).
+- `vaeljs-js.toml` — same shape for VaelJS JavaScript files:
+  `id = "vaeljs-js"`, `name = "VaelJS JavaScript"`, `extensions = ["vjs"]`,
+  `tree-sitter = "javascript"`, and the same `vaeljs-lsp` server entry.
+- `syntaxes/vaeljs.tmLanguage.json` — the TextMate grammar (`scopeName: "source.vts"`, `fileTypes: ["vts", "vjs"]`), reused verbatim from [`editors/ttt/vaeljs.tmLanguage.json`](../ttt/vaeljs.tmLanguage.json) in the [`vaelworks/ttt-vaeljs`](https://github.com/vaelworks/ttt-vaeljs) submodule: `vael:*` and `node:*` module specifiers, the `Vael` global, TypeScript/JavaScript keywords, types, strings and template literals (with `${...}` interpolation), comments, numbers, functions, and operators, including `source.ts` for the remaining TypeScript constructs.
 
 ## Prerequisites
 
@@ -20,22 +31,20 @@ vjs lsp --help
 
 ## Setup
 
-OpenIDEA is a young IDE; its settings surface is evolving. Apply the three parts of `vaeljs.json` in whichever settings screen your build exposes — nothing here depends on a VAELJS-specific plugin, only on OpenIDEA's built-in file-association, LSP, and TextMate support:
+Copy/symlink this directory's language files (and `syntaxes/`) into
+OpenIDEA's user language directory — `~/.config/openidea/` on Linux; check
+OpenIDEA's own docs for your platform — or transcribe the two TOML files
+into its languages configuration:
 
-1. **File associations.** In OpenIDEA's file-types / associations settings (or user config directory — `~/.config/openidea/` on Linux; check OpenIDEA's own README for your platform), register:
-   - `*.vts` → TypeScript (`vaeljs`)
-   - `*.vjs` → JavaScript (`vaeljs-js`)
-   - `vael.jsonc`, `vael.json` → JSONC (`jsonc`)
-   - shebang `#!…vjs` / `vjs-lite` → `vaeljs` (first-line match above), so extensionless scripts get highlighting too.
-
-   If your build accepts a config file verbatim, copy this directory's `vaeljs.json` into the OpenIDEA user-config directory and restart; otherwise transcribe the `fileAssociations` array by hand.
-
-2. **TextMate grammar.** Point OpenIDEA's TextMate grammar loader at `syntaxes/vaeljs.tmLanguage.json` from this directory (absolute path, or copy `syntaxes/` next to your imported `vaeljs.json`), scoped to `source.vts` for file types `vts` and `vjs`.
-
-3. **Language server.** In OpenIDEA's LSP settings add a server:
-   - **id:** `vaeljs-lsp`
-   - **command:** `vjs`
-   - **args:** `lsp`
-   - **file patterns:** `*.vts`, `*.vjs`, `vael.jsonc`, `vael.json`
+1. `vaeljs.toml` registers `*.vts` as `vaeljs` (TypeScript tree-sitter
+   grammar, `//` line comments, `/* … */` block comments, 2-space indent).
+2. `vaeljs-js.toml` registers `*.vjs` as `vaeljs-js` (JavaScript tree-sitter
+   grammar, same comment/indent settings).
+3. Each file's `[[language-servers]]` entry starts `vjs lsp` (server name
+   `vaeljs-lsp`) in projects rooted at `vael.jsonc` / `vael.json` /
+   `vael.lock`.
+4. Point OpenIDEA's TextMate grammar loader at
+   `syntaxes/vaeljs.tmLanguage.json`, scoped to `source.vts` for file types
+   `vts` and `vjs`.
 
 Restart OpenIDEA and open a `.vts` file to verify: the VaelJS grammar should highlight `vael:*`/`node:*` specifiers, and `vjs lsp` should provide diagnostics, completion, hover, and document symbols.

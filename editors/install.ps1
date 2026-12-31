@@ -332,7 +332,7 @@ function Resolve-SourceDir {
         exit 1
     }
     foreach ($cloneEditorName in $Script:EditorsSelected) {
-        if (@('neovim', 'zed', 'fresh', 'vscode', 'visual-studio', 'helix') -contains $cloneEditorName) {
+        if (@('neovim', 'zed', 'fresh', 'vscode', 'visual-studio', 'helix', 'ttt') -contains $cloneEditorName) {
             & git -C $repoDir submodule update --init --depth 1 "editors/$cloneEditorName"
             if ($LASTEXITCODE -ne 0) {
                 Write-ErrorLine "error: failed to init submodule editors/$cloneEditorName"
@@ -414,7 +414,7 @@ function Get-EditorTargetPath {
             return (Join-PathParts $Script:ConfigDir @('openidea', 'vaeljs'))
         }
         'ttt' {
-            return (Join-PathParts $Script:ConfigDir @('ttt', 'grammars', 'vaeljs.tmLanguage.json'))
+            return (Join-PathParts $Script:ConfigDir @('ttt', 'plugins', 'ttt-vaeljs'))
         }
         'vi' {
             return (Join-PathParts $Script:HomeDir @('.exrc'))
@@ -1108,7 +1108,8 @@ function Uninstall-Neovim {
 function Install-OpenIdea {
     $target = Join-PathParts $Script:ConfigDir @('openidea', 'vaeljs')
     Assert-ManagedDir $target
-    Copy-FileItem (Join-PathParts $Script:SrcDir @('openidea', 'vaeljs.json')) (Join-PathParts $target @('vaeljs.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('openidea', 'vaeljs.toml')) (Join-PathParts $target @('vaeljs.toml')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('openidea', 'vaeljs-js.toml')) (Join-PathParts $target @('vaeljs-js.toml')) -Managed
     Copy-FileItem (Join-PathParts $Script:SrcDir @('openidea', 'syntaxes', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('syntaxes', 'vaeljs.tmLanguage.json')) -Managed
     Write-Marker $target
 }
@@ -1117,10 +1118,19 @@ function Uninstall-OpenIdea {
 }
 
 function Install-Ttt {
+    $target = Join-PathParts $Script:ConfigDir @('ttt', 'plugins', 'ttt-vaeljs')
+    Assert-ManagedDir $target
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('ttt', 'plugin.ttt.json')) (Join-PathParts $target @('plugin.ttt.json')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('ttt', 'init.lua')) (Join-PathParts $target @('init.lua')) -Managed
+    Copy-FileItem (Join-PathParts $Script:SrcDir @('ttt', 'vaeljs.tmLanguage.json')) (Join-PathParts $target @('vaeljs.tmLanguage.json')) -Managed
+    Write-Marker $target
+    # Keep the grammar available even before the plugin is approved: the
+    # plugin copies the identical file here itself on approval.
     $dest = Join-PathParts $Script:ConfigDir @('ttt', 'grammars', 'vaeljs.tmLanguage.json')
     Copy-FileItem (Join-PathParts $Script:SrcDir @('ttt', 'vaeljs.tmLanguage.json')) $dest
 }
 function Uninstall-Ttt {
+    Remove-ManagedDir 'ttt' (Join-PathParts $Script:ConfigDir @('ttt', 'plugins', 'ttt-vaeljs'))
     $dest = Join-PathParts $Script:ConfigDir @('ttt', 'grammars', 'vaeljs.tmLanguage.json')
     Remove-FileTarget $dest
 }

@@ -171,7 +171,7 @@ fn cloneRemoteSources() {
     exit(1)
   }
   for name in $selectedEditors {
-    if ($name == "neovim" || $name == "zed" || $name == "fresh" || $name == "vscode" || $name == "visual-studio" || $name == "helix") {
+    if ($name == "neovim" || $name == "zed" || $name == "fresh" || $name == "vscode" || $name == "visual-studio" || $name == "helix" || $name == "ttt") {
       let subPath = "editors/" + $name
       try {
         git -C $repoCloneDir submodule update --init --depth 1 $subPath
@@ -511,7 +511,7 @@ fn editorTargetPath(name: string) string {
     return $p
   }
   if ($name == "ttt") {
-    let p = join-path $configDir "ttt" "grammars" "vaeljs.tmLanguage.json"
+    let p = join-path $configDir "ttt" "plugins" "ttt-vaeljs"
     return $p
   }
   if ($name == "vi") {
@@ -1042,9 +1042,12 @@ fn uninstallNeovim() {
 fn installOpenidea() {
   let target = join-path $configDir "openidea" "vaeljs"
   checkManagedDir($target)
-  let srcJson = join-path $srcDir "openidea" "vaeljs.json"
-  let destJson = join-path $target "vaeljs.json"
-  copyFile($srcJson, $destJson, true)
+  let srcToml = join-path $srcDir "openidea" "vaeljs.toml"
+  let destToml = join-path $target "vaeljs.toml"
+  copyFile($srcToml, $destToml, true)
+  let srcJsToml = join-path $srcDir "openidea" "vaeljs-js.toml"
+  let destJsToml = join-path $target "vaeljs-js.toml"
+  copyFile($srcJsToml, $destJsToml, true)
   let srcSyntax = join-path $srcDir "openidea" "syntaxes" "vaeljs.tmLanguage.json"
   let destSyntax = join-path $target "syntaxes" "vaeljs.tmLanguage.json"
   copyFile($srcSyntax, $destSyntax, true)
@@ -1057,12 +1060,28 @@ fn uninstallOpenidea() {
 }
 
 fn installTtt() {
+  let target = join-path $configDir "ttt" "plugins" "ttt-vaeljs"
+  checkManagedDir($target)
+  let srcManifest = join-path $srcDir "ttt" "plugin.ttt.json"
+  let destManifest = join-path $target "plugin.ttt.json"
+  copyFile($srcManifest, $destManifest, true)
+  let srcInit = join-path $srcDir "ttt" "init.lua"
+  let destInit = join-path $target "init.lua"
+  copyFile($srcInit, $destInit, true)
+  let srcPluginGrammar = join-path $srcDir "ttt" "vaeljs.tmLanguage.json"
+  let destPluginGrammar = join-path $target "vaeljs.tmLanguage.json"
+  copyFile($srcPluginGrammar, $destPluginGrammar, true)
+  writeMarker($target)
+  # Keep the grammar available even before the plugin is approved: the
+  # plugin copies the identical file here itself on approval.
   let src = join-path $srcDir "ttt" "vaeljs.tmLanguage.json"
   let dest = join-path $configDir "ttt" "grammars" "vaeljs.tmLanguage.json"
   copyFile($src, $dest, false)
 }
 
 fn uninstallTtt() {
+  let target = join-path $configDir "ttt" "plugins" "ttt-vaeljs"
+  removeManagedDir("ttt", $target)
   let dest = join-path $configDir "ttt" "grammars" "vaeljs.tmLanguage.json"
   removeFileTarget($dest)
 }

@@ -191,7 +191,7 @@ resolve_source_dir() {
   fi
   for editor_name in $EDITORS_SELECTED; do
     case "$editor_name" in
-      neovim|zed|fresh|vscode|visual-studio|helix)
+      neovim|zed|fresh|vscode|visual-studio|helix|ttt)
         if ! git -C "$repo_dir" submodule update --init --depth 1 "editors/$editor_name"; then
           printf '%s\n' "error: failed to init submodule editors/$editor_name" >&2
           exit 1
@@ -314,7 +314,7 @@ editor_target_path() {
     nano) printf '%s (syntax: %s)\n' "$HOME_DIR/.nanorc" "$HOME_DIR/.nano/vaeljs.nanorc" ;;
     neovim) neovim_target ;;
     openidea) printf '%s\n' "$CONFIG_DIR/openidea/vaeljs" ;;
-    ttt) printf '%s\n' "$CONFIG_DIR/ttt/grammars/vaeljs.tmLanguage.json" ;;
+    ttt) printf '%s\n' "$CONFIG_DIR/ttt/plugins/ttt-vaeljs" ;;
     vi) printf '%s\n' "$HOME_DIR/.exrc" ;;
     vim) vim_target ;;
     visual-studio) visual_studio_target ;;
@@ -823,7 +823,8 @@ uninstall_neovim() {
 install_openidea() {
   target="$CONFIG_DIR/openidea/vaeljs"
   check_managed_dir "$target"
-  copy_file "$SRC_DIR/openidea/vaeljs.json" "$target/vaeljs.json" managed
+  copy_file "$SRC_DIR/openidea/vaeljs.toml" "$target/vaeljs.toml" managed
+  copy_file "$SRC_DIR/openidea/vaeljs-js.toml" "$target/vaeljs-js.toml" managed
   copy_file "$SRC_DIR/openidea/syntaxes/vaeljs.tmLanguage.json" "$target/syntaxes/vaeljs.tmLanguage.json" managed
   write_marker "$target"
 }
@@ -832,9 +833,18 @@ uninstall_openidea() {
 }
 
 install_ttt() {
+  target="$CONFIG_DIR/ttt/plugins/ttt-vaeljs"
+  check_managed_dir "$target"
+  copy_file "$SRC_DIR/ttt/plugin.ttt.json" "$target/plugin.ttt.json" managed
+  copy_file "$SRC_DIR/ttt/init.lua" "$target/init.lua" managed
+  copy_file "$SRC_DIR/ttt/vaeljs.tmLanguage.json" "$target/vaeljs.tmLanguage.json" managed
+  write_marker "$target"
+  # Keep the grammar available even before the plugin is approved: the
+  # plugin copies the identical file here itself on approval.
   copy_file "$SRC_DIR/ttt/vaeljs.tmLanguage.json" "$CONFIG_DIR/ttt/grammars/vaeljs.tmLanguage.json"
 }
 uninstall_ttt() {
+  remove_managed_dir ttt "$CONFIG_DIR/ttt/plugins/ttt-vaeljs"
   remove_file_target "$CONFIG_DIR/ttt/grammars/vaeljs.tmLanguage.json"
 }
 
