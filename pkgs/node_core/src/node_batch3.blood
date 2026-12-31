@@ -1706,19 +1706,37 @@ export class ClientRequest extends OutgoingMessage {
       const headersDistinct = Object.create(null);
       const rawHeaders = [];
       const srcHeaders = result.headers && typeof result.headers === "object" ? result.headers : {};
-      const hkeys = _objKeys(srcHeaders);
-      for (let hi = 0; hi < hkeys.length; hi++) {
-        const rawName = hkeys[hi];
+      // Prefer explicit headerPairs (one entry per repeated header, e.g.
+      // set-cookie); otherwise expand array values from the headers
+      // object. Repeated names are never comma-collapsed into one entry.
+      const srcPairs = [];
+      if (Array.isArray(result.headerPairs) && result.headerPairs.length > 0) {
+        for (let pi2 = 0; pi2 < result.headerPairs.length; pi2++) {
+          const pair = result.headerPairs[pi2];
+          if (pair && pair.length >= 2) srcPairs.push([String(pair[0]), String(pair[1])]);
+        }
+      } else {
+        const hkeys = _objKeys(srcHeaders);
+        for (let hi = 0; hi < hkeys.length; hi++) {
+          const rawName2 = hkeys[hi];
+          const rawVal2 = srcHeaders[rawName2];
+          if (Array.isArray(rawVal2)) {
+            for (let vi2 = 0; vi2 < rawVal2.length; vi2++) srcPairs.push([rawName2, String(rawVal2[vi2])]);
+          } else {
+            srcPairs.push([rawName2, String(rawVal2)]);
+          }
+        }
+      }
+      for (let hi = 0; hi < srcPairs.length; hi++) {
+        const rawName = srcPairs[hi][0];
         if (_lower(rawName) === "transfer-encoding") continue;
-        const rawVal = srcHeaders[rawName];
+        const strVal = srcPairs[hi][1];
         const lowerName = _lower(rawName);
-        const strVal = Array.isArray(rawVal) ? _arrJoin.call(rawVal, ", ") : String(rawVal);
         _arrPush.call(rawHeaders, rawName, strVal);
         if (!headersDistinct[lowerName]) headersDistinct[lowerName] = [];
         _arrPush.call(headersDistinct[lowerName], strVal);
         if (lowerName === "set-cookie") {
-          if (Array.isArray(rawVal)) headers[lowerName] = rawVal.slice();
-          else if (!headers[lowerName]) headers[lowerName] = [strVal];
+          if (!headers[lowerName]) headers[lowerName] = [strVal];
           else _arrPush.call(headers[lowerName], strVal);
         } else if (headers[lowerName] !== undefined) {
           headers[lowerName] = headers[lowerName] + ", " + strVal;

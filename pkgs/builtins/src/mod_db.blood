@@ -1319,12 +1319,35 @@ function __parsePragmaAssign(stmt) {
   }
   if (i >= n || s.charCodeAt(i) !== 61) return null;
   i += 1;
-  let value = s.slice(i).trim();
-  if (value.length > 0 && value.charCodeAt(value.length - 1) === 59) value = value.slice(0, value.length - 1).trim();
-  if (value.length >= 2) {
-    const q = value.charCodeAt(0);
-    if ((q === 39 || q === 34) && value.charCodeAt(value.length - 1) === q) {
-      value = value.slice(1, value.length - 1);
+  // Preserve the raw value token exactly (including any outer quotes,
+  // so `PRAGMA encoding = 'UTF-8'` replays as valid SQL); trailing
+  // `--` / `/* */` comments and a terminating `;` are not part of it.
+  skipTrivia();
+  let value = "";
+  if (i < n) {
+    const qc = s.charCodeAt(i);
+    if (qc === 39 || qc === 34) {
+      const startQ = i;
+      i += 1;
+      while (i < n) {
+        if (s.charCodeAt(i) === qc) {
+          if (i + 1 < n && s.charCodeAt(i + 1) === qc) { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      value = s.slice(startQ, i);
+    } else {
+      const startV = i;
+      while (i < n) {
+        const c = s.charCodeAt(i);
+        if (isWsAt(i) || c === 59) break;
+        if (c === 45 && i + 1 < n && s.charCodeAt(i + 1) === 45) break;
+        if (c === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) break;
+        i += 1;
+      }
+      value = s.slice(startV, i);
     }
   }
   return { name: name.toLowerCase(), value: value };
@@ -3539,7 +3562,7 @@ function __execSql(conn, sql) {
       try { if (conn.__vaelHasRowidFunc !== true && __stmtHasRowidFunc(stmt)) conn.__vaelHasRowidFunc = true; } catch (ignoredRowid) {}
       __noteStmtEffects(conn, stmt);
     }
-    try { __recordPragmaSetup(conn, stmt); } catch (ignoredPragma) {}
+    try { if (!__isMemoryPath(conn.path)) __recordPragmaSetup(conn, stmt); } catch (ignoredPragma) {}
     affected += result;
   }
   return affected;
@@ -3569,7 +3592,7 @@ function __querySql(conn, sql) {
       const st = stmts[i];
       if (__isCommentOnly(st)) continue;
       __noteStmtEffects(conn, st);
-      __recordPragmaSetup(conn, st);
+      if (!__isMemoryPath(conn.path)) __recordPragmaSetup(conn, st);
       const verb = __firstVerb(st);
       if (!__isReadOnlyVerb(verb) && __isMemoryPath(conn.path)) __arrPush.call(conn.log, st);
     }
@@ -3767,11 +3790,14 @@ function __execRaw(conn, sql, params, opts, forExecute) {
   let isPragmaAssign = false;
   {
     const pragmaStmts = __splitStatements(finalSql);
+    let nonCommentCount = 0;
+    let firstIsPragmaAssign = false;
     for (let pi = 0; pi < pragmaStmts.length; pi++) {
       if (__isCommentOnly(pragmaStmts[pi])) continue;
-      isPragmaAssign = __parsePragmaAssign(pragmaStmts[pi]) !== null;
-      break;
+      nonCommentCount += 1;
+      if (nonCommentCount === 1) firstIsPragmaAssign = __parsePragmaAssign(pragmaStmts[pi]) !== null;
     }
+    isPragmaAssign = nonCommentCount === 1 && firstIsPragmaAssign;
   }
   if (forExecute && __isReadOnlyVerb(verb) && !isPragmaAssign) {
     throw __adapterError(

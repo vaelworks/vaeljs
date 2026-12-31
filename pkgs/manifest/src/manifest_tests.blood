@@ -408,3 +408,33 @@ test "manifest discovery and inheritance work from relative member paths" {
         assert(m.get_task("test") == .Some("vjs test"))
     }
 }
+
+test "manifest from_path rejects symlinked member directory and export target escapes (real temp dir)" {
+    provide { std.sys.Host } {
+        let base = "/tmp/vael_v84_manifest_symlink"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        // Symlinked member directory pointing outside the workspace root:
+        // containment must be checked before the member manifest is read.
+        std.sys.Fs.make_dir_all("$base/root1/packages")?
+        std.sys.Fs.make_dir_all("$base/outside-member")?
+        std.sys.write_text("$base/root1/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("$base/outside-member/vael.jsonc", "{\"name\":\"evil\",\"exports\":{\".\":\"./mod.ts\"}}")?
+        std.sys.write_text("$base/outside-member/mod.ts", "evil")?
+        std.sys.Fs.symlink("$base/outside-member", "$base/root1/packages/linked")?
+        let rejected_member = try { let _ = Manifest.from_path("$base/root1/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected_member)
+
+        // Symlinked export target file pointing outside the workspace root.
+        std.sys.Fs.make_dir_all("$base/root2/packages/good")?
+        std.sys.write_text("$base/root2/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("$base/root2/packages/good/vael.jsonc", "{\"name\":\"good\",\"exports\":{\".\":\"./mod.ts\"}}")?
+        std.sys.write_text("$base/outside-secret.ts", "secret")?
+        std.sys.Fs.symlink("$base/outside-secret.ts", "$base/root2/packages/good/mod.ts")?
+        let rejected_target = try { let _ = Manifest.from_path("$base/root2/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected_target)
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}

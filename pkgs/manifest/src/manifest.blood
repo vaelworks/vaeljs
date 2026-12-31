@@ -629,13 +629,24 @@ priv fn dir_contains(dir: str, path: str, allow_equal: bool) -> bool {
 }
 
 /// Resolves `path` against the working directory, following symlinks, when
-/// the filesystem permits; falls back to the normalized path otherwise.
-priv fn canonicalize_dir(path: str) -> str needs { std.sys.Fs } {
+/// the filesystem permits; falls back to the normalized path only when the
+/// path does not exist. For an existing path a failed resolution fails
+/// closed (`Error.Io`) instead of silently swallowing the error, so a
+/// symlink-containment check can never pass on an unresolved path.
+priv fn canonicalize_dir(path: str) -> str needs { std.sys.Fs } fails { Error } {
     let raw = if path.is_empty() { "." } else { path.clone() }
     let norm = std.path.normalize(raw)
     let candidate = if norm.is_empty() { "." } else { norm }
     std.path.resolve(candidate) catch {
-        std.sys.IoError { .. } => candidate,
+        std.sys.IoError { .. } => {
+            let exists = std.sys.Fs.exists(candidate) catch {
+                std.sys.IoError { .. } => false,
+            }
+            if exists {
+                fail Error.Io { path: candidate.clone(), detail: "failed to resolve path" }
+            }
+            candidate.clone()
+        },
     }
 }
 
@@ -653,7 +664,7 @@ priv struct MemberTargetCheck {
 /// Checks a member export target stays contained under the workspace root,
 /// both lexically (member dir + target) and canonically (symlink-resolved
 /// member dir + target beneath the symlink-resolved root).
-priv fn check_member_target_contained(check: MemberTargetCheck) -> () fails { Error } {
+priv fn check_member_target_contained(check: MemberTargetCheck) -> () needs { std.sys.Fs } fails { Error } {
     let joined = std.path.normalize(std.path.join(check.root_dir, workspace_target_path(check.rel, check.target)))
     if !dir_contains(check.root_dir, joined, false) {
         fail Error.InvalidManifest { detail: "workspace member target escapes the workspace root" }
@@ -661,6 +672,20 @@ priv fn check_member_target_contained(check: MemberTargetCheck) -> () fails { Er
     let canon_joined = std.path.normalize(std.path.join(check.canon_member, check.target))
     if !dir_contains(check.canon_root, canon_joined, false) {
         fail Error.InvalidManifest { detail: "workspace member target escapes the workspace root through a symlink" }
+    }
+    // A symlinked target (file or directory) inside the member must not
+    // escape: when the joined target exists on disk, resolve it fully
+    // and require containment under the canonical workspace root.
+    let target_exists = std.sys.Fs.exists(joined) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if target_exists {
+        let resolved_target = std.path.resolve(joined) catch {
+            std.sys.IoError { .. } => fail Error.Io { path: joined.clone(), detail: "failed to resolve workspace member target" },
+        }
+        if !dir_contains(check.canon_root, resolved_target, false) {
+            fail Error.InvalidManifest { detail: "workspace member target escapes the workspace root through a symlink" }
+        }
     }
     ()
 }
@@ -765,7 +790,7 @@ priv fn expand_workspace_exports(mut m: Manifest, root_dir: str) needs { std.sys
     if m.workspaces.is_empty() {
         return
     }
-    let canon_root = canonicalize_dir(root_dir)
+    let canon_root = canonicalize_dir(root_dir)?
     let patterns = m.workspaces.clone()
     for pattern in patterns {
         validate_workspace_pattern(pattern)?
@@ -775,14 +800,14 @@ priv fn expand_workspace_exports(mut m: Manifest, root_dir: str) needs { std.sys
             if !dir_contains(root_dir, member_dir, true) {
                 fail Error.InvalidManifest { detail: "workspace member directory escapes the workspace root" }
             }
+            let canon_member = canonicalize_dir(member_dir)?
+            if !dir_contains(canon_root, canon_member, true) {
+                fail Error.InvalidManifest { detail: "workspace member directory escapes the workspace root through a symlink" }
+            }
             let .Some(member_path) = manifest_file_in(member_dir) else {
                 continue
             }
             let member = parse_manifest_file_no_expand(member_path)?
-            let canon_member = canonicalize_dir(member_dir)
-            if !dir_contains(canon_root, canon_member, true) {
-                fail Error.InvalidManifest { detail: "workspace member directory escapes the workspace root through a symlink" }
-            }
             let .Some(member_name) = member.name.clone() else {
                 continue
             }
@@ -847,7 +872,7 @@ priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.
     let member_dir_raw = std.path.parent(manifest_path) catch {
         NotFound { .. } => return,
     }
-    let member_dir = canonicalize_dir(member_dir_raw)
+    let member_dir = canonicalize_dir(member_dir_raw)?
     let cur = member_dir.clone()
     loop (steps: u64 = 0) {
         if steps > 64u64 {
@@ -905,8 +930,8 @@ priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.
                             if root.db is .Some(rc) {
                                 m.db = .Some(DbConfig {
                                     driver: rc.driver.clone(),
-                                    database: rebase_path(member_dir, anc, rc.database.clone()),
-                                    migrations_dir: rebase_path(member_dir, anc, rc.migrations_dir.clone()),
+                                    database: rebase_path(member_dir, anc, rc.database),
+                                    migrations_dir: rebase_path(member_dir, anc, rc.migrations_dir),
                                     module: rc.module.clone(),
                                     managed_objects: rc.managed_objects.clone(),
                                 })
@@ -934,7 +959,7 @@ pub fn Manifest.from_path(path: str) -> Manifest needs { std.sys.Fs } fails { Er
     let root_dir_raw = std.path.parent(path) catch {
         NotFound { .. } => ".",
     }
-    let root_dir = canonicalize_dir(root_dir_raw)
+    let root_dir = canonicalize_dir(root_dir_raw)?
     expand_workspace_exports(mut m, root_dir)?
     inherit_workspace_root(mut m, path)?
     m
@@ -945,7 +970,11 @@ pub fn Manifest.from_path(path: str) -> Manifest needs { std.sys.Fs } fails { Er
 /// directory, following symlinks) so relative starts such as `"."` inside
 /// a workspace member still ascend to the enclosing workspace root.
 pub fn discover_manifest(start_dir: str) -> Option<str> needs { std.sys.Fs } {
-    let cur = canonicalize_dir(start_dir)
+    let cur = canonicalize_dir(start_dir) catch {
+        Error.Io { .. } => return .None,
+        Error.InvalidJsonc { .. } => return .None,
+        Error.InvalidManifest { .. } => return .None,
+    }
     loop (steps: u64 = 0) {
         if steps > 64 {
             return .None

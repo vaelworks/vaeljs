@@ -951,6 +951,119 @@ test "core runtime vael:http static serving containment (P0 review fixes)" {
     }
 }
 
+test "core runtime vael:http static serving containment without run permission (native realpath)" {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, HostOps } {
+            let base = "/tmp/vael_v84_static_readonly"
+            let _ = try std.sys.Fs.remove_tree(base)
+            defer { let _ = try std.sys.Fs.remove_tree(base) }
+            std.sys.Fs.make_dir_all("$base/public")?
+            std.sys.write_text("$base/public/app.js", "console.log(1);")?
+            std.sys.write_text("$base/secret.txt", "SECRET")?
+            std.sys.Fs.symlink("$base/secret.txt", "$base/public/link.txt")?
+
+            // Only `read` is granted: `_serveStatic` containment must work
+            // via the native op(39, "realpath") (read-gated), not by
+            // shelling out to `realpath` (which would need `run`).
+            let perms = vaeljs.module_policy.Permissions {
+                read: .AllowAll,
+                write: .DenyAll,
+                env: .DenyAll,
+                net: .DenyAll,
+                run: .DenyAll,
+                ffi: false,
+            }
+            let rt = Runtime.new(perms)?
+            defer rt.close()
+            let ns = rt.eval_module(
+                """
+                import { createRouter } from "vael:http";
+                import { realpathSync } from "vael:fs";
+
+                let failed = [];
+                function check(cond, label) { if (!cond) failed.push(label); }
+
+                const mux = createRouter();
+                mux.static("/", "/tmp/vael_v84_static_readonly/public");
+                const app = await mux.fetch("/app.js");
+                check(app.status === 200, "app200");
+                check(app.text().indexOf("console.log") !== -1, "appText");
+                const link = await mux.fetch("/link.txt");
+                check(link.status === 404, "link404");
+                check(link.text().indexOf("SECRET") === -1, "linkNoSecret");
+
+                let rpThrew = false;
+                let rp = "";
+                try { rp = realpathSync("/tmp/vael_v84_static_readonly/public/link.txt"); } catch (e) { rpThrew = true; }
+                check(!rpThrew, "realpathNoThrow");
+                check(rp.endsWith("/secret.txt") && rp.indexOf("/public/") === -1, "realpathNative");
+
+                export const out = failed.join(",");
+                """,
+                "http_static_readonly_v84.mjs",
+            )?
+            assert(ns == "{\"out\":\"\"}")
+            std.sys.Fs.remove_tree(base)?
+        }
+    }
+}
+
+test "core runtime vael:http serve in-process loopback preserves repeated Set-Cookie (V84 P1 fix)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import http from "node:http";
+            import { serve, Headers, Response } from "vael:http";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+
+            const server = serve({
+              port: 0,
+              fetch: async (req) => {
+                const h = new Headers();
+                h.append("set-cookie", "a=1; Path=/");
+                h.append("set-cookie", "b=2; Path=/");
+                return new Response("hi", { headers: h });
+              },
+            });
+
+            const registry = globalThis[Symbol.for("vael.internal.httpInproc")];
+            const entry = registry ? registry.get("127.0.0.1|" + server.port) : null;
+            check(!!entry && typeof entry.dispatch === "function");
+            const direct = entry ? await entry.dispatch("GET", "/", {}, new Uint8Array(0)) : null;
+            const dc = direct && direct.headers ? direct.headers["set-cookie"] : undefined;
+            check(Array.isArray(dc) && dc.length === 2 && dc[0] === "a=1; Path=/" && dc[1] === "b=2; Path=/");
+            let pairCount = 0;
+            const dpairs = direct && Array.isArray(direct.headerPairs) ? direct.headerPairs : [];
+            for (let i = 0; i < dpairs.length; i++) { if (String(dpairs[i][0]).toLowerCase() === "set-cookie") pairCount += 1; }
+            check(pairCount === 2);
+
+            const viaHttp = await new Promise((resolve, reject) => {
+              const req = http.get({ host: "127.0.0.1", port: server.port, path: "/" }, (res) => {
+                res.on("data", () => {});
+                res.on("end", () => resolve(res));
+              });
+              req.on("error", reject);
+            });
+            const sc = viaHttp.headers["set-cookie"];
+            check(Array.isArray(sc) && sc.length === 2 && sc[0] === "a=1; Path=/" && sc[1] === "b=2; Path=/");
+            check(Array.isArray(viaHttp.headersDistinct["set-cookie"]) && viaHttp.headersDistinct["set-cookie"].length === 2);
+            let rawCount = 0;
+            for (let i = 0; i < viaHttp.rawHeaders.length; i++) { if (String(viaHttp.rawHeaders[i]).toLowerCase() === "set-cookie") rawCount += 1; }
+            check(rawCount === 2);
+
+            server.close();
+            export const out = failures;
+            """,
+            "serve_setcookie_v84.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
+
 test "core runtime vael:db PRAGMA persistence (P1 review fix)" {
     provide { vaeljs.v8.Native, HostOps } {
         let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
@@ -990,6 +1103,109 @@ test "core runtime vael:db PRAGMA persistence (P1 review fix)" {
             export const out = failures;
             """,
             "db_pragma.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
+
+test "core runtime vael:db PRAGMA foreign_keys multi-statement rejected in execute (V84 P1 fix)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { openSqlite } from "vael:db";
+            import { mkdtempSync } from "vael:fs";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function firstVal(r) { return r === null || r === undefined ? null : Object.values(r)[0]; }
+
+            const dir = mkdtempSync();
+            const db = await openSqlite(dir + "/guard.db");
+            let multiThrew = false;
+            try { await db.execute("PRAGMA foreign_keys = ON; SELECT 1"); } catch (e) { multiThrew = true; }
+            check(multiThrew);
+            check(firstVal(await db.queryOne("PRAGMA foreign_keys")) === 0);
+            await db.close();
+
+            export const out = failures;
+            """,
+            "db_pragma_guard_v84.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
+
+test "core runtime vael:db PRAGMA quoted value preservation (V84 P1 fix)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { openSqlite } from "vael:db";
+            import { mkdtempSync } from "vael:fs";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function firstVal(r) { return r === null || r === undefined ? null : Object.values(r)[0]; }
+
+            // The host SQLite dialect rejects `PRAGMA encoding` outright
+            // ("unsupported SQLite feature"), so quoted-value preservation
+            // in the recorded setup replay is exercised with journal_mode:
+            // the setup entry must keep the raw quoted token
+            // (`PRAGMA journal_mode = 'WAL'`) so replay stays valid SQL.
+            const dir = mkdtempSync();
+            const db2 = await openSqlite(dir + "/enc.db");
+            await db2.execute("PRAGMA journal_mode = 'WAL'");
+            check(firstVal(await db2.queryOne("PRAGMA journal_mode")) === "wal");
+            await db2.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, v TEXT)");
+            await db2.execute("INSERT INTO t (id, v) VALUES (1, 'a')");
+            check(firstVal(await db2.queryOne("PRAGMA journal_mode")) === "wal");
+            check(firstVal(await db2.queryOne("SELECT COUNT(*) AS c FROM t")) === 1);
+            await db2.close();
+
+            export const out = failures;
+            """,
+            "db_pragma_enc_v84.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
+
+test "core runtime vael:db :memory: PRAGMA replay ordering (V84 P1 fix)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { openSqlite } from "vael:db";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function firstVal(r) { return r === null || r === undefined ? null : Object.values(r)[0]; }
+
+            // :memory: replay must keep statement order: the violating
+            // INSERT recorded while foreign_keys was OFF stays before the
+            // later `PRAGMA foreign_keys = ON` in the replay log (the
+            // pragma must not be hoisted into the setup replayed ahead
+            // of the log, which would fail the earlier INSERT on replay).
+            const mem = await openSqlite(":memory:");
+            await mem.execute("CREATE TABLE parent (id INTEGER PRIMARY KEY)");
+            await mem.execute("CREATE TABLE child (id INTEGER PRIMARY KEY, pid INTEGER REFERENCES parent(id))");
+            await mem.execute("PRAGMA foreign_keys = OFF");
+            await mem.execute("INSERT INTO child (id, pid) VALUES (1, 999)");
+            await mem.execute("PRAGMA foreign_keys = ON");
+            let fkBlocked = false;
+            try { await mem.execute("INSERT INTO child (id, pid) VALUES (2, 998)"); } catch (e) { fkBlocked = true; }
+            check(fkBlocked);
+            check(firstVal(await mem.queryOne("SELECT COUNT(*) AS c FROM child")) === 1);
+            check(firstVal(await mem.queryOne("PRAGMA foreign_keys")) === 1);
+            await mem.close();
+
+            export const out = failures;
+            """,
+            "db_memory_order_v84.mjs",
         )?
         assert(ns == "{\"out\":0}")
     }

@@ -1542,10 +1542,10 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                     cfg_driver = cfg.driver.clone()
                 }
                 if !cfg.database.is_empty() {
-                    db_path = resolve_manifest_rel(manifest_dir, cfg.database.clone())
+                    db_path = resolve_manifest_rel(manifest_dir, cfg.database)
                 }
                 if !cfg.migrations_dir.is_empty() {
-                    migrations_dir = resolve_manifest_rel(manifest_dir, cfg.migrations_dir.clone())
+                    migrations_dir = resolve_manifest_rel(manifest_dir, cfg.migrations_dir)
                 }
                 if cfg.module is .Some(mname) {
                     module_name = mname.clone()

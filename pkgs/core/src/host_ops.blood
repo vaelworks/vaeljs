@@ -2042,6 +2042,14 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let r = info.new_string(json)?
                         defer r.close()
                         info.set_return(r)
+                    } else if sub == "realpath" {
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let resolved = std.sys.Fs.resolve(p1) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let r = info.new_string(resolved)?
+                        defer r.close()
+                        info.set_return(r)
                     } else if sub == "stat_fast" {
                         if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let compact = provide { vaeljs.os_native.Native } {

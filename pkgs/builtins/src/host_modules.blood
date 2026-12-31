@@ -2068,6 +2068,10 @@ export function realpathSync(path) {
   if (!_rawExists(p)) {
     throw new NotFoundError("No such file or directory: " + p);
   }
+  try {
+    const nativeReal = _op(39, "realpath", p);
+    if (typeof nativeReal === "string" && nativeReal) return nativeReal;
+  } catch {}
   if (!_isWin) {
     try {
       const r = _runCmd("realpath -- " + _quoteArg(p));
@@ -6547,7 +6551,7 @@ export default { parse };
 """
 
 pub const MOD_HTTP_JS: str = """
-import { readFileSync as _staticReadFileSync, realpathSync as _staticRealpathSync, statSync as _staticStatSync } from "vael:fs";
+import { readFileSync as _staticReadFileSync, statSync as _staticStatSync } from "vael:fs";
 export const fetch = globalThis.fetch;
 export const Headers = globalThis.Headers;
 export const Request = globalThis.Request;
@@ -7317,8 +7321,8 @@ function _staticHasForbiddenChars(s) {
 
 function _staticIsContained(st, filePath) {
   try {
-    const realRoot = String(_staticRealpathSync(st.root));
-    const realFile = String(_staticRealpathSync(filePath));
+    const realRoot = String(globalThis.__vael_op(39, "realpath", String(st.root)));
+    const realFile = String(globalThis.__vael_op(39, "realpath", String(filePath)));
     let rootBase = realRoot;
     while (rootBase.length > 1 && rootBase.charAt(rootBase.length - 1) === "/") rootBase = rootBase.slice(0, rootBase.length - 1);
     if (rootBase === "/") rootBase = "";
@@ -7779,7 +7783,8 @@ export function serve(optsOrHandler, maybeHandler) {
           if (lk === "content-length" || lk === "connection" || lk === "transfer-encoding") continue;
           pairsOut.push([k, v]);
           if (clean[k] === undefined) clean[k] = v;
-          else clean[k] = clean[k] + ", " + v;
+          else if (Array.isArray(clean[k])) clean[k].push(v);
+          else clean[k] = [clean[k], v];
         }
         if (!hasCt && st !== 204 && st !== 304) {
           clean["content-type"] = "text/plain; charset=utf-8";
