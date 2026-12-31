@@ -4,7 +4,7 @@ Package {
     name: "vaeljs.messaging"
     caps: [.Fs]
     deps: [
-        Dep { name: "neotales.nats", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/nats" }, caps: [.Fs] }
-        Dep { name: "neotales.amqp", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/amqp" }, caps: [.Fs] }
+        Dep { name: "neotales.nats", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/nats" }, caps: [.Fs] }
+        Dep { name: "neotales.amqp", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/amqp" }, caps: [.Fs] }
     ]
 }

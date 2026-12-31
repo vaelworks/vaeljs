@@ -508,7 +508,7 @@ priv fn run_stdin_source(rt: vaeljs.core.Runtime, source: str, as_module: bool) 
     read_process_exit_code(rt)
 }
 
-priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, vaeljs.v8.Native, vaeljs.core.HostOps } {
+priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.Process, std.sys.Stdio, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, vaeljs.v8.Native, vaeljs.core.HostOps, tls.awslc.Sys } {
     if raw_args.is_empty() {
         write_line(USAGE)
         return 0u8
@@ -829,7 +829,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                     ext_count += 1
                     if !(has_entry && cas_exists) {
                         let locked: vaeljs.npm.LockedExternal = try {
-                            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                            provide { tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                                 vaeljs.npm.install_github_source(cas_dir, canon, expected_sri)?
                             }
                         } catch {
@@ -885,7 +885,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                     ext_count += 1
                     if !(has_entry && cas_exists) {
                         let locked: vaeljs.npm.LockedExternal = try {
-                            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                            provide { tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                                 vaeljs.npm.install_https_source(cas_dir, target, expected_sri)?
                             }
                         } catch {
@@ -1526,7 +1526,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 /// Binary entry point for `vjs`.
 pub fn main() -> u8 {
     provide { std.sys.Host } {
-        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+        provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
             let cli_args = neotales.args.Args.from_vec(std.os.args())
             run_cli(cli_args)
         }

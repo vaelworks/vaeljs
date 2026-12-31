@@ -1,5 +1,6 @@
 /// `vaeljs.lite_core`: QuickJS-NG-backed VaelJS Lite runtime integrating `vaeljs.quickjs`,
 /// `vaeljs.builtins`, `vaeljs.module_policy`, and `vaeljs.manifest`.
+/// Uses Pure-Blood `tls.Unaudited` (not `tls.awslc`) so static musl cross-builds link: AWS-LC prebuilt archives have no `linux-x64-musl` target (Blood fails closed there), and `zig cc` cross-builds also fail the C-shim header check.
 Package {
     name: "vaeljs.lite_core"
     caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler, .Stdio]
@@ -36,7 +37,7 @@ Package {
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.std", caps: [.Clock, .Random] }
-        Dep { name: "vaeljs.sqlite", caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "vaeljs.sqlite", caps: [.Clock, .Fs, .Random, .Stdio] }
         Dep { name: "vaeljs.dbapi" }
         Dep { name: "vaeljs.messaging", caps: [.Fs] }
         Dep { name: "vaeljs.npm", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
@@ -45,6 +46,7 @@ Package {
         Dep { name: "vaeljs.napi", allow_ffi: true }
         Dep { name: "vaeljs.remote", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/exec" }, caps: [.Process] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/exec" }, caps: [.Process] }
     ]
 }

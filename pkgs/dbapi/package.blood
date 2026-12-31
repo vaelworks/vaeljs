@@ -1,11 +1,11 @@
 /// `vaeljs.dbapi`: VaelJS database API layer over `neotales.db`
-/// (`github:neotales/blood@v0.0.5`, `lib/db/api`),
+/// (`github:neotales/blood@v0.0.6`, `lib/db/api`),
 /// providing DSN parsing with credential redaction, dialect classification, and
 /// SQL migration filename validation.
 Package {
     name: "vaeljs.dbapi"
     caps: []
     deps: [
-        Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/db/api" } }
+        Dep { name: "neotales.db", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/db/api" } }
     ]
 }
