@@ -1,0 +1,677 @@
+/// Lazy stdio JSON-RPC fallback proxy: routes each document to the built-in
+/// VaelJS server or to an external language server spawned on first use.
+namespace vaeljs.lsp
+
+/// Stateful proxy session over one editor connection.
+///
+/// Owns a built-in `LspServer`, the routing configuration, per-URI ownership
+/// learned from `textDocument/didOpen`, the cached `initialize` request for
+/// handshake replay, and the lazily spawned fallback child (never spawned
+/// until a message first routes to `RouteTarget.Fallback`).
+pub struct LspProxySession {
+    server: LspServer,
+    cfg: LspRoutingConfig,
+    owners: Map<str, RouteTarget>,
+    init_body: str,
+    initialized: bool,
+    exited: bool,
+    fallback_child: Option<std.sys.IoChild>,
+    fallback_unavailable: bool,
+    fallback_announced: bool,
+    pending: str,
+}
+
+/// Creates a proxy session with a fresh built-in server and `cfg`.
+pub fn LspProxySession.new(cfg: LspRoutingConfig) -> LspProxySession {
+    LspProxySession {
+        server: LspServer.new(),
+        cfg: cfg.clone(),
+        owners: Map.new<str, RouteTarget>(),
+        init_body: "",
+        initialized: false,
+        exited: false,
+        fallback_child: .None,
+        fallback_unavailable: false,
+        fallback_announced: false,
+        pending: "",
+    }
+}
+
+/// Returns whether the fallback child process is currently running.
+pub fn LspProxySession.fallback_running(sess: LspProxySession) -> bool {
+    match sess.fallback_child {
+        .Some(c) => std.sys.IoChild.pid(c) > 0u32,
+        .None => false,
+    }
+}
+
+/// Returns the fallback child's process id, or `0` when not running.
+pub fn LspProxySession.fallback_pid(sess: LspProxySession) -> u32 {
+    match sess.fallback_child {
+        .Some(c) => std.sys.IoChild.pid(c),
+        .None => 0u32,
+    }
+}
+
+/// Returns whether an `exit` notification has been received.
+pub fn LspProxySession.should_exit(sess: LspProxySession) -> bool {
+    sess.exited
+}
+
+/// Returns whether the editor has sent `initialized`.
+pub fn LspProxySession.is_initialized(sess: LspProxySession) -> bool {
+    sess.initialized
+}
+
+/// Returns the recorded owner of `uri`, if it was opened in this session.
+pub fn LspProxySession.route_of(sess: LspProxySession, uri: str) -> Option<RouteTarget> {
+    sess.owners.lookup(uri.clone())
+}
+
+/// Consumes the session, aborting the fallback child when present (used on
+/// EOF and shutdown paths).
+pub fn LspProxySession.close_fallback(move sess: LspProxySession) needs { std.sys.Process } {
+    let child = move sess.fallback_child
+    match child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+priv fn take_fallback_child(mut sess: LspProxySession) -> Option<std.sys.IoChild> {
+    let old = move sess.fallback_child
+    sess.fallback_child = .None
+    old
+}
+
+priv fn has_fallback_child(sess: LspProxySession) -> bool {
+    match sess.fallback_child {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn restore_fallback_child(mut sess: LspProxySession, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = move sess.fallback_child
+    sess.fallback_child = .Some(child)
+    match old {
+        .Some(prev) => std.sys.IoChild.abort(move prev),
+        .None => {},
+    }
+}
+
+priv fn child_is_running(sess: LspProxySession) -> bool {
+    sess.fallback_running()
+}
+
+priv fn announce_fallback_unavailable(mut sess: LspProxySession, reason: str) needs { std.sys.Stdio } {
+    if !sess.fallback_announced {
+        sess.fallback_announced = true
+        std.sys.Stdio.eprintln("vjs lsp: fallback unavailable ($reason)")
+    }
+}
+
+priv fn child_write(mut sess: LspProxySession, bytes: [u8]) -> bool needs { std.sys.Process } {
+    match take_fallback_child(mut sess) {
+        .Some(c) => {
+            let ok = try {
+                std.sys.IoChild.write_all(mut c, bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            restore_fallback_child(mut sess, move c)
+            ok
+        }
+        .None => false,
+    }
+}
+
+priv fn child_write_frame(mut sess: LspProxySession, frame: str) -> bool needs { std.sys.Process } {
+    let b = std.bytes.Bytes.with_capacity(frame.len())
+    b.push_str(frame)
+    child_write(mut sess, b.view_of())
+}
+
+priv fn child_read_within(mut sess: LspProxySession, timeout_ns: u64) -> bool needs { std.sys.Process } {
+    match take_fallback_child(mut sess) {
+        .Some(c) => {
+            let buf = std.bytes.Bytes.with_capacity(sess.pending.len() + 64)
+            buf.push_str(sess.pending)
+            let n: u64 = try {
+                std.sys.IoChild.read_stdout_within(mut c, mut buf, timeout_ns)?
+            } catch {
+                std.sys.IoError { .. } => 0,
+            }
+            sess.pending = buf.to_str() ?? ""
+            restore_fallback_child(mut sess, move c)
+            n > 0
+        }
+        .None => false,
+    }
+}
+
+priv fn decode_frame_code(text: str) -> (u32, str, u64) {
+    try {
+        let (body, consumed) = decode_next_frame(text)?
+        (0u32, body, consumed)
+    } catch {
+        FrameError.Incomplete => (1u32, "", 0u64),
+        FrameError.InvalidHeader { .. } => (2u32, "", 0u64),
+        FrameError.TooLarge { .. } => (2u32, "", 0u64),
+    }
+}
+
+priv fn next_child_frame(mut sess: LspProxySession) -> Option<str> {
+    let text = sess.pending.clone()
+    let (code, body, consumed) = decode_frame_code(text)
+    if code == 0u32 {
+        sess.pending = slice_str(sess.pending, consumed, sess.pending.len())
+        return .Some(body)
+    }
+    if code == 2u32 {
+        sess.pending = ""
+    }
+    .None
+}
+
+priv fn collect_buffered_frames(mut sess: LspProxySession, mut outs: Vec<str>) {
+    let guard: u64 = 0
+    while guard < 128 {
+        guard += 1
+        match next_child_frame(mut sess) {
+            .Some(frame) => outs.push(frame),
+            .None => break,
+        }
+    }
+}
+
+priv fn wait_for_child_response(mut sess: LspProxySession, mut outs: Vec<str>, want_id: str, forward_match: bool) -> bool needs { std.sys.Process } {
+    let idle: u64 = 0
+    let loops: u64 = 0
+    while loops < 256 {
+        loops += 1
+        let found = false
+        let guard: u64 = 0
+        while guard < 128 {
+            guard += 1
+            match next_child_frame(mut sess) {
+                .Some(frame) => {
+                    if extract_json_id(frame) == want_id {
+                        if forward_match {
+                            outs.push(frame)
+                        }
+                        found = true
+                        break
+                    }
+                    outs.push(frame)
+                }
+                .None => break,
+            }
+        }
+        if found {
+            return true
+        }
+        if child_read_within(mut sess, 250 * 1000 * 1000) {
+            idle = 0
+        } else {
+            idle += 1
+        }
+        if idle >= 20 {
+            break
+        }
+    }
+    false
+}
+
+priv fn drain_child_brief(mut sess: LspProxySession, mut outs: Vec<str>) needs { std.sys.Process } {
+    collect_buffered_frames(mut sess, mut outs)
+    if child_read_within(mut sess, 150 * 1000 * 1000) {
+        collect_buffered_frames(mut sess, mut outs)
+        let _got = child_read_within(mut sess, 25 * 1000 * 1000)
+        collect_buffered_frames(mut sess, mut outs)
+    }
+}
+
+priv fn rewrite_json_id(body: str, new_id_json: str) -> str {
+    let .Some(pos) = find_json_value_start_at_depth(body, "id", .Some(1u32)) else {
+        return body.clone()
+    }
+    if pos >= body.len() {
+        return body.clone()
+    }
+    let end: u64 = pos
+    if body.byte(pos) == '"' {
+        match scan_string_end(body, pos) {
+            .Some(e) => end = e,
+            .None => return body.clone(),
+        }
+    } else {
+        let i = pos
+        while i < body.len() {
+            let b = body.byte(i)
+            if b == ',' || b == '}' || b == ']' || is_json_ws(b) {
+                break
+            }
+            i += 1
+        }
+        end = i
+    }
+    if end <= pos {
+        return body.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + new_id_json.len())
+    out.push_str(slice_str(body, 0, pos))
+    out.push_str(new_id_json)
+    out.push_str(slice_str(body, end, body.len()))
+    out.to_str() ?? body.clone()
+}
+
+priv fn ensure_fallback(mut sess: LspProxySession, mut outs: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if child_is_running(sess) {
+        return true
+    }
+    if has_fallback_child(sess) {
+        return true
+    }
+    if sess.fallback_unavailable {
+        return false
+    }
+    let cmd = resolve_fallback_cmd(sess.cfg)
+    if cmd.is_empty() {
+        sess.fallback_unavailable = true
+        announce_fallback_unavailable(mut sess, "no fallback command configured")
+        return false
+    }
+    let prog = cmd[0].clone()
+    let args = Vec.new<str>()
+    for i in 1..cmd.len() {
+        args.push(cmd[i].clone())
+    }
+    let command = std.sys.command(prog)
+    command.args = args
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(command, std.sys.SpawnOptions.piped())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match spawned {
+        .None => {
+            sess.fallback_unavailable = true
+            announce_fallback_unavailable(mut sess, "spawn failed")
+            false
+        }
+        .Some(c) => {
+            restore_fallback_child(mut sess, move c)
+            let init_body = if sess.init_body.is_empty() {
+                "{\"jsonrpc\":\"2.0\",\"id\":\"__vael_init__\",\"method\":\"initialize\",\"params\":{}}"
+            } else {
+                rewrite_json_id(sess.init_body, "\"__vael_init__\"")
+            }
+            if !child_write_frame(mut sess, encode_frame(init_body)) {
+                match take_fallback_child(mut sess) {
+                    .Some(prev) => std.sys.IoChild.abort(move prev),
+                    .None => {},
+                }
+                sess.fallback_unavailable = true
+                announce_fallback_unavailable(mut sess, "handshake failed")
+                return false
+            }
+            if !wait_for_child_response(mut sess, mut outs, "\"__vael_init__\"", false) {
+                match take_fallback_child(mut sess) {
+                    .Some(prev) => std.sys.IoChild.abort(move prev),
+                    .None => {},
+                }
+                sess.fallback_unavailable = true
+                announce_fallback_unavailable(mut sess, "handshake failed")
+                return false
+            }
+            let _sent = child_write_frame(mut sess, encode_frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"))
+            true
+        }
+    }
+}
+
+priv fn extract_params_uri(params: str) -> str {
+    extract_json_str_field(params, "uri") ?? ""
+}
+
+priv fn route_for_open_uri(sess: LspProxySession, uri: str, source_opt: Option<str>) -> RouteTarget needs { std.sys.Fs } {
+    match sess.owners.lookup(uri.clone()) {
+        .Some(t) => t,
+        .None => route_uri(sess.cfg, uri, source_opt),
+    }
+}
+
+/// Processes one JSON-RPC message body through the proxy and returns the
+/// ordered list of message bodies to write to the editor. Fallback-routed
+/// messages lazily spawn the fallback server (replaying `initialize` +
+/// `initialized`), forward interleaved child notifications verbatim, and
+/// fail safe (`null` results / empty diagnostics) when it is unavailable.
+pub fn LspProxySession.handle_message(mut sess: LspProxySession, body: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let outs = Vec.new<str>()
+    let method = extract_json_str_field_at_depth(body, "method", 1u32) ?? ""
+    let id = extract_json_id(body)
+    let params = extract_json_object_field_at_depth(body, "params", 1u32) ?? ""
+
+    if method == "initialize" {
+        sess.init_body = body.clone()
+        let cli_enable = sess.cfg.enable_paths.clone()
+        let cli_disable = sess.cfg.disable_paths.clone()
+        let cli_fallback = sess.cfg.fallback_cmd.clone()
+        let cli_auto = sess.cfg.auto_fallback_ts
+        let root_found: Option<str> = .None
+        match extract_json_str_field(params, "rootUri") {
+            .Some(u) => {
+                if !u.is_empty() {
+                    root_found = .Some(uri_to_path(u))
+                }
+            }
+            .None => {},
+        }
+        if root_found.is_none() {
+            match extract_json_str_field(params, "rootPath") {
+                .Some(p) => {
+                    if !p.is_empty() {
+                        root_found = .Some(normalize_route_path(p))
+                    }
+                }
+                .None => {},
+            }
+        }
+        if root_found.is_none() && sess.cfg.workspace_root.is_none() {
+            match std.sys.Env.var("PWD") {
+                .Some(pwd) => {
+                    if !pwd.is_empty() {
+                        root_found = .Some(normalize_route_path(pwd))
+                    }
+                }
+                .None => {},
+            }
+        }
+        if root_found is .Some(r) {
+            sess.cfg.workspace_root = .Some(r.clone())
+            sess.cfg = load_vael_config_at(sess.cfg, r)
+        }
+        match extract_json_object_field_any(params, "initializationOptions") {
+            .Some(opts) => sess.cfg = apply_routing_options(sess.cfg, opts),
+            .None => {},
+        }
+        if !cli_enable.is_empty() {
+            sess.cfg.enable_paths = cli_enable
+        }
+        if !cli_disable.is_empty() {
+            sess.cfg.disable_paths = cli_disable
+        }
+        if !cli_fallback.is_empty() {
+            sess.cfg.fallback_cmd = cli_fallback
+        }
+        if cli_auto {
+            sess.cfg.auto_fallback_ts = true
+        }
+        match sess.server.handle_message(body) {
+            .Some(resp) => outs.push(resp),
+            .None => {},
+        }
+        return outs
+    }
+
+    if method == "initialized" {
+        sess.initialized = true
+        if has_fallback_child(sess) {
+            let _w = child_write_frame(mut sess, encode_frame(body))
+        }
+        return outs
+    }
+
+    if method == "shutdown" {
+        if has_fallback_child(sess) {
+            let _w = child_write_frame(mut sess, encode_frame(body))
+            let _got = child_read_within(mut sess, 250 * 1000 * 1000)
+            let guard: u64 = 0
+            while guard < 128 {
+                guard += 1
+                match next_child_frame(mut sess) {
+                    .Some(frame) => {
+                        if extract_json_id(frame) != id {
+                            outs.push(frame)
+                        }
+                    }
+                    .None => break,
+                }
+            }
+        }
+        match sess.server.handle_message(body) {
+            .Some(resp) => outs.push(resp),
+            .None => outs.push(build_null_result(id)),
+        }
+        return outs
+    }
+
+    if method == "exit" {
+        if has_fallback_child(sess) {
+            let _w = child_write_frame(mut sess, encode_frame(body))
+            match take_fallback_child(mut sess) {
+                .Some(c) => {
+                    std.sys.IoChild.close_stdin(mut c)
+                    let waited: Option<std.sys.Exit> = try {
+                        std.sys.IoChild.wait_within(mut c, 500 * 1000 * 1000)?
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match waited {
+                        .Some(_) => {},
+                        .None => {},
+                    }
+                    std.sys.IoChild.abort(move c)
+                }
+                .None => {},
+            }
+        }
+        sess.exited = true
+        return outs
+    }
+
+    if method == "workspace/didChangeConfiguration" {
+        match extract_json_object_field_any(params, "settings") {
+            .Some(settings) => sess.cfg = apply_routing_options(sess.cfg, settings),
+            .None => {},
+        }
+        if has_fallback_child(sess) {
+            if child_write_frame(mut sess, encode_frame(body)) {
+                drain_child_brief(mut sess, mut outs)
+            }
+        }
+        return outs
+    }
+
+    if method == "$/cancelRequest" {
+        if has_fallback_child(sess) {
+            if child_write_frame(mut sess, encode_frame(body)) {
+                drain_child_brief(mut sess, mut outs)
+            }
+        }
+        return outs
+    }
+
+    if method == "textDocument/didOpen" {
+        let uri = extract_params_uri(params)
+        let text = extract_json_str_field(params, "text") ?? ""
+        let target = route_uri(sess.cfg, uri, .Some(text))
+        sess.owners.insert(uri.clone(), target)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    }
+                } else {
+                    outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                }
+            }
+        }
+        return outs
+    }
+
+    if method == "textDocument/didChange" {
+        let uri = extract_params_uri(params)
+        let text_opt = extract_json_str_field(params, "text")
+        let target = route_for_open_uri(sess, uri, text_opt)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    }
+                } else {
+                    outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                }
+            }
+        }
+        return outs
+    }
+
+    if method == "textDocument/didClose" {
+        let uri = extract_params_uri(params)
+        let target = route_for_open_uri(sess, uri, .None)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    }
+                } else {
+                    outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                }
+            }
+        }
+        let _removed = sess.owners.remove(uri.clone())
+        return outs
+    }
+
+    if method == "textDocument/didSave" {
+        let uri = extract_params_uri(params)
+        let target = route_for_open_uri(sess, uri, .None)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    }
+                }
+            }
+        }
+        return outs
+    }
+
+    if id != "null" {
+        let uri = extract_params_uri(params)
+        let target = if uri.is_empty() {
+            if has_fallback_child(sess) && !method.starts_with("textDocument/") {
+                RouteTarget.Fallback
+            } else {
+                RouteTarget.Vael
+            }
+        } else {
+            route_for_open_uri(sess, uri, .None)
+        }
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => outs.push(build_null_result(id)),
+            },
+            .Fallback => {
+                let answered = false
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        answered = wait_for_child_response(mut sess, mut outs, id, true)
+                    }
+                }
+                if !answered {
+                    outs.push(build_null_result(id))
+                }
+            }
+        }
+        return outs
+    }
+
+    if has_fallback_child(sess) {
+        if child_write_frame(mut sess, encode_frame(body)) {
+            drain_child_brief(mut sess, mut outs)
+        }
+    }
+    outs
+}
+
+/// Runs the streaming stdio LSP loop: reads `Content-Length` frames from
+/// stdin until EOF or an `exit` notification, routes each through a fresh
+/// `LspProxySession`, and writes framed responses to stdout. Returns `0` on
+/// clean shutdown, `1` on a malformed frame.
+pub fn run_stdio_lsp(cfg: LspRoutingConfig) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sess = LspProxySession.new(cfg)
+    let buf = std.bytes.Bytes.new()
+    let done = false
+    while !done {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        let frame_done = false
+        while !frame_done {
+            let text = buf.to_str() ?? ""
+            let (code, body, consumed) = decode_frame_code(text)
+            if code == 1u32 {
+                frame_done = true
+                break
+            }
+            if code == 2u32 {
+                std.sys.Stdio.eprintln("vjs lsp: frame error: invalid Content-Length frame")
+                LspProxySession.close_fallback(move sess)
+                return 1u8
+            }
+            let rest = std.bytes.Bytes.with_capacity(text.len() - consumed)
+            rest.push_str(slice_str(text, consumed, text.len()))
+            buf = rest
+            let bodies = sess.handle_message(body)
+            for i in 0..bodies.len() {
+                let framed = encode_frame(bodies[i].clone())
+                let wb = std.bytes.Bytes.with_capacity(framed.len())
+                wb.push_str(framed)
+                std.sys.Stdio.write_out_no_sigpipe(wb.view_of()) catch {
+                    e => std.sys.Stdio.eprintln("vjs lsp: write failed: ${std.text.show(e)}"),
+                }
+            }
+            if sess.exited {
+                frame_done = true
+                done = true
+                break
+            }
+            if text.len() <= consumed {
+                frame_done = true
+                break
+            }
+        }
+    }
+    LspProxySession.close_fallback(move sess)
+    0u8
+}
