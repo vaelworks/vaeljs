@@ -268,3 +268,183 @@ test "validate_import_target rejects malformed github, git, and file targets" {
     let bad_manifest = try { let _ = Manifest.parse("{\"imports\": {\"bad\": \"git:http://example.com/r@main\"}}", false)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
     assert(bad_manifest)
 }
+
+test "manifest parses workspaces, exports (object and shorthand), db, and lsp sections" {
+    let m = Manifest.parse("""
+    {
+        "name": "root",
+        "workspaces": ["packages/*", "apps/web"],
+        "exports": { ".": "./mod.ts", "./env": "./env.ts" },
+        "db": { "driver": "sqlite", "database": "./todo.db", "migrationsDir": "./migrations", "module": "todo", "managedObjects": ["users", "todos"] },
+        "lsp": { "enable": true }
+    }
+    """, false)?
+    assert(m.workspaces.len() == 2u64)
+    assert(m.workspaces[0] == "packages/*")
+    assert(m.exports.lookup(".") == .Some("./mod.ts"))
+    assert(m.exports.lookup("./env") == .Some("./env.ts"))
+    let db = m.db ?? DbConfig { driver: "", database: "", migrations_dir: "", module: .None, managed_objects: Vec.new<str>() }
+    assert(db.driver == "sqlite")
+    assert(db.database == "./todo.db")
+    assert(db.migrations_dir == "./migrations")
+    assert(db.module == .Some("todo"))
+    assert(db.managed_objects.len() == 2u64)
+    assert(db.managed_objects[1] == "todos")
+
+    let shorthand = Manifest.parse("{\"exports\": \"./mod.ts\", \"workspace\": [\"packages/*\"]}", false)?
+    assert(shorthand.exports.lookup(".") == .Some("./mod.ts"))
+    assert(shorthand.workspaces.len() == 1u64)
+
+    let members = Manifest.parse("{\"workspace\": {\"members\": [\"packages/*\"]}}", false)?
+    assert(members.workspaces.len() == 1u64)
+    assert(members.workspaces[0] == "packages/*")
+}
+
+test "manifest from_path expands workspace member exports" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/packages/shared")?
+        std.sys.Fs.make_dir_all("/repo/packages/cli")?
+        std.sys.write_text("/repo/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("/repo/packages/shared/vael.jsonc", "{\"name\":\"@vaelworks/shared\",\"exports\":{\".\":\"./mod.ts\",\"./env\":\"./env.ts\",\"./validation\":\"./validation/index.ts\"}}")?
+        std.sys.write_text("/repo/packages/cli/vael.jsonc", "{\"name\":\"@vaelworks/todo-cli\",\"exports\":{\".\":\"./main.ts\",\"./store\":\"./store.ts\"}}")?
+
+        let m = Manifest.from_path("/repo/vael.jsonc")?
+        assert(m.resolve_import("@vaelworks/shared") == .Some("./packages/shared/mod.ts"))
+        assert(m.resolve_import("@vaelworks/shared/env") == .Some("./packages/shared/env.ts"))
+        assert(m.resolve_import("@vaelworks/shared/validation") == .Some("./packages/shared/validation/index.ts"))
+        assert(m.resolve_import("@vaelworks/todo-cli/store") == .Some("./packages/cli/store.ts"))
+    }
+}
+
+test "manifest from_path inherits workspace root imports, tasks, db, and exports for a member" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/packages/shared")?
+        std.sys.Fs.make_dir_all("/repo/packages/cli")?
+        std.sys.write_text("/repo/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"],\"imports\":{\"jose\":\"npm:jose@^6\",\"zod\":\"npm:zod@3\"},\"db\":{\"driver\":\"sqlite\",\"database\":\"./todo.db\",\"migrationsDir\":\"./migrations\",\"module\":\"todo\",\"managedObjects\":[\"users\"]},\"tasks\":{\"test\":\"vjs test \\\"tests/*.test.ts\\\"\"}}")?
+        std.sys.write_text("/repo/packages/shared/vael.jsonc", "{\"name\":\"@vaelworks/shared\",\"exports\":{\".\":\"./mod.ts\",\"./env\":\"./env.ts\"}}")?
+        std.sys.write_text("/repo/packages/cli/vael.jsonc", "{\"name\":\"@vaelworks/todo-cli\",\"imports\":{\"jose\":\"npm:jose@5\"},\"exports\":{\".\":\"./main.ts\",\"./store\":\"./store.ts\"}}")?
+
+        let m = Manifest.from_path("/repo/packages/cli/vael.jsonc")?
+        // Member import wins; other root imports are inherited.
+        assert(m.resolve_import("jose") == .Some("npm:jose@5"))
+        assert(m.resolve_import("zod") == .Some("npm:zod@3"))
+        // Root task and db are inherited, with db paths rebased to the member dir.
+        assert(m.get_task("test") == .Some("vjs test \"tests/*.test.ts\""))
+        let db = m.db ?? DbConfig { driver: "", database: "", migrations_dir: "", module: .None, managed_objects: Vec.new<str>() }
+        assert(db.database == "../../todo.db")
+        assert(db.migrations_dir == "../../migrations")
+        assert(db.module == .Some("todo"))
+        // Sibling workspace exports resolve relative to the member directory.
+        assert(m.resolve_import("@vaelworks/shared/env") == .Some("../shared/env.ts"))
+        assert(m.resolve_import("@vaelworks/shared") == .Some("../shared/mod.ts"))
+    }
+}
+
+test "manifest rejects traversal, absolute, and malformed workspace patterns" {
+    for bad in ["../*", "../../../etc/passwd", "/abs/*", "packages/../secret", "packages\\\\*", "", "packages//*", "*/x", "C:\\\\evil\\\\*"] {
+        let doc = "{\"workspaces\": [\"$bad\"]}"
+        let rejected = try { let _ = Manifest.parse(doc, false)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+    // Internal `..` that never escapes the root is still rejected in patterns.
+    let internal = try { let _ = Manifest.parse("{\"workspaces\": [\"packages/sub/../other\"]}", false)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+    assert(internal)
+    // Safe patterns still parse.
+    let ok = Manifest.parse("{\"workspaces\": [\"packages/*\", \"apps/web\", \"*\"]}", false)?
+    assert(ok.workspaces.len() == 3u64)
+}
+
+test "manifest rejects escaping member exports and entry targets" {
+    for bad_doc in [
+        "{\"exports\": {\".\": \"../../../etc/passwd\"}}",
+        "{\"exports\": {\".\": \"../outside.ts\"}}",
+        "{\"exports\": {\".\": \"/abs/mod.ts\"}}",
+        "{\"exports\": {\".\": \"a/../../outside.ts\"}}",
+        "{\"entry\": \"../../evil.ts\"}",
+        "{\"entry\": \"C:\\\\evil.ts\"}",
+    ] {
+        let rejected = try { let _ = Manifest.parse(bad_doc, false)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+    // Internal `..` folding that stays inside the member directory is fine.
+    let ok = Manifest.parse("{\"exports\": {\".\": \"./lib/../mod.ts\"}, \"entry\": \"./main.ts\"}", false)?
+    assert(ok.exports.lookup(".") == .Some("./lib/../mod.ts"))
+}
+
+test "manifest from_path propagates malformed member manifest errors" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/packages/broken")?
+        std.sys.write_text("/repo/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("/repo/packages/broken/vael.jsonc", "{\"name\": 42}")?
+        let rejected = try { let _ = Manifest.from_path("/repo/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+}
+
+test "manifest from_path rejects member exports escaping the workspace root" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/packages/evil")?
+        std.sys.write_text("/repo/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("/repo/packages/evil/vael.jsonc", "{\"name\":\"evil\",\"exports\":{\".\":\"../../../etc/passwd.ts\"}}")?
+        let rejected = try { let _ = Manifest.from_path("/repo/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected)
+    }
+}
+
+test "manifest discovery and inheritance work from relative member paths" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("repo/packages/cli")?
+        std.sys.write_text("repo/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"],\"imports\":{\"zod\":\"npm:zod@3\"},\"tasks\":{\"test\":\"vjs test\"}}")?
+        std.sys.write_text("repo/packages/cli/vael.jsonc", "{\"name\":\"cli\"}")?
+
+        // Relative start inside the member ascends to the workspace root.
+        let found = discover_manifest("repo/packages/cli")
+        assert(found == .Some("repo/packages/cli/vael.jsonc"))
+        let found_root = discover_manifest("repo/packages")
+        assert(found_root == .Some("repo/vael.jsonc"))
+        // Relative manifest path inherits root imports and tasks.
+        let m = Manifest.from_path("repo/packages/cli/vael.jsonc")?
+        assert(m.resolve_import("zod") == .Some("npm:zod@3"))
+        assert(m.get_task("test") == .Some("vjs test"))
+    }
+}
+
+test "manifest from_path rejects symlinked member directory and export target escapes (real temp dir)" {
+    provide { std.sys.Host } {
+        let base = "/tmp/vael_v84_manifest_symlink"
+        let _ = try std.sys.Fs.remove_tree(base)
+        defer { let _ = try std.sys.Fs.remove_tree(base) }
+
+        // Symlinked member directory pointing outside the workspace root:
+        // containment must be checked before the member manifest is read.
+        std.sys.Fs.make_dir_all("$base/root1/packages")?
+        std.sys.Fs.make_dir_all("$base/outside-member")?
+        std.sys.write_text("$base/root1/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("$base/outside-member/vael.jsonc", "{\"name\":\"evil\",\"exports\":{\".\":\"./mod.ts\"}}")?
+        std.sys.write_text("$base/outside-member/mod.ts", "evil")?
+        std.sys.Fs.symlink("$base/outside-member", "$base/root1/packages/linked")?
+        let rejected_member = try { let _ = Manifest.from_path("$base/root1/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected_member)
+
+        // Symlinked export target file pointing outside the workspace root.
+        std.sys.Fs.make_dir_all("$base/root2/packages/good")?
+        std.sys.write_text("$base/root2/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("$base/root2/packages/good/vael.jsonc", "{\"name\":\"good\",\"exports\":{\".\":\"./mod.ts\"}}")?
+        std.sys.write_text("$base/outside-secret.ts", "secret")?
+        std.sys.Fs.symlink("$base/outside-secret.ts", "$base/root2/packages/good/mod.ts")?
+        let rejected_target = try { let _ = Manifest.from_path("$base/root2/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected_target)
+
+        // Member directory is real and inside the workspace, but its
+        // manifest file itself is a symlink pointing outside the root:
+        // containment must be checked before the manifest is read.
+        std.sys.Fs.make_dir_all("$base/root3/packages/good")?
+        std.sys.write_text("$base/root3/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("$base/outside-manifest.jsonc", "{\"name\":\"evil\",\"exports\":{\".\":\"./mod.ts\"}}")?
+        std.sys.Fs.symlink("$base/outside-manifest.jsonc", "$base/root3/packages/good/vael.jsonc")?
+        let rejected_manifest = try { let _ = Manifest.from_path("$base/root3/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected_manifest)
+
+        std.sys.Fs.remove_tree(base)?
+    }
+}

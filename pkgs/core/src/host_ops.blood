@@ -112,6 +112,48 @@ priv fn parse_headers_map_json(headers_json: str) -> Map<str, str> fails { vaelj
     headers
 }
 
+/// Parses a headers JSON object into ordered pairs. A value may be a
+/// string (one pair) or an array of strings (one pair per element, in
+/// order), which is how repeated headers such as `set-cookie` survive
+/// serialization without being comma-joined.
+priv fn parse_headers_pairs_json(headers_json: str) -> Vec<(str, str)> fails { vaeljs.server.Error } {
+    let pairs = Vec.new<(str, str)>()
+    if headers_json.is_empty() {
+        return pairs
+    }
+    let val = std.json.Value.parse(headers_json) catch {
+        e => fail vaeljs.server.Error.MalformedHeader { detail: "invalid headers JSON: ${std.text.show(e)}" },
+    }
+    match val {
+        .Object { keys, .. } => {
+            for i in 0..keys.len() {
+                let k = keys[i].clone()
+                let v = val.get(k) catch { NotFound { .. } => std.json.Value.Null }
+                if v.is_str() {
+                    let .Some(s) = v.as_str() else {
+                        fail vaeljs.server.Error.MalformedHeader { detail: "header '$k' value must be a string" }
+                    }
+                    pairs.push((k.clone(), s))
+                } else if v.is_array() {
+                    for j in 0..v.len() {
+                        let item = v.at(j) catch {
+                            NotFound { .. } => fail vaeljs.server.Error.MalformedHeader { detail: "header '$k' value must be a string" },
+                        }
+                        let .Some(s) = item.as_str() else {
+                            fail vaeljs.server.Error.MalformedHeader { detail: "header '$k' value must be a string" }
+                        }
+                        pairs.push((k.clone(), s))
+                    }
+                } else {
+                    fail vaeljs.server.Error.MalformedHeader { detail: "header '$k' value must be a string" }
+                }
+            }
+        }
+        _ => fail vaeljs.server.Error.MalformedHeader { detail: "headers JSON must be an object" },
+    }
+    pairs
+}
+
 priv fn parse_http_status_u16(raw: f64) -> Option<u16> {
     if raw == raw && raw >= 100.0 && raw <= 599.0 {
         let u = raw.to_u16()
@@ -2000,6 +2042,14 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let r = info.new_string(json)?
                         defer r.close()
                         info.set_return(r)
+                    } else if sub == "realpath" {
+                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        let resolved = std.sys.Fs.resolve(p1) catch {
+                            e => { info.set_error(std.text.show(e)); return -1i32 }
+                        }
+                        let r = info.new_string(resolved)?
+                        defer r.close()
+                        info.set_return(r)
                     } else if sub == "stat_fast" {
                         if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let compact = provide { vaeljs.os_native.Native } {
@@ -2393,7 +2443,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         } else {
                             ""
                         }
-                        let headers = parse_headers_map_json(headers_json) catch {
+                        let header_pairs = parse_headers_pairs_json(headers_json) catch {
                             e => {
                                 info.set_error(std.text.show(e))
                                 return -1i32
@@ -2405,11 +2455,16 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                                 return -1i32
                             }
                             conn_closed = true
-                            vaeljs.server.respond_http_conn_bytes(conn_fd, status, headers, body_bytes.view_of()) catch {
+                            vaeljs.server.respond_http_conn_bytes_pairs(conn_fd, status, header_pairs, body_bytes.view_of()) catch {
                                 e => { info.set_error(std.text.show(e)); return -1i32 }
                             }
                         } else {
                             conn_closed = true
+                            let headers = Map.new<str, str>()
+                            for i in 0..header_pairs.len() {
+                                let pair = header_pairs[i].clone()
+                                headers.insert(pair.0, pair.1)
+                            }
                             let resp = vaeljs.server.HttpResponse { status, headers: move headers, body }
                             vaeljs.server.respond_http_conn(conn_fd, resp) catch {
                                 e => { info.set_error(std.text.show(e)); return -1i32 }

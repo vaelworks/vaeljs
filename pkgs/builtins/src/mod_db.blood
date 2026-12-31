@@ -1248,6 +1248,141 @@ function __isReadOnlyVerb(verb) {
     verb === "EXPLAIN" || verb === "WITH"
   );
 }
+function __parsePragmaAssign(stmt) {
+  // Parses a single statement of the form `PRAGMA [schema.]name = value`.
+  // Trivia (whitespace and comments) is skipped and the `=` must appear
+  // outside any quoted string or parenthesized argument, so a getter such
+  // as `PRAGMA foreign_keys` or a value containing `=` inside quotes can
+  // never be mistaken for an assignment. Returns { name, value } with the
+  // name lowercased, or null when the statement is not a pragma assignment.
+  const s = __StringCtor(stmt);
+  const n = s.length;
+  let i = 0;
+  function isWsAt(pos) {
+    const c = s.charCodeAt(pos);
+    return c === 32 || (c >= 9 && c <= 13);
+  }
+  function skipTrivia() {
+    for (;;) {
+      while (i < n && isWsAt(i)) i += 1;
+      if (i + 1 < n && s.charCodeAt(i) === 45 && s.charCodeAt(i + 1) === 45) {
+        while (i < n && s.charCodeAt(i) !== 10) i += 1;
+        continue;
+      }
+      if (i + 1 < n && s.charCodeAt(i) === 47 && s.charCodeAt(i + 1) === 42) {
+        i += 2;
+        while (i < n && !(s.charCodeAt(i) === 42 && i + 1 < n && s.charCodeAt(i + 1) === 47)) i += 1;
+        i += 2;
+        continue;
+      }
+      return;
+    }
+  }
+  function readWord() {
+    skipTrivia();
+    let j = i;
+    while (j < n) {
+      const c = s.charCodeAt(j);
+      const isWord = (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95 || (j > i && c >= 48 && c <= 57);
+      if (!isWord) break;
+      j += 1;
+    }
+    const w = s.slice(i, j);
+    i = j;
+    return w;
+  }
+  function readNameToken() {
+    skipTrivia();
+    if (i >= n) return "";
+    const c = s.charCodeAt(i);
+    if (c === 34 || c === 96 || c === 91) {
+      const close = c === 91 ? 93 : c;
+      i += 1;
+      let j = i;
+      while (j < n && s.charCodeAt(j) !== close) j += 1;
+      const w = s.slice(i, j);
+      i = j < n ? j + 1 : j;
+      return w;
+    }
+    return readWord();
+  }
+  const verb = readWord();
+  if (verb.toUpperCase() !== "PRAGMA") return null;
+  let name = readNameToken();
+  if (!name) return null;
+  skipTrivia();
+  if (i < n && s.charCodeAt(i) === 46) {
+    i += 1;
+    const part = readNameToken();
+    if (part) name = name + "." + part;
+    skipTrivia();
+  }
+  if (i >= n || s.charCodeAt(i) !== 61) return null;
+  i += 1;
+  // Preserve the raw value token exactly (including any outer quotes,
+  // so `PRAGMA encoding = 'UTF-8'` replays as valid SQL); trailing
+  // `--` / `/* */` comments and a terminating `;` are not part of it.
+  skipTrivia();
+  let value = "";
+  if (i < n) {
+    const qc = s.charCodeAt(i);
+    if (qc === 39 || qc === 34) {
+      const startQ = i;
+      i += 1;
+      while (i < n) {
+        if (s.charCodeAt(i) === qc) {
+          if (i + 1 < n && s.charCodeAt(i + 1) === qc) { i += 2; continue; }
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      value = s.slice(startQ, i);
+    } else {
+      const startV = i;
+      while (i < n) {
+        const c = s.charCodeAt(i);
+        if (isWsAt(i) || c === 59) break;
+        if (c === 45 && i + 1 < n && s.charCodeAt(i + 1) === 45) break;
+        if (c === 47 && i + 1 < n && s.charCodeAt(i + 1) === 42) break;
+        i += 1;
+      }
+      value = s.slice(startV, i);
+    }
+  }
+  return { name: name.toLowerCase(), value: value };
+}
+function __recordPragmaSetup(conn, stmt) {
+  // Persists a `PRAGMA name = value` assignment into conn.setup (replacing
+  // any prior assignment of the same pragma) so later host calls, which
+  // open a fresh connection per batch, replay the same configuration.
+  const parsed = __parsePragmaAssign(stmt);
+  if (parsed === null) return;
+  const kept = [];
+  for (let k = 0; k < conn.setup.length; k++) {
+    const existing = __parsePragmaAssign(conn.setup[k]);
+    if (existing === null || existing.name !== parsed.name) kept[kept.length] = conn.setup[k];
+  }
+  kept[kept.length] = "PRAGMA " + parsed.name + " = " + parsed.value;
+  conn.setup = kept;
+}
+function __noteStmtEffects(conn, stmt) {
+  // Mirrors the replay-guard flag updates __execSql historically performed
+  // inline for :memory: logs; shared by the exec and query paths so writes
+  // issued through query() arm the same guards.
+  try {
+    if (conn.__vaelHasTrigger === false && stmt.length > 0 && (stmt[0] === "C" || stmt[0] === "c" || stmt[0] === "-" || stmt[0] === "/")) {
+      try { if (__isCreateTriggerStmt(stmt)) conn.__vaelHasTrigger = true; } catch (ignoredTrig) {}
+    }
+    if (typeof conn.__vaelHasFkRef === "boolean" && conn.__vaelHasFkRef === false) {
+      const upStmt = __StringCtor(stmt).toUpperCase();
+      if (upStmt.indexOf("REFERENCES") !== -1 || upStmt.indexOf("FOREIGN KEY") !== -1) conn.__vaelHasFkRef = true;
+    }
+    if (typeof conn.__vaelHasAutoInc === "boolean" && conn.__vaelHasAutoInc === false) {
+      if (__StringCtor(stmt).toUpperCase().indexOf("AUTOINCREMENT") !== -1) conn.__vaelHasAutoInc = true;
+    }
+  } catch (ignoredEffects) {}
+}
 
 // ---------------------------------------------------------------------
 // SQLite connection store over op 18 (exec) and op 25 (query)
@@ -3425,19 +3560,9 @@ function __execSql(conn, sql) {
       }
       __arrPush.call(conn.log, stmt);
       try { if (conn.__vaelHasRowidFunc !== true && __stmtHasRowidFunc(stmt)) conn.__vaelHasRowidFunc = true; } catch (ignoredRowid) {}
-      if (conn.__vaelHasTrigger === false && stmt.length > 0 && (stmt[0] === "C" || stmt[0] === "c" || stmt[0] === "-" || stmt[0] === "/")) {
-        try { if (__isCreateTriggerStmt(stmt)) conn.__vaelHasTrigger = true; } catch (ignoredTrig) {}
-      }
-      try {
-        if (typeof conn.__vaelHasFkRef === "boolean" && conn.__vaelHasFkRef === false) {
-          const upStmt = __StringCtor(stmt).toUpperCase();
-          if (upStmt.indexOf("REFERENCES") !== -1 || upStmt.indexOf("FOREIGN KEY") !== -1) conn.__vaelHasFkRef = true;
-        }
-        if (typeof conn.__vaelHasAutoInc === "boolean" && conn.__vaelHasAutoInc === false) {
-          if (__StringCtor(stmt).toUpperCase().indexOf("AUTOINCREMENT") !== -1) conn.__vaelHasAutoInc = true;
-        }
-      } catch (ignoredFkAuto) {}
+      __noteStmtEffects(conn, stmt);
     }
+    try { if (!__isMemoryPath(conn.path)) __recordPragmaSetup(conn, stmt); } catch (ignoredPragma) {}
     affected += result;
   }
   return affected;
@@ -3453,6 +3578,25 @@ function __querySql(conn, sql) {
     throw __annotateStmtError(e, sql);
   }
   const rows = __jsonParse(__StringCtor(raw));
+  // Write statements executed through the query path (e.g. an
+  // `UPDATE ... RETURNING` via sql``.first()`) ran against this query's
+  // ephemeral replay only. For in-memory connections the replay log is
+  // the database, so record the statement(s) or the write is lost.
+  try {
+    // Mirror __execSql at statement granularity: write detection, replay
+    // guard flags, and pragma persistence apply per statement, so a
+    // mixed script such as `SELECT 1; INSERT ...` through query() is
+    // logged (for :memory:) exactly like the exec path would log it.
+    const stmts = __splitStatements(sql);
+    for (let i = 0; i < stmts.length; i++) {
+      const st = stmts[i];
+      if (__isCommentOnly(st)) continue;
+      __noteStmtEffects(conn, st);
+      if (!__isMemoryPath(conn.path)) __recordPragmaSetup(conn, st);
+      const verb = __firstVerb(st);
+      if ((!__isReadOnlyVerb(verb) || __parsePragmaAssign(st) !== null) && __isMemoryPath(conn.path)) __arrPush.call(conn.log, st);
+    }
+  } catch (ignoredQueryLog) {}
   return __mapDeclaredTypes(conn, sql, rows);
 }
 function __pragmaTableInfo(conn, table) {
@@ -3638,7 +3782,24 @@ function __execRaw(conn, sql, params, opts, forExecute) {
   const bound = __bindRawParams(sql, params === undefined ? null : params, allowUnused);
   const finalSql = __inlineParams(bound.sql, bound.values);
   const verb = __firstVerb(finalSql);
-  if (forExecute && __isReadOnlyVerb(verb)) {
+  // PRAGMA assignments (e.g. `PRAGMA foreign_keys = ON`) are configuration
+  // writes, not reads; getter pragmas without `=` stay read-only here. The
+  // assignment is parsed properly (single statement, `=` outside quotes
+  // and comments) so a SELECT whose text contains `=` can never
+  // masquerade as a pragma assignment.
+  let isPragmaAssign = false;
+  {
+    const pragmaStmts = __splitStatements(finalSql);
+    let nonCommentCount = 0;
+    let firstIsPragmaAssign = false;
+    for (let pi = 0; pi < pragmaStmts.length; pi++) {
+      if (__isCommentOnly(pragmaStmts[pi])) continue;
+      nonCommentCount += 1;
+      if (nonCommentCount === 1) firstIsPragmaAssign = __parsePragmaAssign(pragmaStmts[pi]) !== null;
+    }
+    isPragmaAssign = nonCommentCount === 1 && firstIsPragmaAssign;
+  }
+  if (forExecute && __isReadOnlyVerb(verb) && !isPragmaAssign) {
     throw __adapterError(
       "DATABASE",
       "execute() cannot run a read-only statement",

@@ -2088,7 +2088,32 @@ export function createTemplateSet(options) {
       _validateTemplateName(name);
       _validateString(source, "template source");
       const nodes = _prepareNodes(source, opts);
+      // Validate every top-level {{define}} block (bounds and name)
+      // BEFORE mutating the set, so an unclosed or invalid define fails
+      // atomically: neither the source template nor any earlier define
+      // from the same add() call is registered.
+      const pendingDefines = [];
+      for (let di = 0; di < nodes.length; di++) {
+        const dnode = nodes[di];
+        if (dnode.type !== "action") continue;
+        if (/^define\\b/.test(dnode.body)) {
+          const bounds = _findBlockBounds(nodes, di);
+          const parsed = _parseQuotedName(dnode.body.slice(6));
+          if (!parsed) throw _tmplError("PARSE", "Invalid {{define}} name");
+          _validateTemplateName(parsed.name);
+          pendingDefines.push([parsed.name, nodes.slice(di + 1, bounds.endIdx)]);
+          di = bounds.endIdx;
+        }
+      }
       templates.set(name, nodes);
+      // Register top-level {{define}} blocks as named templates in the
+      // set (Go text/template semantics), so a file whose body is a
+      // single define is invocable by that define's name, and
+      // cross-file {{template "x"}} / {{block "x"}} resolution finds
+      // define bodies rather than defining files' top-level nodes.
+      for (let di = 0; di < pendingDefines.length; di++) {
+        templates.set(pendingDefines[di][0], pendingDefines[di][1]);
+      }
       return this;
     },
     enumerable: true,

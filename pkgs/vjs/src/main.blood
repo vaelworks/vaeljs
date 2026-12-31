@@ -14,11 +14,12 @@ Usage:
   vjs check <file...>
   vjs info <file>
   vjs task [name]
-  vjs tasks
+  vjs tasks [name]
   vjs add [--init] [--path <subdir>] <key> <target>
   vjs remove <key>
   vjs install [--lockfile <path>] [--cas <dir>]
   vjs db <parse|redact|migration> <arg>
+  vjs db migrate <status|plan|up|down> [--db <path>] [--dir <dir>] [--module <name>]
   vjs repl
   vjs types [--out <dir>]
   vjs lsp [--fallback <cmd>] [--fallback-arg <arg>] [--fallback-ts] [--enable-path <path>] [--disable-path <path>] [-- <cmd> [args...]]
@@ -395,6 +396,165 @@ priv fn build_test_runner(filter: Option<str>) -> str {
     }
     out.push_str(" }); export const res = { passed: s.passed, failed: s.failed, skipped: s.skipped, total: s.total, pending: s.pending, unhandled: s.unhandled, unsettled: s.unsettled };")
     out.to_str() ?? ""
+}
+
+
+/// Returns `s[0..end]` as an owned string (empty when `end` is 0).
+priv fn str_prefix_upto(s: str, end: u64) -> str {
+    if end == 0u64 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end)
+    b.push_str(s[0..end])
+    b.to_str() ?? ""
+}
+
+/// Expands a simple single-segment test glob such as `"tests/*.test.ts"`
+/// against the filesystem, returning matching paths sorted by file name.
+/// Patterns without `*`, unsupported deep globs, and patterns with no
+/// matches are returned unchanged so the caller surfaces the usual error.
+priv fn expand_test_glob(pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let single = Vec.new<str>()
+    single.push(pattern.clone())
+    let star: u64 = 0u64
+    let has_star = false
+    let i: u64 = 0u64
+    while i < pattern.len() {
+        if pattern.byte(i) == '*' {
+            star = i
+            has_star = true
+            break
+        }
+        i += 1u64
+    }
+    if !has_star {
+        return single
+    }
+    let suffix = str_suffix_from(pattern, star + 1u64)
+    if suffix.contains("/") {
+        return single
+    }
+    let prefix = str_prefix_upto(pattern, star)
+    let slash: u64 = 0u64
+    let has_slash = false
+    let j: u64 = 0u64
+    while j < prefix.len() {
+        if prefix.byte(j) == '/' {
+            slash = j
+            has_slash = true
+        }
+        j += 1u64
+    }
+    let dir = if has_slash {
+        if slash == 0u64 { "/" } else { str_prefix_upto(prefix, slash) }
+    } else {
+        "."
+    }
+    let name_prefix = if has_slash { str_suffix_from(prefix, slash + 1u64) } else { prefix.clone() }
+    let entries = std.sys.Fs.list(dir) catch {
+        std.sys.IoError { .. } => return single,
+    }
+    let names = Vec.new<str>()
+    for idx in 0..entries.len() {
+        let name = entries[idx].name.clone()
+        if entries[idx].kind != std.sys.FileKind.Dir && !name.contains("/") && name.starts_with(name_prefix) && name.ends_with(suffix) && name.len() >= name_prefix.len() + suffix.len() {
+            names.push(name)
+        }
+    }
+    if names.is_empty() {
+        return single
+    }
+    names.sort()
+    let out = Vec.new<str>()
+    for name in names {
+        if dir == "." {
+            out.push(name.clone())
+        } else {
+            out.push("$dir/$name")
+        }
+    }
+    out
+}
+
+/// Resolves a manifest-relative database path against `manifest_dir`.
+/// Empty paths, `:memory:`, and absolute paths pass through unchanged.
+priv fn resolve_manifest_rel(manifest_dir: str, p: str) -> str {
+    if p.is_empty() || p == ":memory:" || p.starts_with("/") {
+        return p.clone()
+    }
+    std.path.normalize(std.path.join(manifest_dir, p))
+}
+
+/// Parameters for the built-in `db migrate` driver module.
+@derive(Eq, Show)
+priv struct DbMigrateJob {
+    action: str,
+    db_path: str,
+    migrations_dir: str,
+    module_name: str,
+    managed_objects: Vec<str>,
+}
+
+/// Builds the built-in ESM driver executed by `db migrate <action>` on a
+/// fresh runtime. The driver opens the SQLite database via `vael:db`,
+/// invokes the matching `vael:db/migrate` operation, prints a
+/// human-readable summary, and always closes the handle.
+priv fn build_db_migrate_driver(job: DbMigrateJob) -> str {
+    let out = std.bytes.Bytes.with_capacity(1536)
+    out.push_str("import { openSqlite } from 'vael:db';\n")
+    out.push_str("import { status, plan, up, down } from 'vael:db/migrate';\n")
+    out.push_str("const action = ")
+    out.push_str(vaeljs.swc.js_string_literal(job.action))
+    out.push_str(";\nconst dbPath = ")
+    out.push_str(vaeljs.swc.js_string_literal(job.db_path))
+    out.push_str(";\nconst migrationsDir = ")
+    out.push_str(vaeljs.swc.js_string_literal(job.migrations_dir))
+    out.push_str(";\nconst opts = {};\n")
+    if !job.module_name.is_empty() {
+        out.push_str("opts.module = ")
+        out.push_str(vaeljs.swc.js_string_literal(job.module_name))
+        out.push_str(";\n")
+    }
+    if !job.managed_objects.is_empty() {
+        out.push_str("opts.managedObjects = [")
+        for idx in 0..job.managed_objects.len() {
+            if idx > 0u64 {
+                out.push_str(", ")
+            }
+            out.push_str(vaeljs.swc.js_string_literal(job.managed_objects.get(idx) ?? ""))
+        }
+        out.push_str("];\n")
+    }
+    out.push_str("const db = await openSqlite(dbPath);\ntry {\n")
+    out.push_str("if (action === 'status') { const r = await status(db, migrationsDir, opts);")
+    out.push_str("console.log('database: ' + dbPath); console.log('migrations: ' + migrationsDir); console.log('module: ' + r.module); console.log('driver: ' + r.driver); console.log('initialized: ' + r.initialized); console.log('healthy: ' + r.healthy);")
+    out.push_str("console.log('current version: ' + (r.currentVersion === null ? 'none' : r.currentVersion));")
+    out.push_str("console.log('applied: ' + r.applied.length); for (const m of r.applied) { console.log('  applied ' + m.version + ' ' + (m.name || '')); }")
+    out.push_str("console.log('pending: ' + r.pending.length); for (const m of r.pending) { console.log('  pending ' + m.version + ' ' + m.name); }")
+    out.push_str("if (r.drift) { console.log('drift: ' + r.drift.kind + ' ' + r.drift.message); } if (r.dirty) { console.log('dirty: ' + r.dirty.direction + ' ' + r.dirty.stage + ' version ' + r.dirty.version); }")
+    out.push_str("} else if (action === 'plan') { const r = await plan(db, migrationsDir, opts);")
+    out.push_str("console.log('database: ' + dbPath); console.log('migrations: ' + migrationsDir); console.log('direction: ' + r.direction);")
+    out.push_str("console.log('current version: ' + (r.currentVersion === null ? 'none' : r.currentVersion)); console.log('target version: ' + (r.targetVersion === null ? 'none' : r.targetVersion));")
+    out.push_str("console.log('steps: ' + r.steps.length); for (const s of r.steps) { console.log('  ' + s.version + ' ' + s.name); } if (r.steps.length === 0) { console.log('no pending migrations'); }")
+    out.push_str("} else { const r = action === 'up' ? await up(db, migrationsDir, opts) : await down(db, migrationsDir, opts);")
+    out.push_str("console.log(action + ' complete'); console.log('direction: ' + r.direction); console.log('applied: ' + r.applied.length); for (const m of r.applied) { console.log('  applied ' + m.version + ' ' + (m.name || '')); }")
+    out.push_str("console.log('current version: ' + (r.currentVersion === null ? 'none' : r.currentVersion)); }")
+    out.push_str("} finally { await db.close(); }\n")
+    out.to_str() ?? ""
+}
+
+/// Discovers a manifest for a script `target`: walks up from the target's
+/// directory first (so workspace members inherit the workspace root via
+/// `Manifest.from_path`), falling back to discovery from the cwd.
+priv fn discover_manifest_for_file(target: str) -> Option<str> needs { std.sys.Fs } {
+    let hint_raw = std.path.parent(target) catch {
+        NotFound { .. } => return vaeljs.manifest.discover_manifest("."),
+    }
+    let hint = if hint_raw.is_empty() { "." } else { hint_raw }
+    if vaeljs.manifest.discover_manifest(hint) is .Some(found) {
+        return .Some(found)
+    }
+    vaeljs.manifest.discover_manifest(".")
 }
 
 /// Builds the `process.argv` vector for a script run:
@@ -896,6 +1056,68 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             }
         }
 
+        // Fetch locked npm packages missing from the project CAS (using each
+        // lock entry's tarball URL + SRI integrity) so the materialization
+        // below can populate node_modules.
+        if lock.packages.len() > 0u64 {
+            let cas_pkg_keys = lock.packages.keys()
+            cas_pkg_keys.sort()
+            for cas_pkg_key in cas_pkg_keys {
+                let .Some(cas_pkg) = lock.packages.get_view_str(cas_pkg_key.clone()) else { continue }
+                if cas_pkg.tarball_url.is_empty() { continue }
+                let cas_dir_name = vaeljs.npm.safe_cas_dir_name(cas_pkg.name.clone(), cas_pkg.version.clone()) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vjs install: ${std.text.show(e)}")
+                        return 1u8
+                    }
+                }
+                let cas_entry = std.path.join(cas_dir, cas_dir_name)
+                let cas_entry_exists = std.sys.Fs.exists(cas_entry) catch {
+                    std.sys.IoError { .. } => false,
+                }
+                if cas_entry_exists { continue }
+                let cas_pkg_name = cas_pkg.name.clone()
+                let cas_pkg_version = cas_pkg.version.clone()
+                let cas_tarball_url = cas_pkg.tarball_url.clone()
+                let cas_integrity = cas_pkg.integrity.clone()
+                // The lockfile is untrusted input: never fetch a tarball
+                // URL that is plaintext HTTP or an SSRF/private host.
+                let _validated_tarball_host = vaeljs.remote.validate_remote_url(cas_tarball_url) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vjs install: refusing to download tarball for $cas_pkg_name: unsafe or invalid tarball_url: ${std.text.show(e)}")
+                        return 1u8
+                    }
+                }
+                let tgz_bytes: Vec<u8> = try {
+                    provide { tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                        let req = http.ClientRequest.get(cas_tarball_url).with_max_response_bytes(64 * 1024 * 1024)
+                        let resp = http.Client.execute(req) catch {
+                            e => fail vaeljs.npm.NpmError.IoError { operation: "download", reason: std.text.show(e) },
+                        }
+                        let status = resp.status
+                        if status < 200u16 || status >= 300u16 {
+                            fail vaeljs.npm.NpmError.InvalidLockfile { reason: "failed to download npm tarball for $cas_pkg_name (HTTP $status)" }
+                        }
+                        let bytes_view = resp.bytes()
+                        let owned = std.bytes.Bytes.with_capacity(bytes_view.len())
+                        owned.push_bytes(bytes_view)
+                        std.bytes.Bytes.into_vec(move owned)
+                    }
+                } catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vjs install: failed to download $cas_tarball_url for $cas_pkg_name: ${std.text.show(e)}")
+                        return 1u8
+                    }
+                }
+                let _extracted = vaeljs.npm.extract_tarball_to_cas(cas_dir, cas_pkg_name, cas_pkg_version, tgz_bytes.view_of(), cas_integrity) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vjs install: ${std.text.show(e)}")
+                        return 1u8
+                    }
+                }
+            }
+        }
+
         let pkg_count = lock.packages.len()
         if lock_dirty || (lock_created && ext_count > 0u64) {
             std.sys.write_text(lockfile, vaeljs.npm.render_lockfile(lock)) catch {
@@ -971,7 +1193,9 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 std.sys.Stdio.eprintln("usage: vjs test [--filter <pattern>] <file...>")
                 return 2u8
             } else if !a.is_empty() {
-                files.push(move a)
+                for expanded in expand_test_glob(a) {
+                    files.push(expanded.clone())
+                }
             }
             idx += 1
         }
@@ -1165,6 +1389,187 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     if first == "db" {
         let sub = raw_args.get(1) ?? ""
         let arg = raw_args.get(2) ?? ""
+        if sub == "migrate" {
+            let action = arg
+            if action == "--help" || action == "-h" {
+                write_line("usage: vjs db migrate <status|plan|up|down> [--db <path>] [--dir <dir>] [--module <name>]")
+                return 0u8
+            }
+            if action != "status" && action != "plan" && action != "up" && action != "down" {
+                std.sys.Stdio.eprintln("vjs db migrate: unknown action '$action' (expected status, plan, up, or down)")
+                std.sys.Stdio.eprintln("usage: vjs db migrate <status|plan|up|down> [--db <path>] [--dir <dir>] [--module <name>]")
+                return 2u8
+            }
+            let db_flag = ""
+            let dir_flag = ""
+            let module_flag = ""
+            let midx: u64 = 3
+            while midx < raw_args.len() {
+                let a = raw_args.get(midx) ?? ""
+                if a == "--help" || a == "-h" {
+                    write_line("usage: vjs db migrate <status|plan|up|down> [--db <path>] [--dir <dir>] [--module <name>]")
+                    return 0u8
+                } else if a == "--db" || a == "--database" {
+                    if midx + 1u64 >= raw_args.len() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --db requires a value")
+                        return 2u8
+                    }
+                    let v = raw_args.get(midx + 1u64) ?? ""
+                    if v.is_empty() || v.starts_with("-") {
+                        std.sys.Stdio.eprintln("vjs db migrate: --db requires a value")
+                        return 2u8
+                    }
+                    db_flag = v
+                    midx += 2u64
+                    continue
+                } else if a.starts_with("--db=") {
+                    let v = str_suffix_from(a, 5u64)
+                    if v.is_empty() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --db requires a value")
+                        return 2u8
+                    }
+                    db_flag = v
+                } else if a.starts_with("--database=") {
+                    let v = str_suffix_from(a, 11u64)
+                    if v.is_empty() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --db requires a value")
+                        return 2u8
+                    }
+                    db_flag = v
+                } else if a == "--dir" || a == "--migrations-dir" || a == "--migrationsDir" {
+                    if midx + 1u64 >= raw_args.len() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --dir requires a value")
+                        return 2u8
+                    }
+                    let v = raw_args.get(midx + 1u64) ?? ""
+                    if v.is_empty() || v.starts_with("-") {
+                        std.sys.Stdio.eprintln("vjs db migrate: --dir requires a value")
+                        return 2u8
+                    }
+                    dir_flag = v
+                    midx += 2u64
+                    continue
+                } else if a.starts_with("--dir=") {
+                    let v = str_suffix_from(a, 6u64)
+                    if v.is_empty() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --dir requires a value")
+                        return 2u8
+                    }
+                    dir_flag = v
+                } else if a.starts_with("--migrations-dir=") {
+                    let v = str_suffix_from(a, 17u64)
+                    if v.is_empty() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --dir requires a value")
+                        return 2u8
+                    }
+                    dir_flag = v
+                } else if a.starts_with("--migrationsDir=") {
+                    let v = str_suffix_from(a, 16u64)
+                    if v.is_empty() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --dir requires a value")
+                        return 2u8
+                    }
+                    dir_flag = v
+                } else if a == "--module" {
+                    if midx + 1u64 >= raw_args.len() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --module requires a value")
+                        return 2u8
+                    }
+                    let v = raw_args.get(midx + 1u64) ?? ""
+                    if v.is_empty() || v.starts_with("-") {
+                        std.sys.Stdio.eprintln("vjs db migrate: --module requires a value")
+                        return 2u8
+                    }
+                    module_flag = v
+                    midx += 2u64
+                    continue
+                } else if a.starts_with("--module=") {
+                    let v = str_suffix_from(a, 9u64)
+                    if v.is_empty() {
+                        std.sys.Stdio.eprintln("vjs db migrate: --module requires a value")
+                        return 2u8
+                    }
+                    module_flag = v
+                } else {
+                    std.sys.Stdio.eprintln("vjs db migrate: unknown flag '$a'")
+                    std.sys.Stdio.eprintln("usage: vjs db migrate <status|plan|up|down> [--db <path>] [--dir <dir>] [--module <name>]")
+                    return 2u8
+                }
+                midx += 1u64
+            }
+            let manifest = vaeljs.manifest.Manifest.empty()
+            let manifest_dir = "."
+            if vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
+                let parsed = vaeljs.manifest.Manifest.from_path(mpath) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vjs db migrate: failed to load manifest $mpath: ${std.text.show(e)}")
+                        return 1u8
+                    }
+                }
+                manifest = parsed
+                manifest_dir = std.path.parent(mpath) catch { NotFound { .. } => "." }
+                if manifest_dir.is_empty() {
+                    manifest_dir = "."
+                }
+            }
+            let cfg_driver = "sqlite"
+            let db_path = ""
+            let migrations_dir = "./migrations"
+            let module_name = ""
+            let managed_objects = Vec.new<str>()
+            if manifest.db is .Some(cfg) {
+                if !cfg.driver.is_empty() {
+                    cfg_driver = cfg.driver.clone()
+                }
+                if !cfg.database.is_empty() {
+                    db_path = resolve_manifest_rel(manifest_dir, cfg.database)
+                }
+                if !cfg.migrations_dir.is_empty() {
+                    migrations_dir = resolve_manifest_rel(manifest_dir, cfg.migrations_dir)
+                }
+                if cfg.module is .Some(mname) {
+                    module_name = mname.clone()
+                }
+                managed_objects = cfg.managed_objects.clone()
+            }
+            if !db_flag.is_empty() {
+                db_path = db_flag
+            }
+            if !dir_flag.is_empty() {
+                migrations_dir = dir_flag
+            }
+            if !module_flag.is_empty() {
+                module_name = module_flag
+            }
+            if db_path.is_empty() {
+                std.sys.Stdio.eprintln("vjs db migrate: no database path configured: pass --db <path> or set db.database in vael.jsonc")
+                std.sys.Stdio.eprintln("usage: vjs db migrate <status|plan|up|down> [--db <path>] [--dir <dir>] [--module <name>]")
+                return 2u8
+            }
+            if cfg_driver != "sqlite" {
+                std.sys.Stdio.eprintln("vjs db migrate: unsupported db driver '$cfg_driver' (only sqlite is supported)")
+                return 1u8
+            }
+            let driver_src = build_db_migrate_driver(DbMigrateJob { action, db_path, migrations_dir, module_name, managed_objects })
+            let rt = vaeljs.core.Runtime.with_manifest(vaeljs.module_policy.Permissions.allow_all(), manifest, manifest_dir) catch {
+                e => {
+                    std.sys.Stdio.eprintln("vjs db migrate: runtime init failed: ${std.text.show(e)}")
+                    return 1u8
+                }
+            }
+            defer rt.close()
+            let _ = rt.eval_module(driver_src, "<db-migrate>") catch {
+                e => {
+                    let msg = std.text.show(e)
+                    if extract_process_exit_code(msg) is .Some(code) {
+                        return code
+                    }
+                    std.sys.Stdio.eprintln("vjs db migrate: $msg")
+                    return 1u8
+                }
+            }
+            return 0u8
+        }
         if sub.is_empty() || arg.is_empty() {
             std.sys.Stdio.eprintln("vjs db: usage: vjs db <parse|redact|migration> <arg>")
             return 2u8
@@ -1210,6 +1615,11 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 
     if first == "task" || first == "tasks" {
         let task_name = raw_args.get(1) ?? ""
+        if task_name == "--help" || task_name == "-h" {
+            write_line("usage: vjs task [name]")
+            write_line("usage: vjs tasks [name]")
+            return 0u8
+        }
         let .Some(mpath) = vaeljs.manifest.discover_manifest(".") else {
             std.sys.Stdio.eprintln("vjs: no vaeljs.jsonc / vael.jsonc manifest found")
             return 1u8
@@ -1220,7 +1630,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 return 1u8
             }
         }
-        if first == "tasks" || task_name.is_empty() {
+        if task_name.is_empty() {
             let keys = m.tasks.keys_view()
             for k in keys {
                 let v = m.tasks.lookup(k) ?? ""
@@ -1418,7 +1828,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 
     let manifest = vaeljs.manifest.Manifest.empty()
     let manifest_dir = "."
-    if !no_config && vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
+    if !no_config && discover_manifest_for_file(target) is .Some(mpath) {
         if (try vaeljs.manifest.Manifest.from_path(mpath)) is .Ok(parsed) {
             manifest = parsed
             manifest_dir = std.path.parent(mpath) catch { NotFound { .. } => "." }

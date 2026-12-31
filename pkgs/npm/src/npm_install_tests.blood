@@ -1280,3 +1280,52 @@ test "safe_cas_dir_name rejects scoped traversal, extra slash, uppercase, and ba
         assert(!r)
     }
 }
+
+test "lockfile parser accepts specifiers map, tarballUrl alias, treeSha256, and key-derived names" {
+    let doc = "{\"version\":2,\"specifiers\":{\"jose@^6\":\"jose@6.3.1\"},\"packages\":{\"jose@6.3.1\":{\"version\":\"6.3.1\",\"integrity\":\"sha512-abc=\",\"treeSha256\":\"beef\",\"tarballUrl\":\"https://registry.npmjs.org/jose/-/jose-6.3.1.tgz\",\"dependencies\":{}}}}"
+    let lock = parse_lockfile(doc)?
+    assert(lock.version == 2u32)
+    assert(lock.packages.len() == 1u64)
+    let .Some(pkg) = lock.packages.get_view_str("jose@6.3.1") else { assert(false); LockedPackage { name: "", version: "", integrity: "", tarball_url: "", dependencies: Map.new<str, str>() } }
+    assert(pkg.name == "jose")
+    assert(pkg.version == "6.3.1")
+    assert(pkg.integrity == "sha512-abc=")
+    assert(pkg.tarball_url == "https://registry.npmjs.org/jose/-/jose-6.3.1.tgz")
+
+    let scoped = parse_lockfile("{\"version\":2,\"packages\":{\"@types/node@22.0.0\":{\"version\":\"22.0.0\",\"integrity\":\"sha512-x\"}}}")?
+    let .Some(spkg) = scoped.packages.get_view_str("@types/node@22.0.0") else { assert(false); LockedPackage { name: "", version: "", integrity: "", tarball_url: "", dependencies: Map.new<str, str>() } }
+    assert(spkg.name == "@types/node")
+    assert(spkg.tarball_url == "")
+}
+
+test "lockfile rejects packages carrying both tarball_url and tarballUrl" {
+    for doc in [
+        "{\"version\":2,\"packages\":{\"a@1.0.0\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"sha512-x\",\"tarball_url\":\"https://x/a.tgz\",\"tarballUrl\":\"https://y/a.tgz\"}}}",
+        "{\"version\":2,\"packages\":{\"a@1.0.0\":{\"name\":\"a\",\"version\":\"1.0.0\",\"integrity\":\"sha512-x\",\"tarballUrl\":\"https://y/a.tgz\",\"tarball_url\":\"https://x/a.tgz\"}}}",
+    ] {
+        let rejected = try { let _ = parse_lockfile(doc)?; false } catch { NpmError.InvalidLockfile { .. } => true, _ => ? }
+        assert(rejected)
+    }
+    let dup_spec = "{\"version\":2,\"specifiers\":{\"a@^1\":\"a@1.0.0\",\"a@^1\":\"a@1.0.1\"},\"packages\":{}}"
+    let rejected_spec = try { let _ = parse_lockfile(dup_spec)?; false } catch { NpmError.InvalidLockfile { .. } => true, _ => ? }
+    assert(rejected_spec)
+}
+
+test "lockfile preserves specifiers and treeSha256 through render round-trip" {
+    let doc = "{\"version\":2,\"specifiers\":{\"jose@^6\":\"jose@6.3.1\"},\"packages\":{\"jose@6.3.1\":{\"version\":\"6.3.1\",\"integrity\":\"sha512-abc=\",\"treeSha256\":\"beef\",\"tarballUrl\":\"https://registry.npmjs.org/jose/-/jose-6.3.1.tgz\",\"dependencies\":{}}}}"
+    let lock = parse_lockfile(doc)?
+    assert(lock.specifiers.lookup("jose@^6") == .Some("jose@6.3.1"))
+    let .Some(pkg) = lock.packages.get_view_str("jose@6.3.1") else { assert(false); LockedPackage { name: "", version: "", integrity: "", tarball_url: "", dependencies: Map.new<str, str>() } }
+    assert(pkg.tree_sha256 == "beef")
+
+    let rendered = render_lockfile(lock)
+    assert(rendered.contains("\"specifiers\""))
+    assert(rendered.contains("\"jose@^6\": \"jose@6.3.1\""))
+    assert(rendered.contains("\"treeSha256\": \"beef\""))
+
+    let reparsed = parse_lockfile(rendered)?
+    assert(reparsed.specifiers.lookup("jose@^6") == .Some("jose@6.3.1"))
+    let .Some(pkg2) = reparsed.packages.get_view_str("jose@6.3.1") else { assert(false); LockedPackage { name: "", version: "", integrity: "", tarball_url: "", dependencies: Map.new<str, str>() } }
+    assert(pkg2.tree_sha256 == "beef")
+    assert(render_lockfile(reparsed) == rendered)
+}

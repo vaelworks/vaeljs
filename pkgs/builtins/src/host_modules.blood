@@ -2068,6 +2068,12 @@ export function realpathSync(path) {
   if (!_rawExists(p)) {
     throw new NotFoundError("No such file or directory: " + p);
   }
+  try {
+    const nativeReal = _op(39, "realpath", p);
+    if (typeof nativeReal === "string" && nativeReal) return nativeReal;
+  } catch (realpathErr) {
+    if (realpathErr && (realpathErr.code === "VAEL_PERMISSION_DENIED" || String(realpathErr.message ? realpathErr.message : realpathErr).indexOf("VAEL_PERMISSION_DENIED") !== -1)) throw realpathErr;
+  }
   if (!_isWin) {
     try {
       const r = _runCmd("realpath -- " + _quoteArg(p));
@@ -6547,6 +6553,7 @@ export default { parse };
 """
 
 pub const MOD_HTTP_JS: str = """
+import { readFileSync as _staticReadFileSync, statSync as _staticStatSync } from "vael:fs";
 export const fetch = globalThis.fetch;
 export const Headers = globalThis.Headers;
 export const Request = globalThis.Request;
@@ -6599,77 +6606,1059 @@ function _makeResponse(body, init, contentType) {
 }
 
 export function text(body, init) {
-  return _makeResponse(body, init, "text/plain; charset=utf-8");
+  return _makeHttpResponse(body, init, "text/plain; charset=utf-8");
 }
 
 export function html(body, init) {
-  return _makeResponse(body, init, "text/html; charset=utf-8");
+  return _makeHttpResponse(body, init, "text/html; charset=utf-8");
 }
 
 export function json(data, init) {
-  const body = data === undefined ? "" : JSON.stringify(data);
-  return _makeResponse(body === undefined ? "" : body, init, "application/json");
+  if (data === undefined) throw new TypeError("json() data must not be undefined");
+  const body = JSON.stringify(data);
+  if (body === undefined) throw new TypeError("json() data is not JSON-serializable");
+  return _makeHttpResponse(body, init, "application/json; charset=utf-8");
 }
+
+// ---- vael:http router surface (ServeMux, HttpRequest/HttpResponse) ----
+const _TOKEN_CHARS = "!#$%&'*+-.^_`|~0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+
+function _isTokenString(s) {
+  if (typeof s !== "string" || s.length === 0) return false;
+  for (let i = 0; i < s.length; i++) {
+    if (_TOKEN_CHARS.indexOf(s.charAt(i)) === -1) return false;
+  }
+  return true;
+}
+
+function _validateHeaderPair(name, value) {
+  const n = String(name);
+  const v = String(value);
+  if (!_isTokenString(n)) throw new Error("VAEL_HTTP_INVALID_HEADER: invalid header name " + n);
+  if (v.indexOf("\\r") !== -1 || v.indexOf("\\n") !== -1) throw new Error("VAEL_HTTP_INVALID_HEADER: invalid header value for " + n);
+  return [n.toLowerCase(), v];
+}
+
+function _headerPairs(init) {
+  const out = [];
+  if (init === null || init === undefined) return out;
+  if (typeof Headers !== "undefined" && init instanceof Headers) {
+    try {
+      const sc = typeof init.getSetCookie === "function" ? init.getSetCookie() : null;
+      init.forEach(function (v, k) {
+        if (String(k).toLowerCase() === "set-cookie" && sc && sc.length > 0) return;
+        out.push(_validateHeaderPair(k, v));
+      });
+      if (sc) { for (let i = 0; i < sc.length; i++) out.push(_validateHeaderPair("set-cookie", sc[i])); }
+    } catch (e) { throw e; }
+    return out;
+  }
+  if (Array.isArray(init)) {
+    for (let i = 0; i < init.length; i++) {
+      const pair = init[i];
+      if (!Array.isArray(pair) || pair.length !== 2) throw new TypeError("VAEL_HTTP_INVALID_HEADER: header entries must be [name, value] pairs");
+      out.push(_validateHeaderPair(pair[0], pair[1]));
+    }
+    return out;
+  }
+  if (typeof init === "object") {
+    const keys = Object.keys(init);
+    for (let i = 0; i < keys.length; i++) {
+      const v = init[keys[i]];
+      if (v === null || v === undefined) continue;
+      out.push(_validateHeaderPair(keys[i], v));
+    }
+    return out;
+  }
+  throw new TypeError("VAEL_HTTP_INVALID_HEADER: headers must be an object, array of pairs, or Headers");
+}
+
+function _collapsedHeaders(pairs) {
+  const rec = Object.create(null);
+  for (let i = 0; i < pairs.length; i++) {
+    const n = pairs[i][0];
+    if (rec[n] === undefined) rec[n] = pairs[i][1];
+    else rec[n] = rec[n] + ", " + pairs[i][1];
+  }
+  return Object.freeze(rec);
+}
+
+function _toBodyBytes(body) {
+  if (body === null || body === undefined) return new Uint8Array(0);
+  if (typeof body === "string") return new TextEncoder().encode(body);
+  if (body instanceof Uint8Array) return new Uint8Array(body);
+  if (body instanceof ArrayBuffer) return new Uint8Array(new Uint8Array(body));
+  if (ArrayBuffer.isView(body)) return new Uint8Array(new Uint8Array(body.buffer, body.byteOffset, body.byteLength));
+  return new TextEncoder().encode(String(body));
+}
+
+function _statusFromInit(init, fallback) {
+  if (!init || init.status === undefined || init.status === null) return fallback;
+  const st = Number(init.status);
+  if (!Number.isInteger(st) || st < 200 || st > 599) throw new RangeError("VAEL_HTTP_INVALID_STATUS: status must be an integer between 200 and 599");
+  return st;
+}
+
+export class HttpResponse {
+  constructor(status, headerList, bodyBytes) {
+    this.status = status;
+    this._headers = headerList;
+    this.body = bodyBytes instanceof Uint8Array ? new Uint8Array(bodyBytes) : _toBodyBytes(bodyBytes);
+    this.headers = _collapsedHeaders(headerList);
+  }
+  header(name) {
+    const n = String(name).toLowerCase();
+    for (let i = 0; i < this._headers.length; i++) {
+      if (this._headers[i][0] === n) return this._headers[i][1];
+    }
+    return undefined;
+  }
+  headerValues(name) {
+    const n = String(name).toLowerCase();
+    const out = [];
+    for (let i = 0; i < this._headers.length; i++) {
+      if (this._headers[i][0] === n) out.push(this._headers[i][1]);
+    }
+    return out;
+  }
+  withHeader(name, value) {
+    const pair = _validateHeaderPair(name, value);
+    return new HttpResponse(this.status, this._headers.concat([pair]), this.body);
+  }
+  withHeaders(headers) {
+    return new HttpResponse(this.status, this._headers.concat(_headerPairs(headers)), this.body);
+  }
+  bytes() {
+    return new Uint8Array(this.body);
+  }
+  text() {
+    return new TextDecoder("utf-8", { fatal: true }).decode(this.body);
+  }
+  json() {
+    return JSON.parse(this.text());
+  }
+}
+
+function _makeHttpResponse(body, init, contentType) {
+  const pairs = _headerPairs(init ? init.headers : undefined);
+  if (contentType) {
+    let has = false;
+    for (let i = 0; i < pairs.length; i++) { if (pairs[i][0] === "content-type") { has = true; break; } }
+    if (!has) pairs.push(["content-type", contentType]);
+  }
+  return new HttpResponse(_statusFromInit(init, 200), pairs, _toBodyBytes(body));
+}
+
+export function response(body, init) {
+  return _makeHttpResponse(body === undefined ? null : body, init, null);
+}
+
+export class HttpError extends Error {
+  constructor(status, message, code, details) {
+    const st = Number(status);
+    if (!Number.isInteger(st) || st < 400 || st > 599) throw new RangeError("VAEL_HTTP_INVALID_STATUS: HttpError status must be an integer between 400 and 599");
+    super(message === undefined || message === null ? "HTTP error " + st : String(message));
+    this.name = "HttpError";
+    this.status = st;
+    if (code !== undefined && code !== null) {
+      if (typeof code !== "string") throw new TypeError("HttpError code must be a string");
+      this.code = code;
+    }
+    if (details !== undefined) this.details = details;
+    this.headers = undefined;
+  }
+}
+
+export function httpError(status, message, code, details) {
+  return new HttpError(status, message, code, details);
+}
+export function badRequest(message, code) { return new HttpError(400, message, code); }
+export function unauthorized(message, code) { return new HttpError(401, message, code); }
+export function forbidden(message, code) { return new HttpError(403, message, code); }
+export function notFound(message, code) { return new HttpError(404, message, code); }
+export function conflict(message, code) { return new HttpError(409, message, code); }
+export function methodNotAllowed(allow, message) {
+  const err = new HttpError(405, message);
+  if (allow !== undefined && allow !== null) {
+    if (!Array.isArray(allow)) throw new TypeError("methodNotAllowed allow must be an array of methods");
+    err.headers = { allow: allow.join(", ") };
+  }
+  return err;
+}
+
+function _errorPayload(err) {
+  const payload = { error: err.message, status: err.status };
+  if (err.code !== undefined) payload.code = err.code;
+  return payload;
+}
+
+function _errorToResponse(err) {
+  return _makeHttpResponse(JSON.stringify(_errorPayload(err)), { status: err.status, headers: err.headers }, "application/json; charset=utf-8");
+}
+
+export function redirect(location, status) {
+  if (typeof location !== "string" || location.length === 0) throw new TypeError("redirect location must be a non-empty string");
+  const st = status === undefined ? 302 : Number(status);
+  if (st !== 301 && st !== 302 && st !== 303 && st !== 307 && st !== 308) throw new RangeError("redirect status must be 301, 302, 303, 307, or 308");
+  return _makeHttpResponse(null, { status: st, headers: { location: location } }, null);
+}
+
+export function noContent(init) {
+  let st = 204;
+  if (init && init.status !== undefined && init.status !== null) {
+    st = Number(init.status);
+    if (st !== 204 && st !== 205 && st !== 304) throw new RangeError("noContent status must be 204, 205, or 304");
+  }
+  const pairs = _headerPairs(init ? init.headers : undefined);
+  return new HttpResponse(st, pairs, new Uint8Array(0));
+}
+
+function _hasInvalidCookieFieldChars(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 59 || c < 32 || c === 127) return true;
+  }
+  return false;
+}
+
+export function formatSetCookie(options) {
+  if (!options || typeof options !== "object") throw new TypeError("setCookie options must be an object");
+  const name = options.name;
+  const value = options.value === undefined || options.value === null ? "" : String(options.value);
+  if (!_isTokenString(name)) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie name");
+  if (_hasInvalidCookieFieldChars(value)) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie value");
+  let out = name + "=" + value;
+  const path = options.path === undefined ? "/" : options.path;
+  if (path) {
+    if (_hasInvalidCookieFieldChars(String(path))) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie path");
+    out += "; Path=" + String(path);
+  }
+  if (options.domain) {
+    if (_hasInvalidCookieFieldChars(String(options.domain))) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie domain");
+    out += "; Domain=" + String(options.domain);
+  }
+  if (options.maxAge !== undefined && options.maxAge !== null) {
+    const ma = Number(options.maxAge);
+    if (!Number.isInteger(ma)) throw new RangeError("VAEL_HTTP_INVALID_COOKIE: maxAge must be an integer");
+    out += "; Max-Age=" + ma;
+  }
+  const httpOnly = options.httpOnly === undefined ? true : Boolean(options.httpOnly);
+  if (httpOnly) out += "; HttpOnly";
+  if (options.secure) out += "; Secure";
+  const sameSite = options.sameSite === undefined ? "Lax" : options.sameSite;
+  if (sameSite) {
+    const ss = String(sameSite);
+    if (ss !== "Lax" && ss !== "Strict" && ss !== "None") throw new Error("VAEL_HTTP_INVALID_COOKIE: sameSite must be Lax, Strict, or None");
+    out += "; SameSite=" + ss;
+  }
+  return out;
+}
+
+export function setCookie(res, options) {
+  if (!(res instanceof HttpResponse)) throw new TypeError("setCookie requires an HttpResponse");
+  return res.withHeader("set-cookie", formatSetCookie(options));
+}
+
+export class QueryParams {
+  constructor(init) {
+    this._map = new Map();
+    let usp = null;
+    if (init instanceof URLSearchParams) usp = init;
+    else if (typeof init === "string") usp = new URLSearchParams(init);
+    else if (Array.isArray(init)) usp = new URLSearchParams(init);
+    else if (init && typeof init === "object") usp = new URLSearchParams(init);
+    if (usp) {
+      usp.forEach((v, k) => {
+        if (!this._map.has(k)) this._map.set(k, []);
+        this._map.get(k).push(v);
+      });
+    }
+  }
+  get(name) {
+    const vals = this._map.get(String(name));
+    return vals && vals.length > 0 ? vals[0] : null;
+  }
+  getAll(name) {
+    const vals = this._map.get(String(name));
+    return vals ? vals.slice() : [];
+  }
+  has(name) { return this._map.has(String(name)); }
+  keys() { return Array.from(this._map.keys()); }
+  values() {
+    const out = [];
+    this._map.forEach((vals) => { for (let i = 0; i < vals.length; i++) out.push(vals[i]); });
+    return out;
+  }
+  entries() {
+    const out = [];
+    this._map.forEach((vals, k) => { for (let i = 0; i < vals.length; i++) out.push([k, vals[i]]); });
+    return out;
+  }
+  toString() {
+    const usp = new URLSearchParams();
+    this._map.forEach((vals, k) => { for (let i = 0; i < vals.length; i++) usp.append(k, vals[i]); });
+    return usp.toString();
+  }
+}
+
+function _parseCookies(headerValue) {
+  const out = Object.create(null);
+  if (!headerValue) return Object.freeze(out);
+  const parts = String(headerValue).split(";");
+  for (let i = 0; i < parts.length; i++) {
+    const part = parts[i].trim();
+    if (!part) continue;
+    const eq = part.indexOf("=");
+    if (eq === -1) continue;
+    const k = part.slice(0, eq).trim();
+    const v = part.slice(eq + 1).trim();
+    if (k) out[k] = v;
+  }
+  return Object.freeze(out);
+}
+
+export function parseCookies(headerValue) {
+  return _parseCookies(headerValue);
+}
+
+export class HttpRequest {
+  constructor(fields) {
+    this.method = fields.method;
+    this.url = fields.url;
+    this.path = fields.path;
+    this.query = fields.query;
+    this._headerList = fields.headerList;
+    this.headers = _collapsedHeaders(fields.headerList);
+    this.params = Object.freeze(Object.assign(Object.create(null), fields.params));
+    this.remoteAddr = fields.remoteAddr || "";
+    this.cookies = _parseCookies(this.header("cookie"));
+    this._body = fields.bodyBytes;
+  }
+  header(name) {
+    const n = String(name).toLowerCase();
+    for (let i = 0; i < this._headerList.length; i++) {
+      if (this._headerList[i][0] === n) return this._headerList[i][1];
+    }
+    return undefined;
+  }
+  headerValues(name) {
+    const n = String(name).toLowerCase();
+    const out = [];
+    for (let i = 0; i < this._headerList.length; i++) {
+      if (this._headerList[i][0] === n) out.push(this._headerList[i][1]);
+    }
+    return out;
+  }
+  param(name) {
+    const v = this.params[String(name)];
+    return v === undefined ? undefined : v;
+  }
+  bodyBytes() {
+    return new Uint8Array(this._body);
+  }
+  async text() {
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(this._body);
+    } catch (e) {
+      throw new HttpError(400, "request body is not valid UTF-8", "INVALID_BODY");
+    }
+  }
+  async json() {
+    const t = await this.text();
+    try {
+      return JSON.parse(t);
+    } catch (e) {
+      throw new HttpError(400, "request body is not valid JSON", "INVALID_JSON");
+    }
+  }
+  async form() {
+    const t = await this.text();
+    return new QueryParams(t);
+  }
+}
+
+function _parsePattern(pattern) {
+  if (typeof pattern !== "string" || pattern.length === 0) throw new TypeError("route pattern must be a non-empty string");
+  let method = null;
+  let path = pattern;
+  const sp = pattern.indexOf(" ");
+  if (sp > 0) {
+    const maybeMethod = pattern.slice(0, sp).toUpperCase();
+    const rest = pattern.slice(sp + 1);
+    if (rest.charAt(0) === "/" && _isTokenString(maybeMethod)) {
+      method = maybeMethod;
+      path = rest;
+    }
+  }
+  if (path.charAt(0) !== "/") throw new Error("VAEL_HTTP_INVALID_PATTERN: pattern must start with /");
+  const rawSegments = path === "/" ? [] : path.slice(1).split("/");
+  const segments = [];
+  for (let i = 0; i < rawSegments.length; i++) {
+    const seg = rawSegments[i];
+    if (seg.length >= 2 && seg.charAt(0) === "{" && seg.charAt(seg.length - 1) === "}") {
+      let inner = seg.slice(1, seg.length - 1);
+      let rest = false;
+      if (inner.length > 3 && inner.slice(inner.length - 3) === "...") {
+        rest = true;
+        inner = inner.slice(0, inner.length - 3);
+      }
+      if (!_isTokenString(inner)) throw new Error("VAEL_HTTP_INVALID_PATTERN: invalid parameter name in " + pattern);
+      segments.push({ param: inner, rest: rest });
+    } else {
+      segments.push({ literal: seg });
+    }
+  }
+  return { method: method, segments: segments };
+}
+
+function _matchSegments(patternSegments, pathSegments) {
+  const params = Object.create(null);
+  for (let i = 0; i < patternSegments.length; i++) {
+    const ps = patternSegments[i];
+    if (ps.param !== undefined && ps.rest) {
+      let val = "";
+      if (i < pathSegments.length) val = pathSegments.slice(i).join("/");
+      try { val = decodeURIComponent(val); } catch (e) {}
+      params[ps.param] = val;
+      return params;
+    }
+    if (i >= pathSegments.length) return null;
+    if (ps.param !== undefined) {
+      let val = pathSegments[i];
+      try { val = decodeURIComponent(val); } catch (e) {}
+      params[ps.param] = val;
+    } else if (ps.literal !== pathSegments[i]) {
+      return null;
+    }
+  }
+  if (pathSegments.length !== patternSegments.length) return null;
+  return params;
+}
+
+function _joinPrefix(base, extra) {
+  if (!extra || extra === "/") return base || "";
+  const b = !base || base === "/" ? "" : base;
+  return b + (extra.charAt(0) === "/" ? extra : "/" + extra);
+}
+
+function _normalizeStaticPrefix(prefix) {
+  let p = prefix || "";
+  while (p.length > 1 && p.charAt(p.length - 1) === "/") p = p.slice(0, p.length - 1);
+  if (p === "/") return "";
+  return p;
+}
+
+export class ServeMux {
+  constructor(state) {
+    this._state = state || { routes: [], middlewares: [], prefix: "", parent: null };
+  }
+  _fullPrefix() {
+    return this._state.prefix || "";
+  }
+  _middlewareChain() {
+    const chain = [];
+    const ancestors = [];
+    let cur = this;
+    while (cur) {
+      ancestors.unshift(cur);
+      cur = cur._state.parent;
+    }
+    for (let i = 0; i < ancestors.length; i++) {
+      const mws = ancestors[i]._state.middlewares;
+      for (let j = 0; j < mws.length; j++) chain.push(mws[j]);
+    }
+    return chain;
+  }
+  _rootState() {
+    let cur = this;
+    while (cur._state.parent) cur = cur._state.parent;
+    return cur._state;
+  }
+  handle(pattern, handler) {
+    if (typeof handler !== "function") throw new TypeError("route handler must be a function");
+    const parsed = _parsePattern(pattern);
+    let segments = parsed.segments;
+    const prefix = this._fullPrefix();
+    if (prefix) {
+      const pfx = _parsePattern(prefix);
+      segments = pfx.segments.concat(segments);
+    }
+    this._rootState().routes.push({
+      method: parsed.method,
+      segments: segments,
+      handler: handler,
+      middlewares: this._middlewareChain(),
+      static: null,
+    });
+    return this;
+  }
+  get(path, handler) { return this._methodRoute("GET", path, handler); }
+  post(path, handler) { return this._methodRoute("POST", path, handler); }
+  put(path, handler) { return this._methodRoute("PUT", path, handler); }
+  patch(path, handler) { return this._methodRoute("PATCH", path, handler); }
+  delete(path, handler) { return this._methodRoute("DELETE", path, handler); }
+  _methodRoute(method, path, handler) {
+    if (typeof handler !== "function") throw new TypeError("route handler must be a function");
+    if (typeof path !== "string" || path.charAt(0) !== "/") throw new TypeError("route path must start with /");
+    return this.handle(method + " " + path, handler);
+  }
+  use() {
+    for (let i = 0; i < arguments.length; i++) {
+      if (typeof arguments[i] !== "function") throw new TypeError("middleware must be a function");
+      this._state.middlewares.push(arguments[i]);
+    }
+    return this;
+  }
+  group(prefix, fn) {
+    if (typeof prefix !== "string" || prefix.charAt(0) !== "/") throw new TypeError("group prefix must start with /");
+    if (typeof fn !== "function") throw new TypeError("group builder must be a function");
+    const child = new ServeMux({
+      routes: this._state.routes,
+      middlewares: [],
+      prefix: _joinPrefix(this._fullPrefix(), prefix),
+      parent: this,
+    });
+    child._state.routes = this._rootState().routes;
+    fn(child);
+    return this;
+  }
+  static(urlPrefix, rootDir, options) {
+    if (typeof urlPrefix !== "string" || urlPrefix.charAt(0) !== "/") throw new TypeError("static urlPrefix must start with /");
+    if (typeof rootDir !== "string" || rootDir.length === 0) throw new TypeError("static rootDir must be a non-empty string");
+    const state = this._rootState();
+    state.routes.push({
+      method: "GET",
+      segments: null,
+      handler: null,
+      middlewares: this._middlewareChain(),
+      static: { prefix: _normalizeStaticPrefix(_joinPrefix(this._fullPrefix(), urlPrefix)), root: rootDir, options: options || {} },
+    });
+    return this;
+  }
+  close() {
+    this._closed = true;
+  }
+  async fetch(input, init) {
+    if (this._closed) throw new Error("VAEL_HTTP_CLOSED: router is closed");
+    let urlStr = "";
+    let method = "GET";
+    let headersInit = undefined;
+    let body = null;
+    let remoteAddr = "";
+    if (typeof input === "string") {
+      urlStr = input;
+    } else if (input && typeof input === "object") {
+      if (typeof input.url === "string") urlStr = input.url;
+      else if (typeof input.path === "string") urlStr = input.path;
+      method = input.method || method;
+      headersInit = input.headers;
+      body = input.body === undefined ? null : input.body;
+      remoteAddr = input.remoteAddr || "";
+    } else {
+      throw new TypeError("ServeMux.fetch input must be a string or object");
+    }
+    if (init && typeof init === "object") {
+      if (init.method) method = init.method;
+      if (init.headers !== undefined) headersInit = init.headers;
+      if (init.body !== undefined) body = init.body;
+      if (init.remoteAddr) remoteAddr = init.remoteAddr;
+    }
+    method = String(method || "GET").toUpperCase();
+    let pathWithQuery = urlStr;
+    if (pathWithQuery.indexOf("://") !== -1) {
+      try {
+        const u = new URL(pathWithQuery);
+        pathWithQuery = u.pathname + u.search;
+      } catch (e) {}
+    }
+    let pathname = pathWithQuery;
+    let queryString = "";
+    const qIdx = pathWithQuery.indexOf("?");
+    if (qIdx !== -1) {
+      pathname = pathWithQuery.slice(0, qIdx);
+      queryString = pathWithQuery.slice(qIdx + 1);
+    }
+    if (pathname.charAt(0) !== "/") pathname = "/" + pathname;
+    const headerList = _headerPairs(headersInit);
+    const rootState = this._rootState();
+    const pathSegments = pathname === "/" ? [] : pathname.slice(1).split("/");
+    let matched = null;
+    let matchedParams = null;
+    const allowed = [];
+    for (let i = 0; i < rootState.routes.length; i++) {
+      const route = rootState.routes[i];
+      let params = null;
+      if (route.static) {
+        const spfx = _normalizeStaticPrefix(route.static.prefix || "");
+        if (pathname === spfx || pathname.indexOf(spfx + "/") === 0) {
+          params = {};
+        }
+      } else {
+        params = _matchSegments(route.segments, pathSegments);
+      }
+      if (params === null) continue;
+      const routeMethod = route.method;
+      let methodOk = routeMethod === null || routeMethod === method;
+      if (routeMethod === "GET" && method === "HEAD") methodOk = true;
+      if (!methodOk) {
+        if (routeMethod) allowed.push(routeMethod);
+        continue;
+      }
+      matched = route;
+      matchedParams = params;
+      break;
+    }
+    const effectiveParams = matched ? matchedParams : {};
+    const req = new HttpRequest({
+      method: method,
+      url: pathWithQuery,
+      path: pathname,
+      query: new QueryParams(queryString),
+      headerList: headerList,
+      bodyBytes: _toBodyBytes(body),
+      params: effectiveParams,
+      remoteAddr: remoteAddr,
+    });
+    const ctx = { params: effectiveParams, state: {}, remoteAddr: remoteAddr };
+    let finalHandler = null;
+    let middlewares = null;
+    if (matched) {
+      if (matched.static) {
+        const st = matched.static;
+        finalHandler = async () => _serveStatic(st, pathname);
+      } else {
+        finalHandler = matched.handler;
+      }
+      middlewares = matched.middlewares;
+    } else {
+      // No route matched: still run the mux-level middleware chain so
+      // cors() preflight, recover(), logger(), requestId(), and
+      // securityHeaders() observe 404/405 responses consistently.
+      middlewares = this._middlewareChain();
+      if (allowed.length > 0) {
+        const uniq = [];
+        for (let i = 0; i < allowed.length; i++) { if (uniq.indexOf(allowed[i]) === -1) uniq.push(allowed[i]); }
+        if (uniq.indexOf("GET") !== -1 && uniq.indexOf("HEAD") === -1) uniq.push("HEAD");
+        finalHandler = async () => _errorToResponse(methodNotAllowed(uniq, "method not allowed"));
+      } else {
+        finalHandler = async () => _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
+      }
+    }
+    let dispatch = finalHandler;
+    for (let i = middlewares.length - 1; i >= 0; i--) {
+      dispatch = middlewares[i](dispatch);
+    }
+    let result = null;
+    try {
+      result = await dispatch(req, ctx);
+    } catch (err) {
+      if (err instanceof HttpError) return _stripHead(method, _errorToResponse(err));
+      throw err;
+    }
+    const res = await _toHttpResponse(result);
+    return _stripHead(method, res);
+  }
+}
+
+function _stripHead(method, res) {
+  if (method === "HEAD" && res.body && res.body.length > 0) {
+    return new HttpResponse(res.status, res._headers, new Uint8Array(0));
+  }
+  return res;
+}
+
+function _isResponseLike(result) {
+  if (result instanceof HttpResponse) return true;
+  if (typeof Response !== "undefined" && result instanceof Response) return true;
+  return !!result && typeof result === "object" && typeof result.status === "number" && result.headers !== undefined && result.headers !== null;
+}
+
+async function _toHttpResponse(result) {
+  if (result instanceof HttpResponse) return result;
+  if (result === null || result === undefined) return new HttpResponse(500, [["content-type", "text/plain; charset=utf-8"]], new TextEncoder().encode("Internal Server Error"));
+  if (typeof result === "string") return _makeHttpResponse(result, null, "text/plain; charset=utf-8");
+  if (result instanceof Uint8Array) return new HttpResponse(200, [["content-type", "application/octet-stream"]], result);
+  if (_isResponseLike(result)) {
+    const wire = await _responseToWire(result);
+    const pairs = Array.isArray(wire.headerPairs) ? wire.headerPairs : [];
+    return new HttpResponse(wire.status, pairs, wire.bodyBytes);
+  }
+  return _makeHttpResponse(JSON.stringify(result), null, "application/json; charset=utf-8");
+}
+
+const _STATIC_TYPES = {
+  ".css": "text/css; charset=utf-8",
+  ".html": "text/html; charset=utf-8",
+  ".js": "text/javascript; charset=utf-8",
+  ".mjs": "text/javascript; charset=utf-8",
+  ".json": "application/json",
+  ".png": "image/png",
+  ".jpg": "image/jpeg",
+  ".jpeg": "image/jpeg",
+  ".gif": "image/gif",
+  ".svg": "image/svg+xml",
+  ".ico": "image/x-icon",
+  ".txt": "text/plain; charset=utf-8",
+  ".woff": "font/woff",
+  ".woff2": "font/woff2",
+};
+
+function _staticJoinPath(root, rel) {
+  let base = String(root);
+  while (base.length > 1 && base.charAt(base.length - 1) === "/") base = base.slice(0, base.length - 1);
+  if (base === "/") base = "";
+  let r = rel === undefined || rel === null ? "" : String(rel);
+  if (r === "") return base === "" ? "/" : base;
+  if (r.charAt(0) !== "/") r = "/" + r;
+  return base + r;
+}
+
+function _staticHasForbiddenChars(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 92 || c === 0) return true;
+  }
+  return false;
+}
+
+function _staticIsContained(st, filePath) {
+  try {
+    const realRoot = String(globalThis.__vael_op(39, "realpath", String(st.root)));
+    const realFile = String(globalThis.__vael_op(39, "realpath", String(filePath)));
+    let rootBase = realRoot;
+    while (rootBase.length > 1 && rootBase.charAt(rootBase.length - 1) === "/") rootBase = rootBase.slice(0, rootBase.length - 1);
+    if (rootBase === "/") rootBase = "";
+    return realFile === realRoot || realFile.indexOf(rootBase + "/") === 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function _staticTryRead(st, filePath) {
+  try {
+    const info = _staticStatSync(filePath);
+    if (!info || !info.isFile) return null;
+    if (!_staticIsContained(st, filePath)) return null;
+    return _staticReadFileSync(filePath);
+  } catch (e) {
+    return null;
+  }
+}
+
+async function _serveStatic(st, pathname) {
+  const prefix = _normalizeStaticPrefix(st.prefix || "");
+  const relRaw = pathname.slice(prefix.length);
+  let rel = relRaw;
+  try { rel = decodeURIComponent(relRaw); } catch (e) {}
+  if (_staticHasForbiddenChars(rel)) return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
+  const segments = rel.split("/");
+  for (let i = 0; i < segments.length; i++) {
+    if (segments[i] === "..") return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
+    if (segments[i].charAt(0) === "." && segments[i] !== "." && segments[i].length > 1 && st.options.dotfiles !== true) {
+      return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
+    }
+  }
+  const indexName = st.options.index === null ? null : (st.options.index || "index.html");
+  // An invalid index option (empty, ".", "..", containing "/" or a
+  // forbidden char) disables only the directory-index fallback below;
+  // direct file hits are unaffected.
+  const indexValid = indexName !== null && typeof indexName === "string" && indexName.length > 0 && indexName !== "." && indexName !== ".." && indexName.indexOf("/") === -1 && !_staticHasForbiddenChars(indexName);
+  let filePath = _staticJoinPath(st.root, rel);
+  let bytes = _staticTryRead(st, filePath);
+  if (bytes === null && indexValid) {
+    const indexPath = _staticJoinPath(filePath, "/" + indexName);
+    const indexBytes = _staticTryRead(st, indexPath);
+    if (indexBytes !== null) {
+      bytes = indexBytes;
+      filePath = indexPath;
+    }
+  }
+  if (bytes === null || bytes === undefined) return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
+  const dot = filePath.lastIndexOf(".");
+  const ext = dot === -1 ? "" : filePath.slice(dot).toLowerCase();
+  const ct = _STATIC_TYPES[ext] || "application/octet-stream";
+  return new HttpResponse(200, [["content-type", ct]], _toBodyBytes(bytes));
+}
+
+export function createRouter() {
+  return new ServeMux();
+}
+
+export function compose() {
+  const mws = Array.prototype.slice.call(arguments);
+  for (let i = 0; i < mws.length; i++) {
+    if (typeof mws[i] !== "function") throw new TypeError("compose middleware must be functions");
+  }
+  return function (next) {
+    let dispatch = next;
+    for (let i = mws.length - 1; i >= 0; i--) dispatch = mws[i](dispatch);
+    return dispatch;
+  };
+}
+
+export function recover(options) {
+  const onError = options && options.onError !== undefined ? options.onError : null;
+  if (onError !== null && typeof onError !== "function") throw new TypeError("recover onError must be a function");
+  return function (next) {
+    return async function (req, ctx) {
+      try {
+        return await next(req, ctx);
+      } catch (err) {
+        if (onError) {
+          try { onError(err, req, ctx); } catch (e) {}
+        }
+        if (err instanceof HttpError) return _errorToResponse(err);
+        return _makeHttpResponse("Internal Server Error", { status: 500 }, "text/plain; charset=utf-8");
+      }
+    };
+  };
+}
+
+export function requestId(options) {
+  const headerName = options && options.headerName !== undefined ? String(options.headerName) : "x-request-id";
+  const generator = options && options.generator !== undefined ? options.generator : null;
+  if (generator !== null && typeof generator !== "function") throw new TypeError("requestId generator must be a function");
+  return function (next) {
+    return async function (req, ctx) {
+      let id = req.header(headerName);
+      if (!id || !_isTokenString(id)) {
+        if (generator) id = String(generator());
+        else if (globalThis.crypto && typeof globalThis.crypto.randomUUID === "function") id = globalThis.crypto.randomUUID();
+        else id = "req-" + Date.now().toString(36) + "-" + Math.floor(Math.random() * 1000000000).toString(36);
+      }
+      ctx.state.requestId = id;
+      const res = await next(req, ctx);
+      const httpRes = res instanceof HttpResponse ? res : null;
+      if (httpRes && httpRes.header(headerName) === undefined) return httpRes.withHeader(headerName, id);
+      return res;
+    };
+  };
+}
+
+export function logger(options) {
+  const sink = options && options.sink !== undefined ? options.sink : null;
+  if (sink !== null && typeof sink !== "function") throw new TypeError("logger sink must be a function");
+  return function (next) {
+    return async function (req, ctx) {
+      const started = Date.now();
+      let status = 500;
+      try {
+        const res = await next(req, ctx);
+        const httpRes = res instanceof HttpResponse ? res : await _toHttpResponse(res);
+        status = httpRes.status;
+        return httpRes;
+      } finally {
+        const entry = {
+          method: req.method,
+          path: req.path,
+          status: status,
+          durationMs: Date.now() - started,
+          requestId: ctx.state.requestId,
+        };
+        const line = entry.method + " " + entry.path + " " + entry.status + " " + entry.durationMs + "ms";
+        if (sink) {
+          try { sink(entry, line); } catch (e) {}
+        } else if (typeof console !== "undefined" && console.info) {
+          try { console.info(line); } catch (e) {}
+        }
+      }
+    };
+  };
+}
+
+export function securityHeaders(options) {
+  const opts = options || {};
+  function pick(key, fallback) {
+    if (opts[key] === undefined) return fallback;
+    if (opts[key] === false) return null;
+    return String(opts[key]);
+  }
+  const ct = pick("contentTypeOptions", "nosniff");
+  const frame = pick("frameOptions", "DENY");
+  const ref = pick("referrerPolicy", "no-referrer");
+  return function (next) {
+    return async function (req, ctx) {
+      const res = await next(req, ctx);
+      const httpRes = res instanceof HttpResponse ? res : await _toHttpResponse(res);
+      let out = httpRes;
+      if (ct !== null && out.header("x-content-type-options") === undefined) out = out.withHeader("x-content-type-options", ct);
+      if (frame !== null && out.header("x-frame-options") === undefined) out = out.withHeader("x-frame-options", frame);
+      if (ref !== null && out.header("referrer-policy") === undefined) out = out.withHeader("referrer-policy", ref);
+      return out;
+    };
+  };
+}
+
+export function cors(options) {
+  const opts = options || {};
+  const originOpt = opts.origin === undefined ? "*" : opts.origin;
+  const methods = opts.methods || ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"];
+  const allowHeaders = opts.allowHeaders || null;
+  const exposeHeaders = opts.exposeHeaders || null;
+  const credentials = Boolean(opts.credentials);
+  if (originOpt === "*" && credentials) throw new Error("cors origin * cannot be combined with credentials");
+  function resolveOrigin(req) {
+    const reqOrigin = req.header("origin");
+    if (typeof originOpt === "function") {
+      const r = originOpt(reqOrigin || "", req);
+      return r ? String(r) : null;
+    }
+    if (Array.isArray(originOpt)) {
+      if (reqOrigin && originOpt.indexOf(reqOrigin) !== -1) return reqOrigin;
+      return null;
+    }
+    if (originOpt === "*") return "*";
+    return String(originOpt);
+  }
+  const dynamicOrigin = typeof originOpt === "function" || Array.isArray(originOpt);
+  function withVaryOrigin(res) {
+    if (!dynamicOrigin) return res;
+    const existing = res.header("vary");
+    if (existing === undefined) return res.withHeader("vary", "Origin");
+    if (existing.toLowerCase().indexOf("origin") === -1) return res.withHeader("vary", "Origin");
+    return res;
+  }
+  return function (next) {
+    return async function (req, ctx) {
+      const allowOrigin = resolveOrigin(req);
+      const isPreflight = req.method === "OPTIONS" && req.header("access-control-request-method") !== undefined;
+      if (isPreflight) {
+        let res = noContent();
+        if (allowOrigin) res = res.withHeader("access-control-allow-origin", allowOrigin);
+        res = res.withHeader("access-control-allow-methods", methods.join(", "));
+        // Never echo access-control-request-headers back blindly: only an
+        // explicitly configured allowHeaders list is sent.
+        if (allowHeaders) res = res.withHeader("access-control-allow-headers", allowHeaders.join(", "));
+        if (opts.maxAge !== undefined) res = res.withHeader("access-control-max-age", String(opts.maxAge));
+        if (credentials && allowOrigin) res = res.withHeader("access-control-allow-credentials", "true");
+        return withVaryOrigin(res);
+      }
+      const res = await next(req, ctx);
+      const httpRes = res instanceof HttpResponse ? res : await _toHttpResponse(res);
+      let out = httpRes;
+      if (allowOrigin && out.header("access-control-allow-origin") === undefined) out = out.withHeader("access-control-allow-origin", allowOrigin);
+      if (credentials && allowOrigin && out.header("access-control-allow-credentials") === undefined) out = out.withHeader("access-control-allow-credentials", "true");
+      if (exposeHeaders && out.header("access-control-expose-headers") === undefined) out = out.withHeader("access-control-expose-headers", exposeHeaders.join(", "));
+      return withVaryOrigin(out);
+    };
+  };
+}
+
 
 async function _responseToWire(res) {
   let status = 200;
-  const headers = {};
+  const headers = Object.create(null);
+  const headerPairs = [];
   let bodyBytes = new Uint8Array(0);
-  if (res === null || res === undefined) return { status: status, headers: headers, bodyBytes: bodyBytes };
+  function pushPair(name, value) {
+    const n = String(name).toLowerCase();
+    const v = String(value);
+    headerPairs.push([n, v]);
+    if (headers[n] === undefined) headers[n] = v;
+    else headers[n] = headers[n] + ", " + v;
+  }
+  function pushHeaderSource(h) {
+    if (!h) return;
+    if (Array.isArray(h)) {
+      for (let i = 0; i < h.length; i++) {
+        const pair = h[i];
+        if (Array.isArray(pair) && pair.length >= 2) pushPair(pair[0], pair[1]);
+      }
+      return;
+    }
+    if (typeof h.forEach === "function") {
+      let sc = null;
+      try { sc = typeof h.getSetCookie === "function" ? h.getSetCookie() : null; } catch (e) { sc = null; }
+      try {
+        h.forEach((v, k) => {
+          if (String(k).toLowerCase() === "set-cookie" && sc && sc.length > 0) return;
+          pushPair(k, v);
+        });
+      } catch (e) {}
+      if (sc) { for (let i = 0; i < sc.length; i++) pushPair("set-cookie", sc[i]); }
+      return;
+    }
+    if (typeof h === "object") {
+      for (const k of Object.keys(h)) {
+        const v = h[k];
+        if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) pushPair(k, v[i]); }
+        else if (v !== undefined && v !== null) pushPair(k, v);
+      }
+    }
+  }
+  if (res === null || res === undefined) return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   if (typeof res === "string") {
     bodyBytes = new TextEncoder().encode(res);
-    headers["content-type"] = "text/plain; charset=utf-8";
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    pushPair("content-type", "text/plain; charset=utf-8");
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
   if (res instanceof Uint8Array || res instanceof ArrayBuffer) {
     bodyBytes = res instanceof Uint8Array ? res : new Uint8Array(res);
-    headers["content-type"] = "application/octet-stream";
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    pushPair("content-type", "application/octet-stream");
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
+  }
+  if (res instanceof HttpResponse) {
+    status = res.status;
+    const pairs = Array.isArray(res._headers) ? res._headers : [];
+    for (let i = 0; i < pairs.length; i++) pushPair(pairs[i][0], pairs[i][1]);
+    bodyBytes = res.body instanceof Uint8Array ? res.body : _toBodyBytes(res.body);
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
   if (typeof res.arrayBuffer === "function" && typeof res.status === "number") {
     const _st = Math.trunc(Number(res.status));
     status = _st >= 100 && _st <= 599 ? _st : 500;
-    if (res.headers && typeof res.headers.forEach === "function") {
-      try { res.headers.forEach((v, k) => { headers[k] = String(v); }); } catch {}
-    }
+    if (res.headers) pushHeaderSource(res.headers);
     try { bodyBytes = new Uint8Array(await res.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
-  if (typeof res === "object") {
+  if (typeof res === "object" && _isResponseLike(res)) {
     if (res.status !== undefined) {
       const s = Math.trunc(Number(res.status));
       status = s >= 100 && s <= 599 ? s : 500;
     }
-    const h = res.headers;
-    if (h && typeof h === "object") {
-      if (typeof h.forEach === "function") {
-        try { h.forEach((v, k) => { headers[k] = String(v); }); } catch {}
-      } else {
-        for (const k of Object.keys(h)) headers[k] = String(h[k]);
-      }
-    }
+    pushHeaderSource(res.headers);
     const b = res.body !== undefined ? res.body : res.text;
     if (typeof b === "string") bodyBytes = new TextEncoder().encode(b);
     else if (b instanceof Uint8Array) bodyBytes = b;
     else if (b instanceof ArrayBuffer) bodyBytes = new Uint8Array(b);
     else if (b !== undefined && b !== null) bodyBytes = new TextEncoder().encode(String(JSON.stringify(b)));
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
+  }
+  if (typeof res === "object") {
+    const text = JSON.stringify(res);
+    bodyBytes = new TextEncoder().encode(text === undefined ? "" : text);
+    pushPair("content-type", "application/json; charset=utf-8");
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
   bodyBytes = new TextEncoder().encode(String(res));
-  return { status: status, headers: headers, bodyBytes: bodyBytes };
+  return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
 }
 
 export function serve(optsOrHandler, maybeHandler) {
   let opts = {};
   let handler = null;
-  if (typeof optsOrHandler === "function") {
+  const _asMuxHandler = function (mux) {
+    return async function (webReq) {
+      const m = webReq && webReq.method ? String(webReq.method).toUpperCase() : "GET";
+      let body = null;
+      if (m !== "GET" && m !== "HEAD" && webReq && typeof webReq.arrayBuffer === "function") {
+        try { body = new Uint8Array(await webReq.arrayBuffer()); } catch (e) { body = null; }
+      }
+      const url = webReq && webReq.url ? String(webReq.url) : "/";
+      return mux.fetch(url, { method: m, headers: webReq ? webReq.headers : undefined, body: body });
+    };
+  };
+  if (optsOrHandler instanceof ServeMux) {
+    handler = _asMuxHandler(optsOrHandler);
+  } else if (typeof optsOrHandler === "function") {
     handler = optsOrHandler;
   } else if (optsOrHandler && typeof optsOrHandler === "object") {
     opts = optsOrHandler;
     if (typeof opts.fetch === "function") handler = opts.fetch;
     else if (typeof opts.handler === "function") handler = opts.handler;
   }
-  if (typeof maybeHandler === "function") handler = maybeHandler;
+  if (maybeHandler instanceof ServeMux) handler = _asMuxHandler(maybeHandler);
+  else if (typeof maybeHandler === "function") handler = maybeHandler;
   if (typeof handler !== "function") throw new TypeError("vael:http serve requires a handler function");
   let host = opts.hostname || opts.host || "127.0.0.1";
   if (host === "localhost") host = "127.0.0.1";
@@ -6678,8 +7667,12 @@ export function serve(optsOrHandler, maybeHandler) {
   const parsed = typeof raw === "string" ? JSON.parse(raw) : raw;
   const listenerId = parsed.id;
   const boundPort = parsed.port;
+  let _resolveFinished = null;
+  const _finishedPromise = new Promise(function (resolve) { _resolveFinished = resolve; });
   const server = {
     port: boundPort,
+    url: "http://" + String(host) + ":" + boundPort,
+    finished: _finishedPromise,
     hostname: String(host),
     host: String(host),
     closed: false,
@@ -6688,6 +7681,7 @@ export function serve(optsOrHandler, maybeHandler) {
     close: function () {
       if (server.closed) return;
       server.closed = true;
+      try { if (_resolveFinished) _resolveFinished(); } catch {}
       if (server._timer) {
         try { clearTimeout(server._timer); } catch {}
         server._timer = null;
@@ -6700,16 +7694,33 @@ export function serve(optsOrHandler, maybeHandler) {
       try { globalThis.__vael_op(42, "tcp_close", server._listenerId); } catch {}
     },
   };
-  const respond = (connId, status, headers, bodyBytes) => {
-    const clean = {};
+  const respond = (connId, status, headerPairs, bodyBytes) => {
+    const clean = Object.create(null);
     let st = Math.trunc(Number(status));
     if (!(st >= 100 && st <= 599)) st = 500;
+    const pairs = [];
+    if (Array.isArray(headerPairs)) {
+      for (let i = 0; i < headerPairs.length; i++) pairs.push([String(headerPairs[i][0]), String(headerPairs[i][1])]);
+    } else if (headerPairs && typeof headerPairs === "object") {
+      for (const k of Object.keys(headerPairs)) {
+        const v = headerPairs[k];
+        if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) pairs.push([String(k), String(v[i])]); }
+        else pairs.push([String(k), String(v)]);
+      }
+    }
     let hasCt = false;
-    for (const k of Object.keys(headers)) { if (String(k).toLowerCase() === "content-type") { hasCt = true; break; } }
-    if (!hasCt && st !== 204 && st !== 304) headers["content-type"] = "text/plain; charset=utf-8";
-    for (const k of Object.keys(headers)) {
-      const lk = String(k).toLowerCase();
-      if (lk !== "content-length" && lk !== "connection" && lk !== "transfer-encoding") clean[k] = String(headers[k]);
+    for (let i = 0; i < pairs.length; i++) { if (pairs[i][0].toLowerCase() === "content-type") { hasCt = true; break; } }
+    if (!hasCt && st !== 204 && st !== 304) pairs.push(["content-type", "text/plain; charset=utf-8"]);
+    for (let i = 0; i < pairs.length; i++) {
+      const name = pairs[i][0];
+      const lk = name.toLowerCase();
+      if (lk === "content-length" || lk === "connection" || lk === "transfer-encoding") continue;
+      const value = pairs[i][1];
+      // Repeated header names (notably set-cookie) serialize as a JSON
+      // array so every value survives to the wire un-joined.
+      if (clean[name] === undefined) clean[name] = value;
+      else if (Array.isArray(clean[name])) clean[name].push(value);
+      else clean[name] = [clean[name], value];
     }
     try {
       globalThis.__vael_op(42, "tcp_respond_http", connId, st, JSON.stringify(clean), _bytesToB64(bodyBytes), "base64");
@@ -6734,9 +7745,9 @@ export function serve(optsOrHandler, maybeHandler) {
       }
       const res = await handler(req);
       const wire = await _responseToWire(res);
-      respond(connId, wire.status, wire.headers, wire.bodyBytes);
+      respond(connId, wire.status, wire.headerPairs, wire.bodyBytes);
     } catch (err) {
-      respond(connId, 500, { "content-type": "text/plain; charset=utf-8" }, new TextEncoder().encode("Internal Server Error"));
+      respond(connId, 500, [["content-type", "text/plain; charset=utf-8"]], new TextEncoder().encode("Internal Server Error"));
     }
   };
   try {
@@ -6764,16 +7775,27 @@ export function serve(optsOrHandler, maybeHandler) {
         if (!(st >= 100 && st <= 599)) st = 500;
         let hasCt = false;
         const clean = Object.create(null);
-        for (const k of Object.keys(wire.headers || {})) {
-          const lk = String(k).toLowerCase();
+        const pairsOut = [];
+        const sourcePairs = Array.isArray(wire.headerPairs) ? wire.headerPairs : [];
+        for (let i = 0; i < sourcePairs.length; i++) {
+          const k = String(sourcePairs[i][0]);
+          const lk = k.toLowerCase();
+          const v = String(sourcePairs[i][1]);
           if (lk === "content-type") hasCt = true;
-          if (lk !== "content-length" && lk !== "connection" && lk !== "transfer-encoding") clean[k] = String(wire.headers[k]);
+          if (lk === "content-length" || lk === "connection" || lk === "transfer-encoding") continue;
+          pairsOut.push([k, v]);
+          if (clean[k] === undefined) clean[k] = v;
+          else if (Array.isArray(clean[k])) clean[k].push(v);
+          else clean[k] = [clean[k], v];
         }
-        if (!hasCt && st !== 204 && st !== 304) clean["content-type"] = "text/plain; charset=utf-8";
+        if (!hasCt && st !== 204 && st !== 304) {
+          clean["content-type"] = "text/plain; charset=utf-8";
+          pairsOut.push(["content-type", "text/plain; charset=utf-8"]);
+        }
         const outBody = wire.bodyBytes instanceof Uint8Array ? wire.bodyBytes : new Uint8Array(0);
-        return { status: st, headers: clean, bodyBytes: outBody };
+        return { status: st, headers: clean, headerPairs: pairsOut, bodyBytes: outBody };
       } catch (err) {
-        return { status: 500, headers: { "content-type": "text/plain; charset=utf-8" }, bodyBytes: new TextEncoder().encode("Internal Server Error") };
+        return { status: 500, headers: { "content-type": "text/plain; charset=utf-8" }, headerPairs: [["content-type", "text/plain; charset=utf-8"]], bodyBytes: new TextEncoder().encode("Internal Server Error") };
       }
     };
     const _inprocEntry = { dispatch: _dispatch };
@@ -6854,10 +7876,13 @@ export function serve(optsOrHandler, maybeHandler) {
   if (server._timer && typeof server._timer.unref === "function") {
     try { server._timer.unref(); } catch {}
   }
+  if (opts.signal && typeof opts.signal.addEventListener === "function") {
+    try { opts.signal.addEventListener("abort", function () { server.close(); }, { once: true }); } catch {}
+  }
   return server;
 }
 
-export default { fetch, Headers, Request, Response, serve, text, json, html };
+export default { fetch, Headers, Request, Response, serve, text, json, html, response, redirect, noContent, setCookie, formatSetCookie, parseCookies, HttpError, HttpRequest, HttpResponse, ServeMux, QueryParams, createRouter, compose, recover, requestId, logger, securityHeaders, cors, httpError, badRequest, unauthorized, forbidden, notFound, conflict, methodNotAllowed };
 """
 
 pub const MOD_FFI_JS: str = """

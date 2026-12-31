@@ -406,6 +406,29 @@ pub fn respond_http_conn_bytes(
     }
 }
 
+/// Like `respond_http_conn_bytes`, but takes ordered header pairs so
+/// repeated header names (notably `Set-Cookie`) are each emitted on the
+/// wire instead of being collapsed into a single map entry.
+pub fn respond_http_conn_bytes_pairs(
+    raw_conn_fd: i32,
+    status: u16,
+    headers: Vec<(str, str)>,
+    body: [u8],
+) needs { std.sys.Net } fails { Error } {
+    if raw_conn_fd < 0i32 {
+        fail Error.Network { detail: "invalid connection descriptor" }
+    }
+    let conn = std.os.from_raw(raw_conn_fd)
+    defer std.sys.Net.close_quiet(move conn)
+    let wire = format_http_response_bytes_pairs(status, headers, body)
+    std.sys.Net.send(conn, wire.view_of()) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+    std.sys.Net.shutdown_write(conn) catch {
+        e => fail Error.Network { detail: io_error_detail(e) },
+    }
+}
+
 priv fn contains_ci(s: str, needle_lower: str) -> bool {
     let lower = to_ascii_lower(s)
     lower.contains(needle_lower)
