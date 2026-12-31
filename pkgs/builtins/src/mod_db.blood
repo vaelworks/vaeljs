@@ -3453,6 +3453,19 @@ function __querySql(conn, sql) {
     throw __annotateStmtError(e, sql);
   }
   const rows = __jsonParse(__StringCtor(raw));
+  // Write statements executed through the query path (e.g. an
+  // `UPDATE ... RETURNING` via sql``.first()`) ran against this query's
+  // ephemeral replay only. For in-memory connections the replay log is
+  // the database, so record the statement(s) or the write is lost.
+  try {
+    const verb = __firstVerb(sql);
+    if (!__isReadOnlyVerb(verb) && __isMemoryPath(conn.path)) {
+      const stmts = __splitStatements(sql);
+      for (let i = 0; i < stmts.length; i++) {
+        if (!__isCommentOnly(stmts[i])) __arrPush.call(conn.log, stmts[i]);
+      }
+    }
+  } catch (ignoredQueryLog) {}
   return __mapDeclaredTypes(conn, sql, rows);
 }
 function __pragmaTableInfo(conn, table) {
@@ -3638,7 +3651,10 @@ function __execRaw(conn, sql, params, opts, forExecute) {
   const bound = __bindRawParams(sql, params === undefined ? null : params, allowUnused);
   const finalSql = __inlineParams(bound.sql, bound.values);
   const verb = __firstVerb(finalSql);
-  if (forExecute && __isReadOnlyVerb(verb)) {
+  // PRAGMA assignments (e.g. `PRAGMA foreign_keys = ON`) are configuration
+  // writes, not reads; getter pragmas without `=` stay read-only here.
+  const isPragmaAssign = verb === "PRAGMA" && __StringCtor(finalSql).indexOf("=") !== -1;
+  if (forExecute && __isReadOnlyVerb(verb) && !isPragmaAssign) {
     throw __adapterError(
       "DATABASE",
       "execute() cannot run a read-only statement",

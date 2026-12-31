@@ -148,7 +148,7 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
             integrity = .Some(field.value.as_str() catch {
                 e => fail NpmError.InvalidLockfile { reason: "invalid `integrity` in `$pkg_key`: ${std.text.show(e)}" },
             })
-        } else if key == "tarball_url" {
+        } else if key == "tarball_url" || key == "tarballUrl" {
             let vk = field.value.kind() catch {
                 e => fail NpmError.InvalidLockfile { reason: "invalid `tarball_url` in `$pkg_key`: ${std.text.show(e)}" },
             }
@@ -158,6 +158,16 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
             tarball_url = field.value.as_str() catch {
                 e => fail NpmError.InvalidLockfile { reason: "invalid `tarball_url` in `$pkg_key`: ${std.text.show(e)}" },
             }
+        } else if key == "treeSha256" {
+            let vk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `treeSha256` in `$pkg_key`: ${std.text.show(e)}" },
+            }
+            if vk != .Str {
+                fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `treeSha256` must be a string" }
+            }
+            let _ignored_tree = field.value.as_str() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `treeSha256` in `$pkg_key`: ${std.text.show(e)}" },
+            }
         } else if key == "dependencies" {
             dependencies = parse_dependencies_map(field.value)?
         } else {
@@ -165,8 +175,31 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
         }
     }
 
-    let .Some(pkg_name) = name else {
-        fail NpmError.InvalidLockfile { reason: "package `$pkg_key` missing required field `name`" }
+    let pkg_name = ""
+    match name {
+        .Some(n) => {
+            pkg_name = n
+        }
+        .None => {
+            // Derive the name from a `"name@version"` (or `"@scope/name@version"`)
+            // package key, as written by lockfiles that omit the redundant `name`.
+            let at_idx: u64 = 0u64
+            let has_at = false
+            for i in 1..pkg_key.len() {
+                if pkg_key.byte(i) == '@' {
+                    at_idx = i
+                    has_at = true
+                }
+            }
+            if has_at {
+                let nb = std.bytes.Bytes.with_capacity(at_idx)
+                nb.push_str(pkg_key[0..at_idx])
+                pkg_name = nb.to_str() ?? ""
+            }
+            if pkg_name.is_empty() {
+                fail NpmError.InvalidLockfile { reason: "package `$pkg_key` missing required field `name`" }
+            }
+        }
     }
     if pkg_name.is_empty() {
         fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `name` must not be empty" }
@@ -435,6 +468,23 @@ pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
                 exts.insert(ext_key, ext)
             }
             external_opt = .Some(exts)
+        } else if key == "specifiers" {
+            let sk = field.value.kind() catch {
+                e => fail NpmError.InvalidLockfile { reason: "invalid `specifiers`: ${std.text.show(e)}" },
+            }
+            if sk != .Object {
+                fail NpmError.InvalidLockfile { reason: "`specifiers` must be a JSON object" }
+            }
+            let spec_scan = field.value
+            loop {
+                let s_opt = spec_scan.next_field() catch {
+                    e => fail NpmError.InvalidLockfile { reason: "malformed `specifiers` object: ${std.text.show(e)}" },
+                }
+                let .Some(s_field) = s_opt else { break }
+                let _spec_target = s_field.value.as_str() catch {
+                    e => fail NpmError.InvalidLockfile { reason: "invalid `specifiers` target: ${std.text.show(e)}" },
+                }
+            }
         } else {
             fail NpmError.InvalidLockfile { reason: "unknown root field `$key` in lockfile" }
         }

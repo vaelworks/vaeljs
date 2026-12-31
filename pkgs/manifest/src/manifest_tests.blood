@@ -268,3 +268,74 @@ test "validate_import_target rejects malformed github, git, and file targets" {
     let bad_manifest = try { let _ = Manifest.parse("{\"imports\": {\"bad\": \"git:http://example.com/r@main\"}}", false)?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
     assert(bad_manifest)
 }
+
+test "manifest parses workspaces, exports (object and shorthand), db, and lsp sections" {
+    let m = Manifest.parse("""
+    {
+        "name": "root",
+        "workspaces": ["packages/*", "apps/web"],
+        "exports": { ".": "./mod.ts", "./env": "./env.ts" },
+        "db": { "driver": "sqlite", "database": "./todo.db", "migrationsDir": "./migrations", "module": "todo", "managedObjects": ["users", "todos"] },
+        "lsp": { "enable": true }
+    }
+    """, false)?
+    assert(m.workspaces.len() == 2u64)
+    assert(m.workspaces[0] == "packages/*")
+    assert(m.exports.lookup(".") == .Some("./mod.ts"))
+    assert(m.exports.lookup("./env") == .Some("./env.ts"))
+    let db = m.db ?? DbConfig { driver: "", database: "", migrations_dir: "", module: .None, managed_objects: Vec.new<str>() }
+    assert(db.driver == "sqlite")
+    assert(db.database == "./todo.db")
+    assert(db.migrations_dir == "./migrations")
+    assert(db.module == .Some("todo"))
+    assert(db.managed_objects.len() == 2u64)
+    assert(db.managed_objects[1] == "todos")
+
+    let shorthand = Manifest.parse("{\"exports\": \"./mod.ts\", \"workspace\": [\"packages/*\"]}", false)?
+    assert(shorthand.exports.lookup(".") == .Some("./mod.ts"))
+    assert(shorthand.workspaces.len() == 1u64)
+
+    let members = Manifest.parse("{\"workspace\": {\"members\": [\"packages/*\"]}}", false)?
+    assert(members.workspaces.len() == 1u64)
+    assert(members.workspaces[0] == "packages/*")
+}
+
+test "manifest from_path expands workspace member exports" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/packages/shared")?
+        std.sys.Fs.make_dir_all("/repo/packages/cli")?
+        std.sys.write_text("/repo/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("/repo/packages/shared/vael.jsonc", "{\"name\":\"@vaelworks/shared\",\"exports\":{\".\":\"./mod.ts\",\"./env\":\"./env.ts\",\"./validation\":\"./validation/index.ts\"}}")?
+        std.sys.write_text("/repo/packages/cli/vael.jsonc", "{\"name\":\"@vaelworks/todo-cli\",\"exports\":{\".\":\"./main.ts\",\"./store\":\"./store.ts\"}}")?
+
+        let m = Manifest.from_path("/repo/vael.jsonc")?
+        assert(m.resolve_import("@vaelworks/shared") == .Some("./packages/shared/mod.ts"))
+        assert(m.resolve_import("@vaelworks/shared/env") == .Some("./packages/shared/env.ts"))
+        assert(m.resolve_import("@vaelworks/shared/validation") == .Some("./packages/shared/validation/index.ts"))
+        assert(m.resolve_import("@vaelworks/todo-cli/store") == .Some("./packages/cli/store.ts"))
+    }
+}
+
+test "manifest from_path inherits workspace root imports, tasks, db, and exports for a member" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/repo/packages/shared")?
+        std.sys.Fs.make_dir_all("/repo/packages/cli")?
+        std.sys.write_text("/repo/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"],\"imports\":{\"jose\":\"npm:jose@^6\",\"zod\":\"npm:zod@3\"},\"db\":{\"driver\":\"sqlite\",\"database\":\"./todo.db\",\"migrationsDir\":\"./migrations\",\"module\":\"todo\",\"managedObjects\":[\"users\"]},\"tasks\":{\"test\":\"vjs test \\\"tests/*.test.ts\\\"\"}}")?
+        std.sys.write_text("/repo/packages/shared/vael.jsonc", "{\"name\":\"@vaelworks/shared\",\"exports\":{\".\":\"./mod.ts\",\"./env\":\"./env.ts\"}}")?
+        std.sys.write_text("/repo/packages/cli/vael.jsonc", "{\"name\":\"@vaelworks/todo-cli\",\"imports\":{\"jose\":\"npm:jose@5\"},\"exports\":{\".\":\"./main.ts\",\"./store\":\"./store.ts\"}}")?
+
+        let m = Manifest.from_path("/repo/packages/cli/vael.jsonc")?
+        // Member import wins; other root imports are inherited.
+        assert(m.resolve_import("jose") == .Some("npm:jose@5"))
+        assert(m.resolve_import("zod") == .Some("npm:zod@3"))
+        // Root task and db are inherited, with db paths rebased to the member dir.
+        assert(m.get_task("test") == .Some("vjs test \"tests/*.test.ts\""))
+        let db = m.db ?? DbConfig { driver: "", database: "", migrations_dir: "", module: .None, managed_objects: Vec.new<str>() }
+        assert(db.database == "../../todo.db")
+        assert(db.migrations_dir == "../../migrations")
+        assert(db.module == .Some("todo"))
+        // Sibling workspace exports resolve relative to the member directory.
+        assert(m.resolve_import("@vaelworks/shared/env") == .Some("../shared/env.ts"))
+        assert(m.resolve_import("@vaelworks/shared") == .Some("../shared/mod.ts"))
+    }
+}

@@ -1280,3 +1280,20 @@ test "safe_cas_dir_name rejects scoped traversal, extra slash, uppercase, and ba
         assert(!r)
     }
 }
+
+test "lockfile parser accepts specifiers map, tarballUrl alias, treeSha256, and key-derived names" {
+    let doc = "{\"version\":2,\"specifiers\":{\"jose@^6\":\"jose@6.3.1\"},\"packages\":{\"jose@6.3.1\":{\"version\":\"6.3.1\",\"integrity\":\"sha512-abc=\",\"treeSha256\":\"beef\",\"tarballUrl\":\"https://registry.npmjs.org/jose/-/jose-6.3.1.tgz\",\"dependencies\":{}}}}"
+    let lock = parse_lockfile(doc)?
+    assert(lock.version == 2u32)
+    assert(lock.packages.len() == 1u64)
+    let .Some(pkg) = lock.packages.get_view_str("jose@6.3.1") else { assert(false); LockedPackage { name: "", version: "", integrity: "", tarball_url: "", dependencies: Map.new<str, str>() } }
+    assert(pkg.name == "jose")
+    assert(pkg.version == "6.3.1")
+    assert(pkg.integrity == "sha512-abc=")
+    assert(pkg.tarball_url == "https://registry.npmjs.org/jose/-/jose-6.3.1.tgz")
+
+    let scoped = parse_lockfile("{\"version\":2,\"packages\":{\"@types/node@22.0.0\":{\"version\":\"22.0.0\",\"integrity\":\"sha512-x\"}}}")?
+    let .Some(spkg) = scoped.packages.get_view_str("@types/node@22.0.0") else { assert(false); LockedPackage { name: "", version: "", integrity: "", tarball_url: "", dependencies: Map.new<str, str>() } }
+    assert(spkg.name == "@types/node")
+    assert(spkg.tarball_url == "")
+}

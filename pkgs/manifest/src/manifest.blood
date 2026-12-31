@@ -21,6 +21,16 @@ pub enum Error {
     InvalidManifest { detail: str },
 }
 
+/// Database configuration from the `"db"` manifest section.
+@derive(Eq, Show)
+pub struct DbConfig {
+    pub driver: str,
+    pub database: str,
+    pub migrations_dir: str,
+    pub module: Option<str>,
+    pub managed_objects: Vec<str>,
+}
+
 /// Parsed VaelJS project manifest.
 @derive(Eq, Show)
 pub struct Manifest {
@@ -29,6 +39,10 @@ pub struct Manifest {
     pub entry: Option<str>,
     pub tasks: Map<str, str>,
     pub imports: Map<str, str>,
+    pub workspaces: Vec<str>,
+    pub exports: Map<str, str>,
+    pub db: Option<DbConfig>,
+    pub workspace_exports: Map<str, str>,
 }
 
 /// Returns an empty manifest.
@@ -39,6 +53,10 @@ pub fn Manifest.empty() -> Manifest {
         entry: .None,
         tasks: Map.new<str, str>(),
         imports: Map.new<str, str>(),
+        workspaces: Vec.new<str>(),
+        exports: Map.new<str, str>(),
+        db: .None,
+        workspace_exports: Map.new<str, str>(),
     }
 }
 
@@ -162,6 +180,216 @@ priv fn parse_string_map(mut cur: std.json.Cursor, field_name: str) -> Map<str, 
     out
 }
 
+/// Parses a JSON array of strings (e.g. `"workspaces"` / `"managedObjects"`).
+priv fn parse_string_vec(cur: std.json.Cursor, field_name: str) -> Vec<str> fails { Error } {
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'$field_name' must be an array of strings" },
+    }
+    if kind != .Array {
+        fail Error.InvalidManifest { detail: "'$field_name' must be an array of strings" }
+    }
+    let out = Vec.new<str>()
+    let scan = cur
+    loop () {
+        let elem_opt = scan.next_elem() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'$field_name' must be an array of strings" },
+        }
+        let .Some(elem) = elem_opt else {
+            break
+        }
+        let val = elem.as_str() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'$field_name' entries must be strings" },
+        }
+        out.push(move val)
+        continue()
+    }
+    out
+}
+
+/// Parses `"workspaces"` (array) and the `"workspace"` aliases
+/// (`"workspace": [...]` or `"workspace": { "members": [...] }`).
+priv fn parse_workspaces_value(cur: std.json.Cursor, field_name: str) -> Vec<str> fails { Error } {
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'$field_name' must be an array of strings" },
+    }
+    if kind == .Array {
+        return parse_string_vec(cur, field_name)?
+    }
+    if kind == .Object {
+        let scan = cur
+        loop () {
+            let next = scan.next_field() catch {
+                std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'$field_name' must be an array or { \"members\": [...] }" },
+            }
+            let .Some(f) = next else {
+                break
+            }
+            let fkey = std.text.from_utf8_slice(f.key_raw) catch {
+                std.Malformed { .. } => fail Error.InvalidManifest { detail: "invalid UTF-8 key in '$field_name'" },
+            }
+            if fkey == "members" {
+                let mc = f.value
+                return parse_string_vec(mc, "workspace.members")?
+            }
+            continue()
+        }
+        fail Error.InvalidManifest { detail: "'$field_name' object must contain 'members'" }
+    }
+    fail Error.InvalidManifest { detail: "'$field_name' must be an array of strings" }
+}
+
+/// Parses `"exports"`: a string shorthand (`"./mod.ts"` -> `{ "." => "./mod.ts" }`)
+/// or a string-to-string object (`{ ".": "./mod.ts", "./env": "./env.ts" }`).
+/// Object values that are condition objects contribute their `"."`/`"default"`/
+/// `"import"` string entry when present.
+priv fn parse_exports_value(cur: std.json.Cursor) -> Map<str, str> fails { Error } {
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports' must be a string or an object of strings" },
+    }
+    if kind == .Str {
+        let val = cur.as_str() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports' must be a string or an object of strings" },
+        }
+        let out = Map.new<str, str>()
+        out.insert(".", move val)
+        return out
+    }
+    if kind == .Array {
+        let scan = cur
+        let first = scan.next_elem() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports' array entries must be strings" },
+        }
+        let out = Map.new<str, str>()
+        if first is .Some(elem) {
+            let val = elem.as_str() catch {
+                std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports' array entries must be strings" },
+            }
+            out.insert(".", move val)
+        }
+        return out
+    }
+    if kind != .Object {
+        fail Error.InvalidManifest { detail: "'exports' must be a string or an object of strings" }
+    }
+    let out = Map.new<str, str>()
+    let scan = cur
+    loop () {
+        let next = scan.next_field() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports' must be a JSON object" },
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            std.Malformed { .. } => fail Error.InvalidManifest { detail: "invalid UTF-8 key in 'exports'" },
+        }
+        let vkind = f.value.kind() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports.$key' must be a string" },
+        }
+        if vkind == .Str {
+            let val = f.value.as_str() catch {
+                std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports.$key' must be a string" },
+            }
+            out.insert(move key, move val)
+        } else if vkind == .Object {
+            let inner = f.value
+            let picked = ""
+            let iscan = inner
+            loop () {
+                let inext = iscan.next_field() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports.$key' must be a string" },
+                }
+                let .Some(inf) = inext else {
+                    break
+                }
+                let ikey = std.text.from_utf8_slice(inf.key_raw) catch {
+                    std.Malformed { .. } => fail Error.InvalidManifest { detail: "invalid UTF-8 key in 'exports.$key'" },
+                }
+                if (ikey == "." || ikey == "default" || ikey == "import") && picked.is_empty() {
+                    let ikind = inf.value.kind() catch {
+                        std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports.$key' must be a string" },
+                    }
+                    if ikind == .Str {
+                        picked = inf.value.as_str() catch {
+                            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'exports.$key' must be a string" },
+                        }
+                    }
+                }
+                continue()
+            }
+            if picked.is_empty() {
+                fail Error.InvalidManifest { detail: "'exports.$key' must be a string" }
+            }
+            out.insert(move key, move picked)
+        } else {
+            fail Error.InvalidManifest { detail: "'exports.$key' must be a string" }
+        }
+        continue()
+    }
+    out
+}
+
+/// Parses the `"db"` section (`driver`, `database`, `migrationsDir`, `module`,
+/// `managedObjects`). Unknown keys inside `"db"` are ignored for forward
+/// compatibility; known keys must have the documented types.
+priv fn parse_db_value(cur: std.json.Cursor) -> DbConfig fails { Error } {
+    let kind = cur.kind() catch {
+        std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'db' must be a JSON object" },
+    }
+    if kind != .Object {
+        fail Error.InvalidManifest { detail: "'db' must be a JSON object" }
+    }
+    let cfg = DbConfig {
+        driver: "",
+        database: "",
+        migrations_dir: "",
+        module: .None,
+        managed_objects: Vec.new<str>(),
+    }
+    let scan = cur
+    loop () {
+        let next = scan.next_field() catch {
+            std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'db' must be a JSON object" },
+        }
+        let .Some(f) = next else {
+            break
+        }
+        let key = std.text.from_utf8_slice(f.key_raw) catch {
+            std.Malformed { .. } => fail Error.InvalidManifest { detail: "invalid UTF-8 key in 'db'" },
+        }
+        match key {
+            "driver" => {
+                cfg.driver = f.value.as_str() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'db.driver' must be a string" },
+                }
+            }
+            "database" => {
+                cfg.database = f.value.as_str() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'db.database' must be a string" },
+                }
+            }
+            "migrationsDir" | "migrations_dir" | "migrations" => {
+                cfg.migrations_dir = f.value.as_str() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'db.migrationsDir' must be a string" },
+                }
+            }
+            "module" => {
+                let v = f.value.as_str() catch {
+                    std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'db.module' must be a string" },
+                }
+                cfg.module = .Some(v)
+            }
+            "managedObjects" | "managed_objects" => {
+                let fc = f.value
+                cfg.managed_objects = parse_string_vec(fc, "db.managedObjects")?
+            }
+            _ => {}
+        }
+        continue()
+    }
+    cfg
+}
+
 /// Parses a `vael.jsonc` or `vael.json` document into a `Manifest`.
 /// Rejects inputs over `MAX_MANIFEST_BYTES` and rejects unknown top-level keys.
 pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
@@ -209,6 +437,22 @@ pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
                 }
                 m.entry = .Some(v)
             }
+            "workspaces" => {
+                let fc = f.value
+                m.workspaces = parse_string_vec(fc, "workspaces")?
+            }
+            "workspace" => {
+                let fc = f.value
+                m.workspaces = parse_workspaces_value(fc, "workspace")?
+            }
+            "exports" => {
+                let fc = f.value
+                m.exports = parse_exports_value(fc)?
+            }
+            "db" => {
+                let fc = f.value
+                m.db = .Some(parse_db_value(fc)?)
+            }
             "tasks" => {
                 let fc = f.value
                 m.tasks = parse_string_map(mut fc, "tasks")?
@@ -224,7 +468,7 @@ pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
                 }
                 m.imports = move imps
             }
-            "workspace" | "include" | "exclude" | "permissions" | "scopes" => {}
+            "include" | "exclude" | "permissions" | "scopes" | "lsp" => {}
             _ => {
                 fail Error.InvalidManifest { detail: "unknown manifest key '$key'" }
             }
@@ -234,14 +478,298 @@ pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
     m
 }
 
-/// Loads and parses a manifest from disk.
-pub fn Manifest.from_path(path: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+/// Returns `s[0..end]` as an owned string (empty when `end` is 0).
+priv fn prefix_upto(s: str, end: u64) -> str {
+    if end == 0u64 {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(end)
+    b.push_str(s[0..end])
+    b.to_str() ?? ""
+}
+
+/// Returns `s[start..]` as an owned string.
+priv fn suffix_from(s: str, start: u64) -> str {
+    if start >= s.len() {
+        return ""
+    }
+    let b = std.bytes.Bytes.with_capacity(s.len() - start)
+    b.push_str(s[start..s.len()])
+    b.to_str() ?? ""
+}
+
+/// Strips leading `"./"` segments and a leading `"/"` from a relative path.
+priv fn clean_rel_path(p: str) -> str {
+    let s = p.clone()
+    while s.starts_with("./") {
+        s = suffix_from(s, 2u64)
+    }
+    if s.starts_with("/") {
+        return suffix_from(s, 1u64)
+    }
+    s
+}
+
+/// Joins a workspace-member relative directory and a member-relative target
+/// into a root-relative `"./<member>/<target>"` path.
+priv fn workspace_target_path(member_rel: str, target: str) -> str {
+    let clean_member = clean_rel_path(member_rel)
+    let clean_target = clean_rel_path(target)
+    if clean_member.is_empty() {
+        return "./$clean_target"
+    }
+    if clean_target.is_empty() {
+        return "./$clean_member"
+    }
+    "./$clean_member/$clean_target"
+}
+
+/// True when workspace `pattern` matches member-relative path `rel`
+/// (exact directory, or a single-segment trailing `"/*"` wildcard).
+priv fn workspace_pattern_matches(pattern: str, rel: str) -> bool {
+    let pat = clean_rel_path(pattern)
+    let clean_rel = clean_rel_path(rel)
+    if pat.ends_with("/*") {
+        let prefix = prefix_upto(pat, pat.len() - 2u64)
+        let head = if prefix.is_empty() { "" } else { "$prefix/" }
+        if !clean_rel.starts_with(head) {
+            return false
+        }
+        let tail = suffix_from(clean_rel, head.len())
+        return !tail.is_empty() && !tail.contains("/")
+    }
+    clean_rel == pat
+}
+
+/// Finds the first manifest file (in `MANIFEST_FILE_NAMES` priority order)
+/// directly inside `dir`, if any.
+priv fn manifest_file_in(dir: str) -> Option<str> needs { std.sys.Fs } {
+    for fname in MANIFEST_FILE_NAMES {
+        let candidate = std.path.join(dir, fname)
+        let ok = std.sys.Fs.exists(candidate) catch {
+            std.sys.IoError { .. } => false,
+        }
+        if ok {
+            return .Some(candidate)
+        }
+    }
+    .None
+}
+
+/// Lists the workspace-member relative directories matched by `pattern`
+/// under `root_dir`, sorted by member name for deterministic registration.
+priv fn workspace_member_rels(root_dir: str, pattern: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let pat = clean_rel_path(pattern)
+    if pat.ends_with("/*") {
+        let base_rel = prefix_upto(pat, pat.len() - 2u64)
+        let list_dir = if base_rel.is_empty() { root_dir.clone() } else { std.path.join(root_dir, base_rel) }
+        let entries = std.sys.Fs.list(list_dir) catch {
+            std.sys.IoError { .. } => return out,
+        }
+        let names = Vec.new<str>()
+        for i in 0..entries.len() {
+            names.push(entries[i].name.clone())
+        }
+        names.sort()
+        for name in names {
+            if name.starts_with(".") {
+                continue
+            }
+            if base_rel.is_empty() {
+                out.push(name.clone())
+            } else {
+                out.push("$base_rel/$name")
+            }
+        }
+        return out
+    }
+    if !pat.is_empty() {
+        out.push(pat)
+    }
+    out
+}
+
+/// Loads and parses a manifest file without workspace expansion/inheritance.
+priv fn parse_manifest_file_no_expand(path: str) -> Manifest needs { std.sys.Fs } fails { Error } {
     let text = std.sys.Fs.read_text(path) catch {
         std.sys.IoError { .. } => fail Error.Io { path: path.clone(), detail: "failed to read manifest" },
         std.Malformed { .. } => fail Error.InvalidJsonc { detail: "manifest is not valid UTF-8" },
     }
     let strict = path.ends_with(".json")
     Manifest.parse(text, strict)?
+}
+
+/// Expands `m.workspaces` patterns relative to `root_dir`, registering each
+/// member's `exports` (or `entry`) in `m.workspace_exports` as
+/// `"<member name>[/<subpath>]" -> "./<member dir>/<target>"`.
+priv fn expand_workspace_exports(mut m: Manifest, root_dir: str) needs { std.sys.Fs } {
+    if m.workspaces.is_empty() {
+        return
+    }
+    let patterns = m.workspaces.clone()
+    for pattern in patterns {
+        let rels = workspace_member_rels(root_dir, pattern)
+        for rel in rels {
+            let member_dir = std.path.normalize(std.path.join(root_dir, rel))
+            let .Some(member_path) = manifest_file_in(member_dir) else {
+                continue
+            }
+            if (try parse_manifest_file_no_expand(member_path)) is .Ok(member) {
+                let .Some(member_name) = member.name.clone() else {
+                    continue
+                }
+                let has_exports = false
+                let ekeys = member.exports.keys_view()
+                for ekey in ekeys {
+                    has_exports = true
+                    let sub = ekey.clone()
+                    let target = member.exports.lookup(sub.clone()) ?? ""
+                    let spec_key = if sub == "." {
+                        member_name.clone()
+                    } else if sub.starts_with("./") {
+                        let clean_sub = clean_rel_path(sub)
+                        if clean_sub.is_empty() { member_name.clone() } else { "$member_name/$clean_sub" }
+                    } else {
+                        let clean_sub = clean_rel_path(sub)
+                        if clean_sub.is_empty() { member_name.clone() } else { "$member_name/$clean_sub" }
+                    }
+                    let value = workspace_target_path(rel, target)
+                    if m.workspace_exports.lookup(spec_key.clone()) is .None {
+                        m.workspace_exports.insert(move spec_key, value)
+                    }
+                }
+                if !has_exports {
+                    if member.entry is .Some(entry_val) {
+                        let value = workspace_target_path(rel, entry_val)
+                        if m.workspace_exports.lookup(member_name.clone()) is .None {
+                            m.workspace_exports.insert(move member_name, value)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Rebases a root-relative path so it resolves correctly from `from_dir`.
+priv fn rebase_path(from_dir: str, to_dir: str, p: str) -> str {
+    if p.is_empty() || p == ":memory:" || p.starts_with("/") {
+        return p.clone()
+    }
+    let joined = std.path.normalize(std.path.join(to_dir, p))
+    let rel = std.path.relative(from_dir, joined)
+    if rel.is_empty() {
+        return "."
+    }
+    if rel.starts_with("../") || rel == ".." || rel.starts_with("./") {
+        return rel
+    }
+    "./$rel"
+}
+
+/// When the manifest at `manifest_path` lives in a workspace member, walks
+/// ancestors to the enclosing workspace root (a manifest whose `workspaces`
+/// patterns match this member) and inherits its `imports`, `tasks`, `db`,
+/// and workspace export mappings. Member entries take precedence; inherited
+/// paths are rebased so they resolve relative to the member directory.
+priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.sys.Fs } {
+    let member_dir_raw = std.path.parent(manifest_path) catch {
+        NotFound { .. } => return,
+    }
+    let member_dir = if member_dir_raw.is_empty() { "." } else { std.path.normalize(member_dir_raw) }
+    let cur = member_dir.clone()
+    loop (steps: u64 = 0) {
+        if steps > 64u64 {
+            return
+        }
+        let anc_raw = std.path.parent(cur) catch {
+            NotFound { .. } => return,
+        }
+        if anc_raw == cur {
+            return
+        }
+        let anc = if anc_raw.is_empty() { "." } else { std.path.normalize(anc_raw) }
+        if manifest_file_in(anc) is .Some(root_path) {
+            if (try parse_manifest_file_no_expand(root_path)) is .Ok(root_parsed) {
+                let root = root_parsed
+                if !root.workspaces.is_empty() {
+                    let rel_member = std.path.relative(anc, member_dir)
+                    let matched = false
+                    let pats = root.workspaces.clone()
+                    for pat in pats {
+                        if workspace_pattern_matches(pat, rel_member) {
+                            matched = true
+                        }
+                    }
+                    if matched {
+                        expand_workspace_exports(mut root, anc)
+                        let ikeys = root.imports.keys_view()
+                        for ik in ikeys {
+                            let k = ik.clone()
+                            if m.imports.lookup(k.clone()) is .None {
+                                if root.imports.lookup(k.clone()) is .Some(v) {
+                                    m.imports.insert(k, v)
+                                }
+                            }
+                        }
+                        let tkeys = root.tasks.keys_view()
+                        for tk in tkeys {
+                            let k = tk.clone()
+                            if m.tasks.lookup(k.clone()) is .None {
+                                if root.tasks.lookup(k.clone()) is .Some(v) {
+                                    m.tasks.insert(k, v)
+                                }
+                            }
+                        }
+                        let wkeys = root.workspace_exports.keys_view()
+                        for wk in wkeys {
+                            let k = wk.clone()
+                            if m.workspace_exports.lookup(k.clone()) is .None {
+                                if root.workspace_exports.lookup(k.clone()) is .Some(v) {
+                                    let rebased = rebase_path(member_dir, anc, v)
+                                    m.workspace_exports.insert(k, rebased)
+                                }
+                            }
+                        }
+                        if m.db is .None {
+                            if root.db is .Some(rc) {
+                                m.db = .Some(DbConfig {
+                                    driver: rc.driver.clone(),
+                                    database: rebase_path(member_dir, anc, rc.database.clone()),
+                                    migrations_dir: rebase_path(member_dir, anc, rc.migrations_dir.clone()),
+                                    module: rc.module.clone(),
+                                    managed_objects: rc.managed_objects.clone(),
+                                })
+                            }
+                        }
+                        if m.workspaces.is_empty() {
+                            m.workspaces = root.workspaces.clone()
+                        }
+                        return
+                    }
+                }
+            }
+        }
+        cur = anc
+        if cur == "." {
+            return
+        }
+        continue(steps + 1u64)
+    }
+}
+
+/// Loads and parses a manifest from disk, expanding workspace members and
+/// inheriting workspace-root configuration when `path` names a member.
+pub fn Manifest.from_path(path: str) -> Manifest needs { std.sys.Fs } fails { Error } {
+    let m = parse_manifest_file_no_expand(path)?
+    let root_dir_raw = std.path.parent(path) catch {
+        NotFound { .. } => ".",
+    }
+    let root_dir = if root_dir_raw.is_empty() { "." } else { root_dir_raw }
+    expand_workspace_exports(mut m, root_dir)
+    inherit_workspace_root(mut m, path)
+    m
 }
 
 /// Walks upward from `start_dir` looking for a VaelJS manifest file.
@@ -271,17 +799,17 @@ pub fn discover_manifest(start_dir: str) -> Option<str> needs { std.sys.Fs } {
     }
 }
 
-/// Resolves a bare or prefix specifier against `m.imports`.
-pub fn Manifest.resolve_import(m: Manifest, specifier: str) -> Option<str> {
-    if m.imports.lookup(specifier) is .Some(hit) {
+/// Resolves an exact or longest-prefix match against a string map.
+priv fn resolve_in_map(map: Map<str, str>, specifier: str) -> Option<str> {
+    if map.lookup(specifier) is .Some(hit) {
         return .Some(hit)
     }
     let best_prefix = ""
     let best_target = ""
-    let keys = m.imports.keys_view()
+    let keys = map.keys_view()
     for key in keys {
         if key.ends_with("/") && specifier.starts_with(key) && key.len() > best_prefix.len() {
-            let target = m.imports.get(key) catch {
+            let target = map.get(key) catch {
                 NotFound { .. } => continue,
             }
             best_prefix = key.clone()
@@ -299,6 +827,15 @@ pub fn Manifest.resolve_import(m: Manifest, specifier: str) -> Option<str> {
         return .Some(joined)
     }
     .None
+}
+
+/// Resolves a bare or prefix specifier against `m.imports`, falling back to
+/// workspace-member `m.workspace_exports` (explicit imports take precedence).
+pub fn Manifest.resolve_import(m: Manifest, specifier: str) -> Option<str> {
+    if resolve_in_map(m.imports, specifier) is .Some(hit) {
+        return .Some(hit)
+    }
+    resolve_in_map(m.workspace_exports, specifier)
 }
 
 /// Looks up a named task command in `m.tasks`.
