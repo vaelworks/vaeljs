@@ -457,7 +457,7 @@ priv fn expand_test_glob(pattern: str) -> Vec<str> needs { std.sys.Fs } {
     let names = Vec.new<str>()
     for idx in 0..entries.len() {
         let name = entries[idx].name.clone()
-        if !name.contains("/") && name.starts_with(name_prefix) && name.ends_with(suffix) && name.len() >= name_prefix.len() + suffix.len() {
+        if entries[idx].kind != std.sys.FileKind.Dir && !name.contains("/") && name.starts_with(name_prefix) && name.ends_with(suffix) && name.len() >= name_prefix.len() + suffix.len() {
             names.push(name)
         }
     }
@@ -1100,6 +1100,14 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                 let cas_pkg_version = cas_pkg.version.clone()
                 let cas_tarball_url = cas_pkg.tarball_url.clone()
                 let cas_integrity = cas_pkg.integrity.clone()
+                // The lockfile is untrusted input: never fetch a tarball
+                // URL that is plaintext HTTP or an SSRF/private host.
+                let _validated_tarball_host = vaeljs.remote.validate_remote_url(cas_tarball_url) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vjs install: refusing to download tarball for $cas_pkg_name: unsafe or invalid tarball_url: ${std.text.show(e)}")
+                        return 1u8
+                    }
+                }
                 let tgz_bytes: Vec<u8> = try {
                     provide { tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                         let req = http.ClientRequest.get(cas_tarball_url).with_max_response_bytes(64 * 1024 * 1024)
@@ -1512,16 +1520,20 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             let manifest = vaeljs.manifest.Manifest.empty()
             let manifest_dir = "."
             if vaeljs.manifest.discover_manifest(".") is .Some(mpath) {
-                if (try vaeljs.manifest.Manifest.from_path(mpath)) is .Ok(parsed) {
-                    manifest = parsed
-                    manifest_dir = std.path.parent(mpath) catch { NotFound { .. } => "." }
-                    if manifest_dir.is_empty() {
-                        manifest_dir = "."
+                let parsed = vaeljs.manifest.Manifest.from_path(mpath) catch {
+                    e => {
+                        std.sys.Stdio.eprintln("vjs db migrate: failed to load manifest $mpath: ${std.text.show(e)}")
+                        return 1u8
                     }
+                }
+                manifest = parsed
+                manifest_dir = std.path.parent(mpath) catch { NotFound { .. } => "." }
+                if manifest_dir.is_empty() {
+                    manifest_dir = "."
                 }
             }
             let cfg_driver = "sqlite"
-            let db_path = "./todo.db"
+            let db_path = ""
             let migrations_dir = "./migrations"
             let module_name = ""
             let managed_objects = Vec.new<str>()
@@ -1548,6 +1560,11 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             }
             if !module_flag.is_empty() {
                 module_name = module_flag
+            }
+            if db_path.is_empty() {
+                std.sys.Stdio.eprintln("vjs db migrate: no database path configured: pass --db <path> or set db.database in vael.jsonc")
+                std.sys.Stdio.eprintln("usage: vjs db migrate <status|plan|up|down> [--db <path>] [--dir <dir>] [--module <name>]")
+                return 2u8
             }
             if cfg_driver != "sqlite" {
                 std.sys.Stdio.eprintln("vjs db migrate: unsupported db driver '$cfg_driver' (only sqlite is supported)")
@@ -1618,6 +1635,11 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 
     if first == "task" || first == "tasks" {
         let task_name = raw_args.get(1) ?? ""
+        if task_name == "--help" || task_name == "-h" {
+            write_line("usage: vjs task [name]")
+            write_line("usage: vjs tasks [name]")
+            return 0u8
+        }
         let .Some(mpath) = vaeljs.manifest.discover_manifest(".") else {
             std.sys.Stdio.eprintln("vjs: no vaeljs.jsonc / vael.jsonc manifest found")
             return 1u8

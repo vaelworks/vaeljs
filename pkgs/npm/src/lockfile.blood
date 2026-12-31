@@ -45,6 +45,7 @@ pub struct LockedPackage {
     pub integrity: str,
     pub tarball_url: str,
     pub dependencies: Map<str, str>,
+    pub tree_sha256: str = "",
 }
 
 /// Parsed npm lockfile containing the schema version and resolved package map.
@@ -53,6 +54,7 @@ pub struct Lockfile {
     pub version: u32,
     pub packages: Map<str, LockedPackage>,
     pub external: Map<str, LockedExternal> = Map.new<str, LockedExternal>(),
+    pub specifiers: Map<str, str> = Map.new<str, str>(),
 }
 
 priv fn parse_dependencies_map(cur: std.json.Cursor) -> Map<str, str> fails { NpmError } {
@@ -102,6 +104,8 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
     let version: Option<str> = .None
     let integrity: Option<str> = .None
     let tarball_url = ""
+    let saw_tarball_url = false
+    let tree_sha256 = ""
     let dependencies = Map.new<str, str>()
 
     let scan = cur
@@ -149,6 +153,12 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
                 e => fail NpmError.InvalidLockfile { reason: "invalid `integrity` in `$pkg_key`: ${std.text.show(e)}" },
             })
         } else if key == "tarball_url" || key == "tarballUrl" {
+            // Both spellings name the same canonical field: a lockfile
+            // carrying both (in any order) is a duplicate-key error.
+            if saw_tarball_url {
+                fail NpmError.InvalidLockfile { reason: "duplicate key `tarball_url` in package `$pkg_key`" }
+            }
+            saw_tarball_url = true
             let vk = field.value.kind() catch {
                 e => fail NpmError.InvalidLockfile { reason: "invalid `tarball_url` in `$pkg_key`: ${std.text.show(e)}" },
             }
@@ -165,7 +175,7 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
             if vk != .Str {
                 fail NpmError.InvalidLockfile { reason: "package `$pkg_key` field `treeSha256` must be a string" }
             }
-            let _ignored_tree = field.value.as_str() catch {
+            tree_sha256 = field.value.as_str() catch {
                 e => fail NpmError.InvalidLockfile { reason: "invalid `treeSha256` in `$pkg_key`: ${std.text.show(e)}" },
             }
         } else if key == "dependencies" {
@@ -223,6 +233,7 @@ priv fn parse_locked_package(pkg_key: str, cur: std.json.Cursor) -> LockedPackag
         integrity: pkg_integrity,
         tarball_url,
         dependencies,
+        tree_sha256,
     }
 }
 
@@ -387,6 +398,7 @@ pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
     let version_opt: Option<u32> = .None
     let packages_opt: Option<Map<str, LockedPackage>> = .None
     let external_opt: Option<Map<str, LockedExternal>> = .None
+    let specifiers_opt: Option<Map<str, str>> = .None
 
     let scan = cur
     loop {
@@ -475,16 +487,25 @@ pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
             if sk != .Object {
                 fail NpmError.InvalidLockfile { reason: "`specifiers` must be a JSON object" }
             }
+            let specs = Map.new<str, str>()
             let spec_scan = field.value
             loop {
                 let s_opt = spec_scan.next_field() catch {
                     e => fail NpmError.InvalidLockfile { reason: "malformed `specifiers` object: ${std.text.show(e)}" },
                 }
                 let .Some(s_field) = s_opt else { break }
-                let _spec_target = s_field.value.as_str() catch {
+                let spec_key = s_field.key_str() catch {
+                    e => fail NpmError.InvalidLockfile { reason: "invalid `specifiers` key: ${std.text.show(e)}" },
+                }
+                if specs.contains_str(spec_key) {
+                    fail NpmError.InvalidLockfile { reason: "duplicate `specifiers` key `$spec_key`" }
+                }
+                let spec_target = s_field.value.as_str() catch {
                     e => fail NpmError.InvalidLockfile { reason: "invalid `specifiers` target: ${std.text.show(e)}" },
                 }
+                specs.insert(spec_key, spec_target)
             }
+            specifiers_opt = .Some(specs)
         } else {
             fail NpmError.InvalidLockfile { reason: "unknown root field `$key` in lockfile" }
         }
@@ -500,8 +521,12 @@ pub fn parse_lockfile(json: str) -> Lockfile fails { NpmError } {
     if external_opt is .Some(exts) {
         external = exts
     }
+    let specifiers = Map.new<str, str>()
+    if specifiers_opt is .Some(specs) {
+        specifiers = specs
+    }
 
-    Lockfile { version, packages, external }
+    Lockfile { version, packages, external, specifiers }
 }
 
 priv fn push_escaped_json_str(mut out: std.bytes.Bytes, s: str) {
@@ -534,12 +559,39 @@ priv fn push_escaped_json_str(mut out: std.bytes.Bytes, s: str) {
 }
 
 /// Renders a [[Lockfile]] as deterministic, formatted JSON with lexicographically
-/// sorted package and dependency keys. The `"external"` object is emitted only
-/// when `lock.external` is non-empty (sorted by key); when empty, output is
-/// byte-for-byte identical to the pre-external rendering.
+/// sorted package and dependency keys. The `"external"` object and the
+/// `"specifiers"` object are emitted only when non-empty (sorted by key),
+/// and a package's `"treeSha256"` only when present; when all are empty,
+/// output is byte-for-byte identical to the pre-external rendering.
 pub fn render_lockfile(lock: Lockfile) -> str {
     let out = std.bytes.Bytes.with_capacity(256)
-    out.push_str("{\n  \"version\": ${lock.version},\n  \"packages\": {")
+    out.push_str("{\n  \"version\": ${lock.version}")
+
+    if lock.specifiers.len() > 0 {
+        let spec_keys = lock.specifiers.keys()
+        spec_keys.sort()
+        out.push_str(",\n  \"specifiers\": {")
+        if spec_keys.len() > 0 {
+            out.push_byte('\n')
+            for i in 0..spec_keys.len() {
+                let key = spec_keys[i]
+                let .Some(target) = lock.specifiers.get_view_str(key) else { continue }
+                out.push_str("    ")
+                push_escaped_json_str(mut out, key)
+                out.push_str(": ")
+                push_escaped_json_str(mut out, target)
+                if i + 1 < spec_keys.len() {
+                    out.push_byte(',')
+                }
+                out.push_byte('\n')
+            }
+            out.push_str("  }")
+        } else {
+            out.push_byte('}')
+        }
+    }
+
+    out.push_str(",\n  \"packages\": {")
 
     let pkg_keys = lock.packages.keys()
     pkg_keys.sort()
@@ -564,6 +616,12 @@ pub fn render_lockfile(lock: Lockfile) -> str {
             out.push_str("      \"integrity\": ")
             push_escaped_json_str(mut out, pkg.integrity)
             out.push_str(",\n")
+
+            if !pkg.tree_sha256.is_empty() {
+                out.push_str("      \"treeSha256\": ")
+                push_escaped_json_str(mut out, pkg.tree_sha256)
+                out.push_str(",\n")
+            }
 
             out.push_str("      \"tarball_url\": ")
             push_escaped_json_str(mut out, pkg.tarball_url)

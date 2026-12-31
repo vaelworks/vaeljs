@@ -134,3 +134,16 @@ test "builtin modules lookup and inventory" {
     assert(BOOTSTRAP_WEB_GLOBALS_JS.contains("FormData"))
     assert(BOOTSTRAP_WEB_GLOBALS_JS.contains("SubtleCrypto"))
 }
+
+test "vael:http exports parseCookies from module source and export inventory" {
+    assert(MOD_HTTP_JS.contains("export function parseCookies"))
+    assert(MOD_HTTP_JS.contains("parseCookies, HttpError"))
+    let names = builtin_export_names("vael:http")
+    let found = false
+    for n in names {
+        if n == "parseCookies" {
+            found = true
+        }
+    }
+    assert(found)
+}

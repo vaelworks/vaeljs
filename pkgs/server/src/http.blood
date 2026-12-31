@@ -461,3 +461,59 @@ pub fn format_http_response_bytes(status: u16, headers: Map<str, str>, body: [u8
     out.push_bytes(body)
     out
 }
+
+/// Like `format_http_response_bytes`, but takes ordered header pairs so
+/// repeated header names (notably `Set-Cookie`) are emitted once per pair
+/// instead of being collapsed into a single map entry. Pairs are emitted
+/// in the order given; `Content-Length` is derived from `body` (an empty
+/// body preserves the first strict-u64 `content-length` pair, as in
+/// `format_http_response_bytes`), and invalid or hop-by-hop header names
+/// (`connection`, `transfer-encoding`, `content-length`) are skipped.
+pub fn format_http_response_bytes_pairs(status: u16, headers: Vec<(str, str)>, body: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(128u64 + body.len())
+    out.push_str("HTTP/1.1 ")
+    out.push_u64(status.to_u64())
+    out.push_byte(' ')
+    out.push_str(reason_phrase(status))
+    out.push_str("\r\n")
+
+    let content_length = body.len()
+    if body.len() == 0u64 {
+        for i in 0..headers.len() {
+            let pair = headers[i].clone()
+            if to_ascii_lower(pair.0) == "content-length" {
+                let trimmed = trim_ows(pair.1)
+                let parsed_res = try { parse_strict_u64(trimmed)? }
+                match parsed_res {
+                    .Ok(declared_len) => {
+                        content_length = declared_len
+                    },
+                    .Err(_) => {},
+                }
+                break
+            }
+        }
+    }
+    out.push_str("Content-Length: ")
+    out.push_u64(content_length)
+    out.push_str("\r\n")
+    out.push_str("Connection: close\r\n")
+
+    for pair in headers {
+        let k = pair.0.clone()
+        if !validate_token(k) {
+            continue
+        }
+        let lower = to_ascii_lower(k)
+        if lower != "content-length" && lower != "connection" && lower != "transfer-encoding" {
+            out.push_str(k)
+            out.push_str(": ")
+            push_sanitized_header_value(mut out, pair.1)
+            out.push_str("\r\n")
+        }
+    }
+
+    out.push_str("\r\n")
+    out.push_bytes(body)
+    out
+}

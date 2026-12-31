@@ -6547,7 +6547,7 @@ export default { parse };
 """
 
 pub const MOD_HTTP_JS: str = """
-import { readFileSync as _staticReadFileSync } from "vael:fs";
+import { readFileSync as _staticReadFileSync, realpathSync as _staticRealpathSync, statSync as _staticStatSync } from "vael:fs";
 export const fetch = globalThis.fetch;
 export const Headers = globalThis.Headers;
 export const Request = globalThis.Request;
@@ -6608,8 +6608,10 @@ export function html(body, init) {
 }
 
 export function json(data, init) {
-  const body = data === undefined ? "" : JSON.stringify(data);
-  return _makeHttpResponse(body === undefined ? "" : body, init, "application/json; charset=utf-8");
+  if (data === undefined) throw new TypeError("json() data must not be undefined");
+  const body = JSON.stringify(data);
+  if (body === undefined) throw new TypeError("json() data is not JSON-serializable");
+  return _makeHttpResponse(body, init, "application/json; charset=utf-8");
 }
 
 // ---- vael:http router surface (ServeMux, HttpRequest/HttpResponse) ----
@@ -6666,7 +6668,7 @@ function _headerPairs(init) {
 }
 
 function _collapsedHeaders(pairs) {
-  const rec = {};
+  const rec = Object.create(null);
   for (let i = 0; i < pairs.length; i++) {
     const n = pairs[i][0];
     if (rec[n] === undefined) rec[n] = pairs[i][1];
@@ -6805,16 +6807,30 @@ export function noContent(init) {
   return new HttpResponse(st, pairs, new Uint8Array(0));
 }
 
+function _hasInvalidCookieFieldChars(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 59 || c < 32 || c === 127) return true;
+  }
+  return false;
+}
+
 export function formatSetCookie(options) {
   if (!options || typeof options !== "object") throw new TypeError("setCookie options must be an object");
   const name = options.name;
   const value = options.value === undefined || options.value === null ? "" : String(options.value);
   if (!_isTokenString(name)) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie name");
-  if (value.indexOf(";") !== -1 || value.indexOf("\\r") !== -1 || value.indexOf("\\n") !== -1) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie value");
+  if (_hasInvalidCookieFieldChars(value)) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie value");
   let out = name + "=" + value;
   const path = options.path === undefined ? "/" : options.path;
-  if (path) out += "; Path=" + String(path);
-  if (options.domain) out += "; Domain=" + String(options.domain);
+  if (path) {
+    if (_hasInvalidCookieFieldChars(String(path))) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie path");
+    out += "; Path=" + String(path);
+  }
+  if (options.domain) {
+    if (_hasInvalidCookieFieldChars(String(options.domain))) throw new Error("VAEL_HTTP_INVALID_COOKIE: invalid cookie domain");
+    out += "; Domain=" + String(options.domain);
+  }
   if (options.maxAge !== undefined && options.maxAge !== null) {
     const ma = Number(options.maxAge);
     if (!Number.isInteger(ma)) throw new RangeError("VAEL_HTTP_INVALID_COOKIE: maxAge must be an integer");
@@ -6880,7 +6896,7 @@ export class QueryParams {
 }
 
 function _parseCookies(headerValue) {
-  const out = {};
+  const out = Object.create(null);
   if (!headerValue) return Object.freeze(out);
   const parts = String(headerValue).split(";");
   for (let i = 0; i < parts.length; i++) {
@@ -6895,6 +6911,10 @@ function _parseCookies(headerValue) {
   return Object.freeze(out);
 }
 
+export function parseCookies(headerValue) {
+  return _parseCookies(headerValue);
+}
+
 export class HttpRequest {
   constructor(fields) {
     this.method = fields.method;
@@ -6903,7 +6923,7 @@ export class HttpRequest {
     this.query = fields.query;
     this._headerList = fields.headerList;
     this.headers = _collapsedHeaders(fields.headerList);
-    this.params = Object.freeze(Object.assign({}, fields.params));
+    this.params = Object.freeze(Object.assign(Object.create(null), fields.params));
     this.remoteAddr = fields.remoteAddr || "";
     this.cookies = _parseCookies(this.header("cookie"));
     this._body = fields.bodyBytes;
@@ -6986,7 +7006,7 @@ function _parsePattern(pattern) {
 }
 
 function _matchSegments(patternSegments, pathSegments) {
-  const params = {};
+  const params = Object.create(null);
   for (let i = 0; i < patternSegments.length; i++) {
     const ps = patternSegments[i];
     if (ps.param !== undefined && ps.rest) {
@@ -7013,6 +7033,13 @@ function _joinPrefix(base, extra) {
   if (!extra || extra === "/") return base || "";
   const b = !base || base === "/" ? "" : base;
   return b + (extra.charAt(0) === "/" ? extra : "/" + extra);
+}
+
+function _normalizeStaticPrefix(prefix) {
+  let p = prefix || "";
+  while (p.length > 1 && p.charAt(p.length - 1) === "/") p = p.slice(0, p.length - 1);
+  if (p === "/") return "";
+  return p;
 }
 
 export class ServeMux {
@@ -7098,7 +7125,7 @@ export class ServeMux {
       segments: null,
       handler: null,
       middlewares: this._middlewareChain(),
-      static: { prefix: _joinPrefix(this._fullPrefix(), urlPrefix), root: rootDir, options: options || {} },
+      static: { prefix: _normalizeStaticPrefix(_joinPrefix(this._fullPrefix(), urlPrefix)), root: rootDir, options: options || {} },
     });
     return this;
   }
@@ -7156,7 +7183,8 @@ export class ServeMux {
       const route = rootState.routes[i];
       let params = null;
       if (route.static) {
-        if (pathname === route.static.prefix || pathname.indexOf(route.static.prefix + "/") === 0) {
+        const spfx = _normalizeStaticPrefix(route.static.prefix || "");
+        if (pathname === spfx || pathname.indexOf(spfx + "/") === 0) {
           params = {};
         }
       } else {
@@ -7174,15 +7202,7 @@ export class ServeMux {
       matchedParams = params;
       break;
     }
-    if (!matched) {
-      if (allowed.length > 0) {
-        const uniq = [];
-        for (let i = 0; i < allowed.length; i++) { if (uniq.indexOf(allowed[i]) === -1) uniq.push(allowed[i]); }
-        if (uniq.indexOf("GET") !== -1 && uniq.indexOf("HEAD") === -1) uniq.push("HEAD");
-        return _errorToResponse(methodNotAllowed(uniq, "method not allowed"));
-      }
-      return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
-    }
+    const effectiveParams = matched ? matchedParams : {};
     const req = new HttpRequest({
       method: method,
       url: pathWithQuery,
@@ -7190,20 +7210,37 @@ export class ServeMux {
       query: new QueryParams(queryString),
       headerList: headerList,
       bodyBytes: _toBodyBytes(body),
-      params: matchedParams,
+      params: effectiveParams,
       remoteAddr: remoteAddr,
     });
-    const ctx = { params: matchedParams, state: {}, remoteAddr: remoteAddr };
+    const ctx = { params: effectiveParams, state: {}, remoteAddr: remoteAddr };
     let finalHandler = null;
-    if (matched.static) {
-      const st = matched.static;
-      finalHandler = async () => _serveStatic(st, pathname);
+    let middlewares = null;
+    if (matched) {
+      if (matched.static) {
+        const st = matched.static;
+        finalHandler = async () => _serveStatic(st, pathname);
+      } else {
+        finalHandler = matched.handler;
+      }
+      middlewares = matched.middlewares;
     } else {
-      finalHandler = matched.handler;
+      // No route matched: still run the mux-level middleware chain so
+      // cors() preflight, recover(), logger(), requestId(), and
+      // securityHeaders() observe 404/405 responses consistently.
+      middlewares = this._middlewareChain();
+      if (allowed.length > 0) {
+        const uniq = [];
+        for (let i = 0; i < allowed.length; i++) { if (uniq.indexOf(allowed[i]) === -1) uniq.push(allowed[i]); }
+        if (uniq.indexOf("GET") !== -1 && uniq.indexOf("HEAD") === -1) uniq.push("HEAD");
+        finalHandler = async () => _errorToResponse(methodNotAllowed(uniq, "method not allowed"));
+      } else {
+        finalHandler = async () => _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
+      }
     }
     let dispatch = finalHandler;
-    for (let i = matched.middlewares.length - 1; i >= 0; i--) {
-      dispatch = matched.middlewares[i](dispatch);
+    for (let i = middlewares.length - 1; i >= 0; i--) {
+      dispatch = middlewares[i](dispatch);
     }
     let result = null;
     try {
@@ -7224,23 +7261,20 @@ function _stripHead(method, res) {
   return res;
 }
 
+function _isResponseLike(result) {
+  if (result instanceof HttpResponse) return true;
+  if (typeof Response !== "undefined" && result instanceof Response) return true;
+  return !!result && typeof result === "object" && typeof result.status === "number" && result.headers !== undefined && result.headers !== null;
+}
+
 async function _toHttpResponse(result) {
   if (result instanceof HttpResponse) return result;
   if (result === null || result === undefined) return new HttpResponse(500, [["content-type", "text/plain; charset=utf-8"]], new TextEncoder().encode("Internal Server Error"));
   if (typeof result === "string") return _makeHttpResponse(result, null, "text/plain; charset=utf-8");
   if (result instanceof Uint8Array) return new HttpResponse(200, [["content-type", "application/octet-stream"]], result);
-  if (typeof Response !== "undefined" && result instanceof Response) {
+  if (_isResponseLike(result)) {
     const wire = await _responseToWire(result);
-    const pairs = [];
-    const keys = Object.keys(wire.headers || {});
-    for (let i = 0; i < keys.length; i++) pairs.push([keys[i].toLowerCase(), String(wire.headers[keys[i]])]);
-    return new HttpResponse(wire.status, pairs, wire.bodyBytes);
-  }
-  if (typeof result === "object" && (result.body !== undefined || result.status !== undefined)) {
-    const wire = await _responseToWire(result);
-    const pairs = [];
-    const keys = Object.keys(wire.headers || {});
-    for (let i = 0; i < keys.length; i++) pairs.push([keys[i].toLowerCase(), String(wire.headers[keys[i]])]);
+    const pairs = Array.isArray(wire.headerPairs) ? wire.headerPairs : [];
     return new HttpResponse(wire.status, pairs, wire.bodyBytes);
   }
   return _makeHttpResponse(JSON.stringify(result), null, "application/json; charset=utf-8");
@@ -7263,10 +7297,54 @@ const _STATIC_TYPES = {
   ".woff2": "font/woff2",
 };
 
+function _staticJoinPath(root, rel) {
+  let base = String(root);
+  while (base.length > 1 && base.charAt(base.length - 1) === "/") base = base.slice(0, base.length - 1);
+  if (base === "/") base = "";
+  let r = rel === undefined || rel === null ? "" : String(rel);
+  if (r === "") return base === "" ? "/" : base;
+  if (r.charAt(0) !== "/") r = "/" + r;
+  return base + r;
+}
+
+function _staticHasForbiddenChars(s) {
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i);
+    if (c === 92 || c === 0) return true;
+  }
+  return false;
+}
+
+function _staticIsContained(st, filePath) {
+  try {
+    const realRoot = String(_staticRealpathSync(st.root));
+    const realFile = String(_staticRealpathSync(filePath));
+    let rootBase = realRoot;
+    while (rootBase.length > 1 && rootBase.charAt(rootBase.length - 1) === "/") rootBase = rootBase.slice(0, rootBase.length - 1);
+    if (rootBase === "/") rootBase = "";
+    return realFile === realRoot || realFile.indexOf(rootBase + "/") === 0;
+  } catch (e) {
+    return false;
+  }
+}
+
+function _staticTryRead(st, filePath) {
+  try {
+    const info = _staticStatSync(filePath);
+    if (!info || !info.isFile) return null;
+    if (!_staticIsContained(st, filePath)) return null;
+    return _staticReadFileSync(filePath);
+  } catch (e) {
+    return null;
+  }
+}
+
 async function _serveStatic(st, pathname) {
-  const relRaw = pathname.slice(st.prefix.length);
+  const prefix = _normalizeStaticPrefix(st.prefix || "");
+  const relRaw = pathname.slice(prefix.length);
   let rel = relRaw;
   try { rel = decodeURIComponent(relRaw); } catch (e) {}
+  if (_staticHasForbiddenChars(rel)) return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
   const segments = rel.split("/");
   for (let i = 0; i < segments.length; i++) {
     if (segments[i] === "..") return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
@@ -7274,19 +7352,19 @@ async function _serveStatic(st, pathname) {
       return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
     }
   }
-  let filePath = st.root + rel;
-  let bytes = null;
-  try {
-    bytes = _staticReadFileSync(filePath);
-  } catch (e) {
-    const indexName = st.options.index === null ? null : (st.options.index || "index.html");
-    if (indexName) {
-      try {
-        bytes = _staticReadFileSync(st.root + rel + "/" + indexName);
-        filePath = filePath + "/" + indexName;
-      } catch (e2) {
-        bytes = null;
-      }
+  const indexName = st.options.index === null ? null : (st.options.index || "index.html");
+  // An invalid index option (empty, ".", "..", containing "/" or a
+  // forbidden char) disables only the directory-index fallback below;
+  // direct file hits are unaffected.
+  const indexValid = indexName !== null && typeof indexName === "string" && indexName.length > 0 && indexName !== "." && indexName !== ".." && indexName.indexOf("/") === -1 && !_staticHasForbiddenChars(indexName);
+  let filePath = _staticJoinPath(st.root, rel);
+  let bytes = _staticTryRead(st, filePath);
+  if (bytes === null && indexValid) {
+    const indexPath = _staticJoinPath(filePath, "/" + indexName);
+    const indexBytes = _staticTryRead(st, indexPath);
+    if (indexBytes !== null) {
+      bytes = indexBytes;
+      filePath = indexPath;
     }
   }
   if (bytes === null || bytes === undefined) return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
@@ -7426,6 +7504,14 @@ export function cors(options) {
     if (originOpt === "*") return "*";
     return String(originOpt);
   }
+  const dynamicOrigin = typeof originOpt === "function" || Array.isArray(originOpt);
+  function withVaryOrigin(res) {
+    if (!dynamicOrigin) return res;
+    const existing = res.header("vary");
+    if (existing === undefined) return res.withHeader("vary", "Origin");
+    if (existing.toLowerCase().indexOf("origin") === -1) return res.withHeader("vary", "Origin");
+    return res;
+  }
   return function (next) {
     return async function (req, ctx) {
       const allowOrigin = resolveOrigin(req);
@@ -7434,19 +7520,20 @@ export function cors(options) {
         let res = noContent();
         if (allowOrigin) res = res.withHeader("access-control-allow-origin", allowOrigin);
         res = res.withHeader("access-control-allow-methods", methods.join(", "));
-        const ah = allowHeaders || (req.header("access-control-request-headers") ? [req.header("access-control-request-headers")] : null);
-        if (ah) res = res.withHeader("access-control-allow-headers", ah.join(", "));
+        // Never echo access-control-request-headers back blindly: only an
+        // explicitly configured allowHeaders list is sent.
+        if (allowHeaders) res = res.withHeader("access-control-allow-headers", allowHeaders.join(", "));
         if (opts.maxAge !== undefined) res = res.withHeader("access-control-max-age", String(opts.maxAge));
-        if (credentials) res = res.withHeader("access-control-allow-credentials", "true");
-        return res;
+        if (credentials && allowOrigin) res = res.withHeader("access-control-allow-credentials", "true");
+        return withVaryOrigin(res);
       }
       const res = await next(req, ctx);
       const httpRes = res instanceof HttpResponse ? res : await _toHttpResponse(res);
       let out = httpRes;
       if (allowOrigin && out.header("access-control-allow-origin") === undefined) out = out.withHeader("access-control-allow-origin", allowOrigin);
-      if (credentials && out.header("access-control-allow-credentials") === undefined) out = out.withHeader("access-control-allow-credentials", "true");
+      if (credentials && allowOrigin && out.header("access-control-allow-credentials") === undefined) out = out.withHeader("access-control-allow-credentials", "true");
       if (exposeHeaders && out.header("access-control-expose-headers") === undefined) out = out.withHeader("access-control-expose-headers", exposeHeaders.join(", "));
-      return out;
+      return withVaryOrigin(out);
     };
   };
 }
@@ -7454,50 +7541,91 @@ export function cors(options) {
 
 async function _responseToWire(res) {
   let status = 200;
-  const headers = {};
+  const headers = Object.create(null);
+  const headerPairs = [];
   let bodyBytes = new Uint8Array(0);
-  if (res === null || res === undefined) return { status: status, headers: headers, bodyBytes: bodyBytes };
+  function pushPair(name, value) {
+    const n = String(name).toLowerCase();
+    const v = String(value);
+    headerPairs.push([n, v]);
+    if (headers[n] === undefined) headers[n] = v;
+    else headers[n] = headers[n] + ", " + v;
+  }
+  function pushHeaderSource(h) {
+    if (!h) return;
+    if (Array.isArray(h)) {
+      for (let i = 0; i < h.length; i++) {
+        const pair = h[i];
+        if (Array.isArray(pair) && pair.length >= 2) pushPair(pair[0], pair[1]);
+      }
+      return;
+    }
+    if (typeof h.forEach === "function") {
+      let sc = null;
+      try { sc = typeof h.getSetCookie === "function" ? h.getSetCookie() : null; } catch (e) { sc = null; }
+      try {
+        h.forEach((v, k) => {
+          if (String(k).toLowerCase() === "set-cookie" && sc && sc.length > 0) return;
+          pushPair(k, v);
+        });
+      } catch (e) {}
+      if (sc) { for (let i = 0; i < sc.length; i++) pushPair("set-cookie", sc[i]); }
+      return;
+    }
+    if (typeof h === "object") {
+      for (const k of Object.keys(h)) {
+        const v = h[k];
+        if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) pushPair(k, v[i]); }
+        else if (v !== undefined && v !== null) pushPair(k, v);
+      }
+    }
+  }
+  if (res === null || res === undefined) return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   if (typeof res === "string") {
     bodyBytes = new TextEncoder().encode(res);
-    headers["content-type"] = "text/plain; charset=utf-8";
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    pushPair("content-type", "text/plain; charset=utf-8");
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
   if (res instanceof Uint8Array || res instanceof ArrayBuffer) {
     bodyBytes = res instanceof Uint8Array ? res : new Uint8Array(res);
-    headers["content-type"] = "application/octet-stream";
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    pushPair("content-type", "application/octet-stream");
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
+  }
+  if (res instanceof HttpResponse) {
+    status = res.status;
+    const pairs = Array.isArray(res._headers) ? res._headers : [];
+    for (let i = 0; i < pairs.length; i++) pushPair(pairs[i][0], pairs[i][1]);
+    bodyBytes = res.body instanceof Uint8Array ? res.body : _toBodyBytes(res.body);
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
   if (typeof res.arrayBuffer === "function" && typeof res.status === "number") {
     const _st = Math.trunc(Number(res.status));
     status = _st >= 100 && _st <= 599 ? _st : 500;
-    if (res.headers && typeof res.headers.forEach === "function") {
-      try { res.headers.forEach((v, k) => { headers[k] = String(v); }); } catch {}
-    }
+    if (res.headers) pushHeaderSource(res.headers);
     try { bodyBytes = new Uint8Array(await res.arrayBuffer()); } catch { bodyBytes = new Uint8Array(0); }
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
-  if (typeof res === "object") {
+  if (typeof res === "object" && _isResponseLike(res)) {
     if (res.status !== undefined) {
       const s = Math.trunc(Number(res.status));
       status = s >= 100 && s <= 599 ? s : 500;
     }
-    const h = res.headers;
-    if (h && typeof h === "object") {
-      if (typeof h.forEach === "function") {
-        try { h.forEach((v, k) => { headers[k] = String(v); }); } catch {}
-      } else {
-        for (const k of Object.keys(h)) headers[k] = String(h[k]);
-      }
-    }
+    pushHeaderSource(res.headers);
     const b = res.body !== undefined ? res.body : res.text;
     if (typeof b === "string") bodyBytes = new TextEncoder().encode(b);
     else if (b instanceof Uint8Array) bodyBytes = b;
     else if (b instanceof ArrayBuffer) bodyBytes = new Uint8Array(b);
     else if (b !== undefined && b !== null) bodyBytes = new TextEncoder().encode(String(JSON.stringify(b)));
-    return { status: status, headers: headers, bodyBytes: bodyBytes };
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
+  }
+  if (typeof res === "object") {
+    const text = JSON.stringify(res);
+    bodyBytes = new TextEncoder().encode(text === undefined ? "" : text);
+    pushPair("content-type", "application/json; charset=utf-8");
+    return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
   }
   bodyBytes = new TextEncoder().encode(String(res));
-  return { status: status, headers: headers, bodyBytes: bodyBytes };
+  return { status: status, headers: headers, headerPairs: headerPairs, bodyBytes: bodyBytes };
 }
 
 export function serve(optsOrHandler, maybeHandler) {
@@ -7560,16 +7688,33 @@ export function serve(optsOrHandler, maybeHandler) {
       try { globalThis.__vael_op(42, "tcp_close", server._listenerId); } catch {}
     },
   };
-  const respond = (connId, status, headers, bodyBytes) => {
-    const clean = {};
+  const respond = (connId, status, headerPairs, bodyBytes) => {
+    const clean = Object.create(null);
     let st = Math.trunc(Number(status));
     if (!(st >= 100 && st <= 599)) st = 500;
+    const pairs = [];
+    if (Array.isArray(headerPairs)) {
+      for (let i = 0; i < headerPairs.length; i++) pairs.push([String(headerPairs[i][0]), String(headerPairs[i][1])]);
+    } else if (headerPairs && typeof headerPairs === "object") {
+      for (const k of Object.keys(headerPairs)) {
+        const v = headerPairs[k];
+        if (Array.isArray(v)) { for (let i = 0; i < v.length; i++) pairs.push([String(k), String(v[i])]); }
+        else pairs.push([String(k), String(v)]);
+      }
+    }
     let hasCt = false;
-    for (const k of Object.keys(headers)) { if (String(k).toLowerCase() === "content-type") { hasCt = true; break; } }
-    if (!hasCt && st !== 204 && st !== 304) headers["content-type"] = "text/plain; charset=utf-8";
-    for (const k of Object.keys(headers)) {
-      const lk = String(k).toLowerCase();
-      if (lk !== "content-length" && lk !== "connection" && lk !== "transfer-encoding") clean[k] = String(headers[k]);
+    for (let i = 0; i < pairs.length; i++) { if (pairs[i][0].toLowerCase() === "content-type") { hasCt = true; break; } }
+    if (!hasCt && st !== 204 && st !== 304) pairs.push(["content-type", "text/plain; charset=utf-8"]);
+    for (let i = 0; i < pairs.length; i++) {
+      const name = pairs[i][0];
+      const lk = name.toLowerCase();
+      if (lk === "content-length" || lk === "connection" || lk === "transfer-encoding") continue;
+      const value = pairs[i][1];
+      // Repeated header names (notably set-cookie) serialize as a JSON
+      // array so every value survives to the wire un-joined.
+      if (clean[name] === undefined) clean[name] = value;
+      else if (Array.isArray(clean[name])) clean[name].push(value);
+      else clean[name] = [clean[name], value];
     }
     try {
       globalThis.__vael_op(42, "tcp_respond_http", connId, st, JSON.stringify(clean), _bytesToB64(bodyBytes), "base64");
@@ -7594,9 +7739,9 @@ export function serve(optsOrHandler, maybeHandler) {
       }
       const res = await handler(req);
       const wire = await _responseToWire(res);
-      respond(connId, wire.status, wire.headers, wire.bodyBytes);
+      respond(connId, wire.status, wire.headerPairs, wire.bodyBytes);
     } catch (err) {
-      respond(connId, 500, { "content-type": "text/plain; charset=utf-8" }, new TextEncoder().encode("Internal Server Error"));
+      respond(connId, 500, [["content-type", "text/plain; charset=utf-8"]], new TextEncoder().encode("Internal Server Error"));
     }
   };
   try {
@@ -7624,16 +7769,26 @@ export function serve(optsOrHandler, maybeHandler) {
         if (!(st >= 100 && st <= 599)) st = 500;
         let hasCt = false;
         const clean = Object.create(null);
-        for (const k of Object.keys(wire.headers || {})) {
-          const lk = String(k).toLowerCase();
+        const pairsOut = [];
+        const sourcePairs = Array.isArray(wire.headerPairs) ? wire.headerPairs : [];
+        for (let i = 0; i < sourcePairs.length; i++) {
+          const k = String(sourcePairs[i][0]);
+          const lk = k.toLowerCase();
+          const v = String(sourcePairs[i][1]);
           if (lk === "content-type") hasCt = true;
-          if (lk !== "content-length" && lk !== "connection" && lk !== "transfer-encoding") clean[k] = String(wire.headers[k]);
+          if (lk === "content-length" || lk === "connection" || lk === "transfer-encoding") continue;
+          pairsOut.push([k, v]);
+          if (clean[k] === undefined) clean[k] = v;
+          else clean[k] = clean[k] + ", " + v;
         }
-        if (!hasCt && st !== 204 && st !== 304) clean["content-type"] = "text/plain; charset=utf-8";
+        if (!hasCt && st !== 204 && st !== 304) {
+          clean["content-type"] = "text/plain; charset=utf-8";
+          pairsOut.push(["content-type", "text/plain; charset=utf-8"]);
+        }
         const outBody = wire.bodyBytes instanceof Uint8Array ? wire.bodyBytes : new Uint8Array(0);
-        return { status: st, headers: clean, bodyBytes: outBody };
+        return { status: st, headers: clean, headerPairs: pairsOut, bodyBytes: outBody };
       } catch (err) {
-        return { status: 500, headers: { "content-type": "text/plain; charset=utf-8" }, bodyBytes: new TextEncoder().encode("Internal Server Error") };
+        return { status: 500, headers: { "content-type": "text/plain; charset=utf-8" }, headerPairs: [["content-type", "text/plain; charset=utf-8"]], bodyBytes: new TextEncoder().encode("Internal Server Error") };
       }
     };
     const _inprocEntry = { dispatch: _dispatch };
@@ -7720,7 +7875,7 @@ export function serve(optsOrHandler, maybeHandler) {
   return server;
 }
 
-export default { fetch, Headers, Request, Response, serve, text, json, html, response, redirect, noContent, setCookie, formatSetCookie, HttpError, HttpRequest, HttpResponse, ServeMux, QueryParams, createRouter, compose, recover, requestId, logger, securityHeaders, cors, httpError, badRequest, unauthorized, forbidden, notFound, conflict, methodNotAllowed };
+export default { fetch, Headers, Request, Response, serve, text, json, html, response, redirect, noContent, setCookie, formatSetCookie, parseCookies, HttpError, HttpRequest, HttpResponse, ServeMux, QueryParams, createRouter, compose, recover, requestId, logger, securityHeaders, cors, httpError, badRequest, unauthorized, forbidden, notFound, conflict, methodNotAllowed };
 """
 
 pub const MOD_FFI_JS: str = """

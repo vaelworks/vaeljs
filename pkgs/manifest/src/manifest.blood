@@ -435,19 +435,36 @@ pub fn Manifest.parse(src: str, strict_json: bool) -> Manifest fails { Error } {
                 let v = f.value.as_str() catch {
                     std.json.Bad { .. } => fail Error.InvalidManifest { detail: "'entry' must be a string" },
                 }
+                validate_member_target(v)?
                 m.entry = .Some(v)
             }
             "workspaces" => {
                 let fc = f.value
-                m.workspaces = parse_string_vec(fc, "workspaces")?
+                let ws = parse_string_vec(fc, "workspaces")?
+                for pattern in ws.clone() {
+                    // Clone iteration: validate each pattern before storing.
+                    validate_workspace_pattern(pattern)?
+                }
+                m.workspaces = ws
             }
             "workspace" => {
                 let fc = f.value
-                m.workspaces = parse_workspaces_value(fc, "workspace")?
+                let ws = parse_workspaces_value(fc, "workspace")?
+                for pattern in ws.clone() {
+                    validate_workspace_pattern(pattern)?
+                }
+                m.workspaces = ws
             }
             "exports" => {
                 let fc = f.value
-                m.exports = parse_exports_value(fc)?
+                let exps = parse_exports_value(fc)?
+                let ekeys = exps.keys_view()
+                for ek in ekeys {
+                    if exps.lookup(ek) is .Some(tv) {
+                        validate_member_target(tv)?
+                    }
+                }
+                m.exports = exps
             }
             "db" => {
                 let fc = f.value
@@ -508,6 +525,144 @@ priv fn clean_rel_path(p: str) -> str {
         return suffix_from(s, 1u64)
     }
     s
+}
+
+/// True when `p` contains a backslash or NUL byte (path spellings that must
+/// never appear in workspace patterns or member targets).
+priv fn path_has_forbidden_chars(p: str) -> bool {
+    for i in 0..p.len() {
+        let b = p.byte(i)
+        if b == '\\' || b == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+/// True when `p` looks absolute (`/…` or a Windows drive `C:…` path).
+priv fn path_is_absolute_like(p: str) -> bool {
+    if p.starts_with("/") {
+        return true
+    }
+    if p.len() >= 2u64 && p.byte(1u64) == ':' {
+        let b0 = p.byte(0u64)
+        return (b0 >= 'A' && b0 <= 'Z') || (b0 >= 'a' && b0 <= 'z')
+    }
+    false
+}
+
+/// Validates a workspace pattern: non-empty, relative, no backslash/NUL,
+/// no `..` or empty segments, and `*` only as the final segment.
+priv fn validate_workspace_pattern(pattern: str) -> () fails { Error } {
+    if pattern.is_empty() {
+        fail Error.InvalidManifest { detail: "workspace pattern must not be empty" }
+    }
+    if path_has_forbidden_chars(pattern) {
+        fail Error.InvalidManifest { detail: "workspace pattern must not contain backslash or NUL" }
+    }
+    if path_is_absolute_like(pattern) {
+        fail Error.InvalidManifest { detail: "workspace pattern must be relative" }
+    }
+    let segments = pattern.split("/")
+    let count = segments.len()
+    for i in 0..count {
+        let seg = segments[i].clone()
+        if seg == ".." {
+            fail Error.InvalidManifest { detail: "workspace pattern must not contain '..'" }
+        }
+        if seg.is_empty() {
+            fail Error.InvalidManifest { detail: "workspace pattern must not contain empty segments" }
+        }
+        if seg == "*" && i + 1u64 != count {
+            fail Error.InvalidManifest { detail: "workspace pattern may use '*' only as the final segment" }
+        }
+    }
+    ()
+}
+
+/// Validates a member-relative `exports`/`entry` target: non-empty,
+/// relative, no backslash/NUL, and never escaping its own directory.
+priv fn validate_member_target(target: str) -> () fails { Error } {
+    if target.is_empty() {
+        fail Error.InvalidManifest { detail: "member exports/entry target must not be empty" }
+    }
+    if path_has_forbidden_chars(target) {
+        fail Error.InvalidManifest { detail: "member exports/entry target must not contain backslash or NUL" }
+    }
+    if path_is_absolute_like(target) {
+        fail Error.InvalidManifest { detail: "member exports/entry target must be relative" }
+    }
+    let depth: i64 = 0
+    let segments = target.split("/")
+    for seg in segments {
+        if seg == ".." {
+            depth = depth - 1i64
+            if depth < 0i64 {
+                fail Error.InvalidManifest { detail: "member exports/entry target must not escape its directory with '..'" }
+            }
+        } else if !seg.is_empty() && seg != "." {
+            depth = depth + 1i64
+        }
+    }
+    ()
+}
+
+/// True when normalized `path` sits beneath normalized `dir` (or equals it
+/// when `allow_equal`). A `"."` dir contains every non-escaping relative
+/// path, and `"/"` contains every absolute path.
+priv fn dir_contains(dir: str, path: str, allow_equal: bool) -> bool {
+    let d = std.path.normalize(if dir.is_empty() { "." } else { dir.clone() })
+    let p = std.path.normalize(if path.is_empty() { "." } else { path.clone() })
+    if d == "." {
+        if allow_equal && p == "." {
+            return true
+        }
+        return p != ".." && !p.starts_with("../") && !p.starts_with("/")
+    }
+    if allow_equal && p == d {
+        return true
+    }
+    if d == "/" {
+        return p.starts_with("/")
+    }
+    p.starts_with("$d/")
+}
+
+/// Resolves `path` against the working directory, following symlinks, when
+/// the filesystem permits; falls back to the normalized path otherwise.
+priv fn canonicalize_dir(path: str) -> str needs { std.sys.Fs } {
+    let raw = if path.is_empty() { "." } else { path.clone() }
+    let norm = std.path.normalize(raw)
+    let candidate = if norm.is_empty() { "." } else { norm }
+    std.path.resolve(candidate) catch {
+        std.sys.IoError { .. } => candidate,
+    }
+}
+
+/// Paths involved in a member-target containment check: the workspace
+/// root (lexical and canonical forms), the member directory (canonical
+/// form), the member's root-relative directory, and the target.
+priv struct MemberTargetCheck {
+    root_dir: str,
+    canon_root: str,
+    canon_member: str,
+    rel: str,
+    target: str,
+}
+
+/// Checks a member export target stays contained under the workspace root,
+/// both lexically (member dir + target) and canonically (symlink-resolved
+/// member dir + target beneath the symlink-resolved root).
+priv fn check_member_target_contained(check: MemberTargetCheck) -> () fails { Error } {
+    let joined = std.path.normalize(std.path.join(check.root_dir, workspace_target_path(check.rel, check.target)))
+    if !dir_contains(check.root_dir, joined, false) {
+        fail Error.InvalidManifest { detail: "workspace member target escapes the workspace root" }
+    }
+    let canon_joined = std.path.normalize(std.path.join(check.canon_member, check.target))
+    if !dir_contains(check.canon_root, canon_joined, false) {
+        fail Error.InvalidManifest { detail: "workspace member target escapes the workspace root through a symlink" }
+    }
+    ()
 }
 
 /// Joins a workspace-member relative directory and a member-relative target
@@ -603,48 +758,63 @@ priv fn parse_manifest_file_no_expand(path: str) -> Manifest needs { std.sys.Fs 
 /// Expands `m.workspaces` patterns relative to `root_dir`, registering each
 /// member's `exports` (or `entry`) in `m.workspace_exports` as
 /// `"<member name>[/<subpath>]" -> "./<member dir>/<target>"`.
-priv fn expand_workspace_exports(mut m: Manifest, root_dir: str) needs { std.sys.Fs } {
+/// Member directories and export targets must stay contained under
+/// `root_dir` (lexically and after symlink resolution); malformed member
+/// manifests propagate their parse error instead of being skipped.
+priv fn expand_workspace_exports(mut m: Manifest, root_dir: str) needs { std.sys.Fs } fails { Error } {
     if m.workspaces.is_empty() {
         return
     }
+    let canon_root = canonicalize_dir(root_dir)
     let patterns = m.workspaces.clone()
     for pattern in patterns {
+        validate_workspace_pattern(pattern)?
         let rels = workspace_member_rels(root_dir, pattern)
         for rel in rels {
             let member_dir = std.path.normalize(std.path.join(root_dir, rel))
+            if !dir_contains(root_dir, member_dir, true) {
+                fail Error.InvalidManifest { detail: "workspace member directory escapes the workspace root" }
+            }
             let .Some(member_path) = manifest_file_in(member_dir) else {
                 continue
             }
-            if (try parse_manifest_file_no_expand(member_path)) is .Ok(member) {
-                let .Some(member_name) = member.name.clone() else {
-                    continue
+            let member = parse_manifest_file_no_expand(member_path)?
+            let canon_member = canonicalize_dir(member_dir)
+            if !dir_contains(canon_root, canon_member, true) {
+                fail Error.InvalidManifest { detail: "workspace member directory escapes the workspace root through a symlink" }
+            }
+            let .Some(member_name) = member.name.clone() else {
+                continue
+            }
+            let has_exports = false
+            let ekeys = member.exports.keys_view()
+            for ekey in ekeys {
+                has_exports = true
+                let sub = ekey.clone()
+                let target = member.exports.lookup(sub) ?? ""
+                validate_member_target(target)?
+                check_member_target_contained(MemberTargetCheck { root_dir: root_dir.clone(), canon_root: canon_root.clone(), canon_member: canon_member.clone(), rel: rel.clone(), target: target.clone() })?
+                let spec_key = if sub == "." {
+                    member_name.clone()
+                } else if sub.starts_with("./") {
+                    let clean_sub = clean_rel_path(sub)
+                    if clean_sub.is_empty() { member_name.clone() } else { "$member_name/$clean_sub" }
+                } else {
+                    let clean_sub = clean_rel_path(sub)
+                    if clean_sub.is_empty() { member_name.clone() } else { "$member_name/$clean_sub" }
                 }
-                let has_exports = false
-                let ekeys = member.exports.keys_view()
-                for ekey in ekeys {
-                    has_exports = true
-                    let sub = ekey.clone()
-                    let target = member.exports.lookup(sub.clone()) ?? ""
-                    let spec_key = if sub == "." {
-                        member_name.clone()
-                    } else if sub.starts_with("./") {
-                        let clean_sub = clean_rel_path(sub)
-                        if clean_sub.is_empty() { member_name.clone() } else { "$member_name/$clean_sub" }
-                    } else {
-                        let clean_sub = clean_rel_path(sub)
-                        if clean_sub.is_empty() { member_name.clone() } else { "$member_name/$clean_sub" }
-                    }
-                    let value = workspace_target_path(rel, target)
-                    if m.workspace_exports.lookup(spec_key.clone()) is .None {
-                        m.workspace_exports.insert(move spec_key, value)
-                    }
+                let value = workspace_target_path(rel, target)
+                if m.workspace_exports.lookup(spec_key.clone()) is .None {
+                    m.workspace_exports.insert(move spec_key, value)
                 }
-                if !has_exports {
-                    if member.entry is .Some(entry_val) {
-                        let value = workspace_target_path(rel, entry_val)
-                        if m.workspace_exports.lookup(member_name.clone()) is .None {
-                            m.workspace_exports.insert(move member_name, value)
-                        }
+            }
+            if !has_exports {
+                if member.entry is .Some(entry_val) {
+                    validate_member_target(entry_val)?
+                    check_member_target_contained(MemberTargetCheck { root_dir: root_dir.clone(), canon_root: canon_root.clone(), canon_member: canon_member.clone(), rel: rel.clone(), target: entry_val.clone() })?
+                    let value = workspace_target_path(rel, entry_val)
+                    if m.workspace_exports.lookup(member_name.clone()) is .None {
+                        m.workspace_exports.insert(move member_name, value)
                     }
                 }
             }
@@ -673,11 +843,11 @@ priv fn rebase_path(from_dir: str, to_dir: str, p: str) -> str {
 /// patterns match this member) and inherits its `imports`, `tasks`, `db`,
 /// and workspace export mappings. Member entries take precedence; inherited
 /// paths are rebased so they resolve relative to the member directory.
-priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.sys.Fs } {
+priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.sys.Fs } fails { Error } {
     let member_dir_raw = std.path.parent(manifest_path) catch {
         NotFound { .. } => return,
     }
-    let member_dir = if member_dir_raw.is_empty() { "." } else { std.path.normalize(member_dir_raw) }
+    let member_dir = canonicalize_dir(member_dir_raw)
     let cur = member_dir.clone()
     loop (steps: u64 = 0) {
         if steps > 64u64 {
@@ -691,9 +861,8 @@ priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.
         }
         let anc = if anc_raw.is_empty() { "." } else { std.path.normalize(anc_raw) }
         if manifest_file_in(anc) is .Some(root_path) {
-            if (try parse_manifest_file_no_expand(root_path)) is .Ok(root_parsed) {
-                let root = root_parsed
-                if !root.workspaces.is_empty() {
+            let root = parse_manifest_file_no_expand(root_path)?
+            if !root.workspaces.is_empty() {
                     let rel_member = std.path.relative(anc, member_dir)
                     let matched = false
                     let pats = root.workspaces.clone()
@@ -703,7 +872,7 @@ priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.
                         }
                     }
                     if matched {
-                        expand_workspace_exports(mut root, anc)
+                        expand_workspace_exports(mut root, anc)?
                         let ikeys = root.imports.keys_view()
                         for ik in ikeys {
                             let k = ik.clone()
@@ -749,7 +918,6 @@ priv fn inherit_workspace_root(mut m: Manifest, manifest_path: str) needs { std.
                         return
                     }
                 }
-            }
         }
         cur = anc
         if cur == "." {
@@ -766,15 +934,18 @@ pub fn Manifest.from_path(path: str) -> Manifest needs { std.sys.Fs } fails { Er
     let root_dir_raw = std.path.parent(path) catch {
         NotFound { .. } => ".",
     }
-    let root_dir = if root_dir_raw.is_empty() { "." } else { root_dir_raw }
-    expand_workspace_exports(mut m, root_dir)
-    inherit_workspace_root(mut m, path)
+    let root_dir = canonicalize_dir(root_dir_raw)
+    expand_workspace_exports(mut m, root_dir)?
+    inherit_workspace_root(mut m, path)?
     m
 }
 
 /// Walks upward from `start_dir` looking for a VaelJS manifest file.
+/// `start_dir` is first resolved to an absolute path (against the working
+/// directory, following symlinks) so relative starts such as `"."` inside
+/// a workspace member still ascend to the enclosing workspace root.
 pub fn discover_manifest(start_dir: str) -> Option<str> needs { std.sys.Fs } {
-    let cur = std.path.normalize(start_dir)
+    let cur = canonicalize_dir(start_dir)
     loop (steps: u64 = 0) {
         if steps > 64 {
             return .None
@@ -788,10 +959,14 @@ pub fn discover_manifest(start_dir: str) -> Option<str> needs { std.sys.Fs } {
                 return .Some(candidate)
             }
         }
-        let next = std.path.parent(cur) catch {
+        let next_raw = std.path.parent(cur) catch {
             NotFound { .. } => return .None,
         }
-        if next == cur || next.is_empty() {
+        if next_raw == cur {
+            return .None
+        }
+        let next = if next_raw.is_empty() { "." } else { std.path.normalize(next_raw) }
+        if next == cur {
             return .None
         }
         cur = next
