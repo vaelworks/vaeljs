@@ -3,7 +3,7 @@ namespace vaeljs.vjs
 
 test "vjs CLI handles --help, --version, eval, eval -m, and missing-arg exit codes" {
     provide { std.sys.Host } {
-        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+        provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
             assert(run_cli(neotales.args.Args.from_vec([])) == 0u8)
             assert(run_cli(neotales.args.Args.from_vec(["--help"])) == 0u8)
             assert(run_cli(neotales.args.Args.from_vec(["--version"])) == 0u8)
@@ -18,7 +18,7 @@ test "vjs CLI handles --help, --version, eval, eval -m, and missing-arg exit cod
 test "vjs CLI handles run, check, info, types --out, test, and --deny-all via MemFs" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/cli")?
                 std.sys.write_text("/cli/ok.ts", "import { join } from 'vael:path';\nexport const p: string = join('a', 'b');\n")?
                 std.sys.write_text("/cli/bad.ts", "enum Bad { A }\n")?
@@ -40,7 +40,7 @@ test "vjs CLI handles run, check, info, types --out, test, and --deny-all via Me
 test "vjs CLI add creates vael.jsonc when missing and supports --init" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 assert(run_cli(neotales.args.Args.from_vec(["add"])) == 2u8)
                 assert(run_cli(neotales.args.Args.from_vec(["add", "--init"])) == 2u8)
                 assert(run_cli(neotales.args.Args.from_vec(["add", "only_key"])) == 2u8)
@@ -62,7 +62,7 @@ test "vjs CLI add creates vael.jsonc when missing and supports --init" {
 test "vjs CLI add and remove preserve JSONC comments and reject http:// targets" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 let initial = """
 {
   // header comment
@@ -100,7 +100,7 @@ test "vjs CLI add and remove preserve JSONC comments and reject http:// targets"
 test "vjs CLI add --path canonicalizes gh: and git: targets and rejects --path on file:/npm: targets" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 // `gh:` canonicalizes to `github:` even without `--path`.
                 assert(run_cli(neotales.args.Args.from_vec(["add", "hello", "gh:octo/hello@main"])) == 0u8)
                 let after_gh = std.sys.Fs.read_text("vael.jsonc")?
@@ -146,7 +146,7 @@ test "vjs CLI add --path canonicalizes gh: and git: targets and rejects --path o
 test "vjs CLI db handles parse, redact, migration, errors, and missing args" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 assert(run_cli(neotales.args.Args.from_vec(["db"])) == 2u8)
                 assert(run_cli(neotales.args.Args.from_vec(["db", "parse"])) == 2u8)
                 assert(run_cli(neotales.args.Args.from_vec(["db", "redact"])) == 2u8)
@@ -209,7 +209,7 @@ test "vjs USAGE documents all 14 commands and summary helpers parse JSON counts"
 test "vjs install materializes node_modules from CAS via MemFs (space, =, and default forms)" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/cas/left-pad@1.3.0/lib")?
                 std.sys.Fs.make_dir_all("/proj")?
                 std.sys.Fs.make_dir_all("/proj2")?
@@ -238,7 +238,7 @@ test "vjs install materializes node_modules from CAS via MemFs (space, =, and de
 test "vjs install reports missing or invalid lockfile, missing CAS package, and usage errors" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/cas")?
                 std.sys.Fs.make_dir_all("/proj")?
 
@@ -269,7 +269,7 @@ test "vjs install reports missing or invalid lockfile, missing CAS package, and 
 test "vjs test runs .js, .mjs, .ts, .mts, and .vts files, reports failures, and honours --filter" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/t")?
                 let passing = "import { test } from 'vael:test';\nimport { strictEquals } from 'vael:assert';\ntest('alpha passes', () => strictEquals(2 + 2, 4));\n"
                 std.sys.write_text("/t/pass.js", passing)?
@@ -334,7 +334,7 @@ test "vjs CLI propagates process.exit codes and auto-detects ESM in -e" {
     assert(!looks_like_esm("const f = async () => await Promise.resolve(1);"))
 
     provide { std.sys.Host } {
-        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+        provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
             assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from 'node:process'; process.exit(7);"])) == 7u8)
             assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from 'node:process'; process.exit(0);"])) == 0u8)
             assert(run_cli(neotales.args.Args.from_vec(["-e", "import process from \"node:process\"; process.exitCode = 3;"])) == 3u8)
@@ -348,7 +348,7 @@ test "vjs CLI propagates process.exit codes and auto-detects ESM in -e" {
 
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/cli_e")?
                 std.sys.write_text("/cli_e/script.js", "export const ok = 1;\n")?
                 // Trailing `-e` after a script path must NOT flip `is_eval = true`
@@ -363,7 +363,7 @@ test "vjs CLI propagates process.exit codes and auto-detects ESM in -e" {
 test "vjs CLI --local-cjs-root validation, --allow-native, and -- separator" {
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/cjsroot")?
                 std.sys.Fs.make_dir_all("/cjsroot2")?
                 std.sys.write_text("/cjsroot_file", "not a dir")?
@@ -403,7 +403,7 @@ test "vjs CLI --local-cjs-root validation, --allow-native, and -- separator" {
 
 test "vjs CLI --local-cjs-root is passed through to RuntimeOptions for op 46" {
     provide { std.sys.Host } {
-        provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+        provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
             let base = "/tmp/vael_v46_vjs_local_cjs_root_cli_${std.sys.Clock.now()}_${vaeljs.std.uuid_v4()?}"
             let root_dir = "$base/root"
             defer { let _ = try std.sys.Fs.remove_tree(base) }
@@ -445,7 +445,7 @@ test "vjs CLI '-' stdin target, trailing script-arg forwarding, and argv injecti
 
     provide { std.sys.Host } {
         provide { std.sys.MemFs } {
-            provide { vaeljs.v8.Native, vaeljs.core.HostOps } {
+            provide { tls.awslc.Sys, vaeljs.v8.Native, vaeljs.core.HostOps } {
                 std.sys.Fs.make_dir_all("/cli_argv")?
                 std.sys.write_text("/cli_argv/argv.js", "import process from 'node:process';\nif (process.argv[0] !== 'vjs') throw new Error('argv0:' + process.argv[0]);\nif (process.argv[1] !== '/cli_argv/argv.js') throw new Error('argv1:' + process.argv[1]);\nif (process.argv.slice(2).join(',') !== 'foo,bar') throw new Error('argv:' + process.argv.join('|'));\n")?
                 assert(run_cli(neotales.args.Args.from_vec(["/cli_argv/argv.js", "--", "foo", "bar"])) == 0u8)

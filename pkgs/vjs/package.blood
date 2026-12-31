@@ -14,9 +14,10 @@ Package {
         Dep { name: "vaeljs.lsp", caps: [.Fs] }
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.npm", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
-        Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/args" } }
-        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.5", path: "lib/exec" }, caps: [.Process] }
+        Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/args" } }
+        Dep { name: "neotales.exec", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/exec" }, caps: [.Process] }
         Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls.awslc", source: .Blood, allow_ffi: true, caps: [.Fs, .Random] }
     ]
     test_deps: [
         Dep { name: "vaeljs.std", caps: [.Clock, .Random] }

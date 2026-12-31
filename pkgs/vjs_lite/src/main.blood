@@ -829,7 +829,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                     ext_count += 1
                     if !(has_entry && cas_exists) {
                         let locked: vaeljs.npm.LockedExternal = try {
-                            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                            provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                                 vaeljs.npm.install_github_source(cas_dir, canon, expected_sri)?
                             }
                         } catch {
@@ -885,7 +885,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
                     ext_count += 1
                     if !(has_entry && cas_exists) {
                         let locked: vaeljs.npm.LockedExternal = try {
-                            provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                            provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                                 vaeljs.npm.install_https_source(cas_dir, target, expected_sri)?
                             }
                         } catch {

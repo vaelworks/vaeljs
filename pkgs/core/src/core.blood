@@ -2575,7 +2575,7 @@ priv fn copy_tree_recursive(src: str, dest: str, depth: u32) -> bool needs { std
 /// `<project>/node_modules`, caching packuments and tarballs under the user
 /// cache directory and BFS-installing transitive dependencies (hoisted to the
 /// root `node_modules`, or nested under the dependent on version conflict).
-pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry_file: str, manifest_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots } fails { Error } {
+pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry_file: str, manifest_dir: str) needs { std.sys.Fs, std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Random, std.sys.Dns, std.sys.Poll, std.sys.TlsRoots, tls.awslc.Sys } fails { Error } {
     vaeljs.worker.check_op_permission(perms, "read", entry_file) catch {
         vaeljs.worker.PermissionDenied { domain, target, .. } => {
             fail Error.Permission { domain, target }
@@ -2728,7 +2728,7 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
                     fail Error.Permission { domain, target }
                 }
             }
-            let fetched = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            let fetched = provide { tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                 let req0 = http.ClientRequest.get(packument_url).with_max_response_bytes(32 * 1024 * 1024)
                 let req1 = req0.with_header("Accept", "application/vnd.npm.install-v1+json") catch {
                     e => fail Error.Engine { detail: std.text.show(e) },
@@ -2787,7 +2787,7 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
                     fail Error.Permission { domain, target }
                 }
             }
-            let tgz_bytes: Vec<u8> = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            let tgz_bytes: Vec<u8> = provide { tls.awslc.Live, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                 let req2 = http.ClientRequest.get(pv_tarball).with_max_response_bytes(64 * 1024 * 1024)
                 let resp2 = http.Client.execute(req2) catch {
                     e => fail Error.Engine { detail: std.text.show(e) },

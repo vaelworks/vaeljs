@@ -1542,7 +1542,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     if check_perm(perms, "net", host_port) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let method = a2.as_str()?
                     let body = a3.as_str()?
-                    let resp = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+                    let resp = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                         vaeljs.remote.fetch_https(url, method, body) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }

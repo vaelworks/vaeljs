@@ -2719,7 +2719,7 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
             if path_has_symlink_component(meta_path) {
                 fail Error.Io { path: meta_path.clone(), detail: "symlink not permitted in npm metadata cache path" }
             }
-            let fetched = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            let fetched = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                 let req0 = http.ClientRequest.get(packument_url).with_max_response_bytes(32 * 1024 * 1024)
                 let req1 = req0.with_header("Accept", "application/vnd.npm.install-v1+json") catch {
                     e => fail Error.Engine { detail: std.text.show(e) },
@@ -2765,7 +2765,7 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
             if path_has_symlink_component(cas_pkg_dir) {
                 fail Error.Io { path: cas_pkg_dir.clone(), detail: "symlink not permitted in npm cache path" }
             }
-            let tgz_bytes: Vec<u8> = provide { http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
+            let tgz_bytes: Vec<u8> = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(http.ClientFetchConfig.default()) } {
                 let req2 = http.ClientRequest.get(pv_tarball).with_max_response_bytes(64 * 1024 * 1024)
                 let resp2 = http.Client.execute(req2) catch {
                     e => fail Error.Engine { detail: std.text.show(e) },
