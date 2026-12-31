@@ -1675,7 +1675,7 @@ export class ClientRequest extends OutgoingMessage {
       if (Array.isArray(result.headerPairs) && result.headerPairs.length > 0) {
         for (let pi2 = 0; pi2 < result.headerPairs.length; pi2++) {
           const pair = result.headerPairs[pi2];
-          if (pair && pair.length >= 2) srcPairs.push([String(pair[0]), String(pair[1])]);
+          if (pair && pair.length >= 2) srcPairs.push([pair[0], pair[1]]);
         }
       } else {
         const hkeys = _objKeys(srcHeaders);
@@ -1683,9 +1683,9 @@ export class ClientRequest extends OutgoingMessage {
           const rawName2 = hkeys[hi];
           const rawVal2 = srcHeaders[rawName2];
           if (Array.isArray(rawVal2)) {
-            for (let vi2 = 0; vi2 < rawVal2.length; vi2++) srcPairs.push([rawName2, String(rawVal2[vi2])]);
+            for (let vi2 = 0; vi2 < rawVal2.length; vi2++) srcPairs.push([rawName2, rawVal2[vi2]]);
           } else {
-            srcPairs.push([rawName2, String(rawVal2)]);
+            srcPairs.push([rawName2, rawVal2]);
           }
         }
       }
@@ -1694,7 +1694,7 @@ export class ClientRequest extends OutgoingMessage {
       for (let _hi = 0; _hi < srcPairs.length; _hi++) {
         try {
           validateHeaderName(srcPairs[_hi][0]);
-          validateHeaderValue(srcPairs[_hi][0], srcPairs[_hi][1]);
+          srcPairs[_hi][1] = validateHeaderValue(srcPairs[_hi][0], srcPairs[_hi][1]);
         } catch {
           failInproc(_makeErr("aborted", "HPE_INVALID_HEADER_TOKEN"));
           return;
