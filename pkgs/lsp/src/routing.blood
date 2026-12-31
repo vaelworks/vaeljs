@@ -1,0 +1,776 @@
+/// Per-document routing between the built-in VaelJS LSP and an optional
+/// external fallback language server (`vtsls`, `typescript-language-server`, …).
+namespace vaeljs.lsp
+
+/// Which language server owns a document: the built-in VaelJS server
+/// (`Vael`) or a lazily spawned external fallback server (`Fallback`).
+@derive(Copy, Eq, Show)
+pub enum RouteTarget {
+    Vael,
+    Fallback,
+}
+
+/// Routing configuration for `LspProxySession` and `run_stdio_lsp`.
+///
+/// `enable_paths` / `disable_paths` entries are path prefixes, relative to
+/// `workspace_root` or absolute, matched on a path-separator boundary (the
+/// entry `src/vael` matches `src/vael/app.ts` but not `src/vael-legacy/app.ts`).
+/// The entry `"."` matches every file under `workspace_root` (or every path
+/// when no root is known). Sources merge with precedence: CLI flags >
+/// `initializationOptions` / `workspace/didChangeConfiguration` > the `lsp`
+/// section of the workspace manifest.
+///
+/// Security boundary: `fallback_cmd` / `auto_fallback_ts` are only ever taken
+/// from CLI flags or editor `initializationOptions` /
+/// `workspace/didChangeConfiguration`. A workspace `vael.jsonc` /
+/// `vaeljs.jsonc` file may configure only `enable_paths` / `disable_paths`;
+/// its `fallback` keys are ignored so a cloned repository cannot make the
+/// editor spawn an arbitrary executable.
+@derive(Eq, Show)
+pub struct LspRoutingConfig {
+    pub workspace_root: Option<str>,
+    pub enable_paths: Vec<str>,
+    pub disable_paths: Vec<str>,
+    pub fallback_cmd: Vec<str>,
+    pub auto_fallback_ts: bool,
+}
+
+/// Creates an empty routing configuration: no workspace root, no explicit
+/// path lists, no fallback command, and no auto-detection.
+pub fn LspRoutingConfig.new() -> LspRoutingConfig {
+    LspRoutingConfig {
+        workspace_root: .None,
+        enable_paths: Vec.new<str>(),
+        disable_paths: Vec.new<str>(),
+        fallback_cmd: Vec.new<str>(),
+        auto_fallback_ts: false,
+    }
+}
+
+/// Splits a command string on ASCII spaces, dropping empty parts, so a
+/// single `"vtsls --stdio"` value behaves like `["vtsls", "--stdio"]`.
+pub fn split_spaces(s: str) -> Vec<str> {
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let n = s.len()
+    for i in 0..n {
+        if s.byte(i) == ' ' || s.byte(i) == '\t' {
+            if i > start {
+                parts.push(slice_str(s, start, i))
+            }
+            start = i + 1
+        }
+    }
+    if n > start {
+        parts.push(slice_str(s, start, n))
+    }
+    parts
+}
+
+priv fn hex_digit_value(b: u8) -> Option<u32> {
+    if b >= '0' && b <= '9' {
+        .Some((b - '0').to_u32())
+    } else if b >= 'a' && b <= 'f' {
+        .Some((b - 'a' + 10u8).to_u32())
+    } else if b >= 'A' && b <= 'F' {
+        .Some((b - 'A' + 10u8).to_u32())
+    } else {
+        .None
+    }
+}
+
+priv fn percent_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let b = s.byte(i)
+        if b == '%' && i + 2 < n {
+            if hex_digit_value(s.byte(i + 1)) is .Some(hi) {
+                if hex_digit_value(s.byte(i + 2)) is .Some(lo) {
+                    out.push_byte(((hi << 4u32) | lo).to_u8())
+                    i += 3
+                    continue
+                }
+            }
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn replace_backslashes(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Normalizes a filesystem path to `/` separators with `.`/`..`/duplicate
+/// separators folded (via `std.path.normalize`); an empty result becomes `""`.
+pub fn normalize_route_path(p: str) -> str {
+    let slashed = replace_backslashes(p)
+    let normed = std.path.normalize(slashed)
+    if normed == "." {
+        ""
+    } else {
+        normed
+    }
+}
+
+priv fn strip_windows_drive_prefix(p: str) -> str {
+    if p.len() >= 3 && p.byte(0) == '/' && p.byte(2) == ':' {
+        let drive = p.byte(1)
+        if (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z') {
+            return slice_str(p, 1, p.len())
+        }
+    }
+    p.clone()
+}
+
+priv fn uri_has_nul_escape(uri: str) -> bool {
+    let i: u64 = 0
+    while i < uri.len() {
+        let b = uri.byte(i)
+        if b == 0u8 {
+            return true
+        }
+        if b == '%' && i + 2 < uri.len() && uri.byte(i + 1) == '0' && uri.byte(i + 2) == '0' {
+            return true
+        }
+        i += 1
+    }
+    false
+}
+
+priv fn strip_uri_query_fragment(s: str) -> str {
+    let cut: u64 = s.len()
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b == '?' || b == '#' {
+            cut = i
+            break
+        }
+    }
+    slice_str(s, 0, cut)
+}
+
+/// Converts a `file://` URI to a normalized filesystem path, percent-decoding
+/// escapes and folding a Windows `/C:/…` prefix to `C:/…`. Any `?…` query or
+/// `#…` fragment is stripped on `file:` URIs. URIs containing an encoded or
+/// literal NUL (`%00`) are rejected as `""` so a poisoned path can never route
+/// documents. Non-`file:` URIs are returned with separators normalized.
+pub fn uri_to_path(uri: str) -> str {
+    if uri_has_nul_escape(uri) {
+        return ""
+    }
+    let rest = uri.clone()
+    if rest.starts_with("file://") {
+        rest = slice_str(rest, 7, rest.len())
+        if !rest.starts_with("/") {
+            let slash_at: i64 = -1
+            for i in 0..rest.len() {
+                if rest.byte(i) == '/' {
+                    slash_at = i.to_i64()
+                    break
+                }
+            }
+            if slash_at >= 0 {
+                rest = slice_str(rest, (slash_at).to_u64(), rest.len())
+            } else {
+                rest = "/$rest"
+            }
+        }
+        rest = strip_windows_drive_prefix(percent_decode(strip_uri_query_fragment(rest)))
+    } else if rest.starts_with("file:") {
+        rest = strip_windows_drive_prefix(percent_decode(strip_uri_query_fragment(slice_str(rest, 5, rest.len()))))
+    }
+    normalize_route_path(rest)
+}
+
+priv fn lower_ascii(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32u8)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn path_basename(p: str) -> str {
+    let last: i64 = -1
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            last = i.to_i64()
+        }
+    }
+    if last < 0 {
+        p.clone()
+    } else {
+        slice_str(p, (last + 1).to_u64(), p.len())
+    }
+}
+
+priv fn path_extension_lower(p: str) -> str {
+    let base = path_basename(p)
+    let dot: i64 = -1
+    for i in 0..base.len() {
+        if base.byte(i) == '.' {
+            dot = i.to_i64()
+        }
+    }
+    if dot <= 0 {
+        ""
+    } else {
+        lower_ascii(slice_str(base, (dot + 1).to_u64(), base.len()))
+    }
+}
+
+priv fn is_abs_route_path(p: str) -> bool {
+    if p.starts_with("/") {
+        return true
+    }
+    if p.len() >= 2 && p.byte(1) == ':' {
+        let drive = p.byte(0)
+        return (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z')
+    }
+    false
+}
+
+priv fn prefix_boundary_matches(path: str, prefix: str) -> bool {
+    if prefix.is_empty() {
+        return false
+    }
+    if path == prefix {
+        return true
+    }
+    if prefix == "/" {
+        return path.starts_with("/")
+    }
+    path.starts_with("$prefix/")
+}
+
+priv fn is_dot_route_entry(entry: str) -> bool {
+    let trimmed = entry.trim()
+    trimmed == "." || trimmed == "./" || trimmed == ".\\" || trimmed == "./."
+}
+
+priv fn route_entry_matches(file_path: str, entry: str, workspace_root: Option<str>) -> bool {
+    if is_dot_route_entry(entry) {
+        let f = normalize_route_path(file_path)
+        if f.is_empty() {
+            return false
+        }
+        let .Some(root_raw) = workspace_root else {
+            return true
+        }
+        let root = normalize_route_path(root_raw)
+        if root.is_empty() {
+            return true
+        }
+        return prefix_boundary_matches(f, root)
+    }
+    let e = normalize_route_path(entry)
+    if e.is_empty() {
+        return false
+    }
+    let f = normalize_route_path(file_path)
+    if prefix_boundary_matches(f, e) {
+        return true
+    }
+    let .Some(root_raw) = workspace_root else {
+        return false
+    }
+    let root = normalize_route_path(root_raw)
+    if root.is_empty() {
+        return false
+    }
+    if !is_abs_route_path(e) {
+        let joined = normalize_route_path(std.path.join(root, e))
+        if prefix_boundary_matches(f, joined) {
+            return true
+        }
+    }
+    if prefix_boundary_matches(f, root) {
+        let rel = slice_str(f, root.len(), f.len())
+        let rel_path = if rel.starts_with("/") { slice_str(rel, 1, rel.len()) } else { rel }
+        if prefix_boundary_matches(normalize_route_path(rel_path), e) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn any_route_entry_matches(file_path: str, entries: Vec<str>, workspace_root: Option<str>) -> bool {
+    for entry in entries.view_of() {
+        if route_entry_matches(file_path, entry, workspace_root) {
+            return true
+        }
+    }
+    false
+}
+
+priv fn parent_dir(p: str) -> str {
+    let last: i64 = -1
+    for i in 0..p.len() {
+        if p.byte(i) == '/' {
+            last = i.to_i64()
+        }
+    }
+    if last < 0 {
+        ""
+    } else if last == 0 {
+        "/"
+    } else {
+        slice_str(p, 0, (last).to_u64())
+    }
+}
+
+/// Manifest filenames in discovery order, matching `vaeljs.manifest`.
+priv fn vael_manifest_names() -> Vec<str> {
+    ["vaeljs.jsonc", "vaeljs.json", "vael.jsonc", "vael.json"]
+}
+
+priv fn dir_has_vael_manifest(dir: str) -> bool needs { std.sys.Fs } {
+    for name in vael_manifest_names().view_of() {
+        let candidate = std.path.join(dir, name)
+        let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if exists {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_vael_manifest_basename(base_lower: str) -> bool {
+    for name in vael_manifest_names().view_of() {
+        if base_lower == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Decides whether `uri` is owned by the built-in VaelJS server or by the
+/// external fallback server under `cfg`.
+///
+/// `.vts`/`.vjs` and the manifest files (`vaeljs.jsonc`, `vaeljs.json`,
+/// `vael.jsonc`, `vael.json`) always route to Vael. For other TS/JS
+/// extensions, `disable_paths` wins, then a non-empty `enable_paths`
+/// allow-list, then an ancestor manifest (walking up to `workspace_root`, or
+/// the filesystem root) or a `vael:` import in `source_opt`. When no fallback
+/// is configured (no `fallback_cmd` and `auto_fallback_ts` is false) any
+/// remaining standalone `.ts`/`.js` file routes to Vael, keeping bare
+/// `vjs lsp` backwards compatible; once a fallback is configured those files
+/// route to Fallback.
+pub fn route_uri(cfg: LspRoutingConfig, uri: str, source_opt: Option<str>) -> RouteTarget needs { std.sys.Fs } {
+    let path = uri_to_path(uri)
+    let base_lower = lower_ascii(path_basename(path))
+    if is_vael_manifest_basename(base_lower) {
+        return .Vael
+    }
+    let ext = path_extension_lower(path)
+    if ext == "vts" || ext == "vjs" {
+        return .Vael
+    }
+    let is_ts_js = ext == "ts" || ext == "tsx" || ext == "mts" || ext == "cts" || ext == "js" || ext == "jsx" || ext == "mjs" || ext == "cjs"
+    if !is_ts_js {
+        return .Fallback
+    }
+    if any_route_entry_matches(path, cfg.disable_paths, cfg.workspace_root) {
+        return .Fallback
+    }
+    if !cfg.enable_paths.is_empty() {
+        if any_route_entry_matches(path, cfg.enable_paths, cfg.workspace_root) {
+            return .Vael
+        }
+        return .Fallback
+    }
+    if source_opt is .Some(src) {
+        if src.contains("vael:") {
+            return .Vael
+        }
+    }
+    let root_norm = match cfg.workspace_root {
+        .Some(r) => normalize_route_path(r),
+        .None => "",
+    }
+    let dir = parent_dir(path)
+    let depth: u64 = 0
+    while !dir.is_empty() && depth < 64 {
+        depth += 1
+        if dir_has_vael_manifest(dir) {
+            return .Vael
+        }
+        if !root_norm.is_empty() && dir == root_norm {
+            break
+        }
+        if dir == "/" {
+            break
+        }
+        let parent = parent_dir(dir)
+        if parent == dir {
+            break
+        }
+        dir = parent
+    }
+    if cfg.fallback_cmd.is_empty() && !cfg.auto_fallback_ts {
+        return .Vael
+    }
+    .Fallback
+}
+
+/// Returns whether `file_path` equals or sits under the routing prefix
+/// `entry` (relative to `workspace_root` or absolute), matching only on a
+/// path-separator boundary: `src/vael` matches `src/vael/app.ts` and
+/// `src/vael` itself, but not `src/vael-legacy/app.ts`.
+pub fn path_matches_route_prefix(file_path: str, entry: str, workspace_root: Option<str>) -> bool {
+    route_entry_matches(file_path, entry, workspace_root)
+}
+
+priv fn scan_string_end(json: str, start: u64) -> Option<u64> {
+    if start >= json.len() || json.byte(start) != '"' {
+        return .None
+    }
+    let i = start + 1
+    while i < json.len() {
+        let b = json.byte(i)
+        if b == '\\' && i + 1 < json.len() {
+            i += 2
+            continue
+        }
+        if b == '"' {
+            return .Some(i + 1)
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn extract_json_object_field_at_opt_depth(json: str, key: str, depth: Option<u32>) -> Option<str> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, depth) else {
+        return .None
+    }
+    if pos >= json.len() || (json.byte(pos) != '{' && json.byte(pos) != '[') {
+        return .None
+    }
+    let i = pos
+    let n = json.len()
+    let nested: u32 = 0u32
+    while i < n {
+        let b = json.byte(i)
+        if b == '"' {
+            match scan_string_end(json, i) {
+                .Some(end) => {
+                    i = end
+                    continue
+                }
+                .None => return .None,
+            }
+        }
+        if b == '{' || b == '[' {
+            nested += 1u32
+        } else if b == '}' || b == ']' {
+            if nested <= 1u32 {
+                return .Some(slice_str(json, pos, i + 1))
+            }
+            nested -= 1u32
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn extract_string_array_field(json: str, key: str) -> Option<Vec<str>> {
+    extract_string_array_field_at_depth(json, key, .Some(1u32))
+}
+
+priv fn extract_string_array_field_at_depth(json: str, key: str, depth: Option<u32>) -> Option<Vec<str>> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, depth) else {
+        return .None
+    }
+    if pos >= json.len() {
+        return .None
+    }
+    if json.byte(pos) == '"' {
+        let .Some(single) = extract_json_str_at(json, pos) else {
+            return .None
+        }
+        let one = Vec.new<str>()
+        if !single.is_empty() {
+            one.push(single)
+        }
+        return .Some(one)
+    }
+    if json.byte(pos) != '[' {
+        return .None
+    }
+    let values = Vec.new<str>()
+    let i = pos + 1
+    while i < json.len() {
+        let p = skip_json_ws(json, i)
+        if p >= json.len() {
+            break
+        }
+        let b = json.byte(p)
+        if b == ']' {
+            break
+        }
+        if b == ',' {
+            i = p + 1
+            continue
+        }
+        if b == '"' {
+            match extract_json_str_at(json, p) {
+                .Some(s) => values.push(s),
+                .None => break,
+            }
+            match scan_string_end(json, p) {
+                .Some(end) => {
+                    i = end
+                    continue
+                }
+                .None => break,
+            }
+        }
+        i = p + 1
+    }
+    .Some(values)
+}
+
+priv fn extract_bool_field(json: str, key: str) -> Option<bool> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, .Some(1u32)) else {
+        return .None
+    }
+    if pos + 4 <= json.len() && slice_str(json, pos, pos + 4) == "true" {
+        return .Some(true)
+    }
+    if pos + 5 <= json.len() && slice_str(json, pos, pos + 5) == "false" {
+        return .Some(false)
+    }
+    .None
+}
+
+priv fn normalized_entries(values: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for v in values.view_of() {
+        if is_dot_route_entry(v) {
+            out.push(".")
+            continue
+        }
+        let n = normalize_route_path(v)
+        if !n.is_empty() {
+            out.push(n)
+        }
+    }
+    out
+}
+
+priv fn apply_lsp_section(cfg: LspRoutingConfig, obj: str, allow_fallback: bool) -> LspRoutingConfig {
+    let out = cfg.clone()
+    match extract_string_array_field(obj, "enablePaths") {
+        .Some(v) => out.enable_paths = normalized_entries(v),
+        .None => match extract_string_array_field(obj, "enable_paths") {
+            .Some(v) => out.enable_paths = normalized_entries(v),
+            .None => {},
+        },
+    }
+    match extract_string_array_field(obj, "disablePaths") {
+        .Some(v) => out.disable_paths = normalized_entries(v),
+        .None => match extract_string_array_field(obj, "disable_paths") {
+            .Some(v) => out.disable_paths = normalized_entries(v),
+            .None => {},
+        },
+    }
+    if allow_fallback {
+        match extract_string_array_field(obj, "fallback") {
+            .Some(v) => out.fallback_cmd = v,
+            .None => match extract_string_array_field(obj, "fallbackCmd") {
+                .Some(v) => out.fallback_cmd = v,
+                .None => {},
+            },
+        }
+        match extract_bool_field(obj, "autoFallbackTs") {
+            .Some(b) => out.auto_fallback_ts = b,
+            .None => {},
+        }
+    }
+    out
+}
+
+/// Applies routing options from an editor-supplied JSON object (an
+/// `initializationOptions` value or a `workspace/didChangeConfiguration`
+/// `settings` object). Accepts `{ "lsp": { … } }`,
+/// `{ "vaeljs": { "lsp": { … } } }`, or the routing keys (`enablePaths`,
+/// `disablePaths`, `fallback`, `autoFallbackTs`) at the top level. Only
+/// depth-1 (top-level) keys are honored, so nested keys under unrelated
+/// sections (for example `tasks`) can never hijack routing. Keys present in
+/// the object replace those in `cfg`; absent keys are preserved. Because the
+/// editor is the trusted principal here, `fallback` / `autoFallbackTs` are
+/// accepted; workspace manifest files use the stricter private variant.
+pub fn apply_routing_options(cfg: LspRoutingConfig, json: str) -> LspRoutingConfig {
+    apply_routing_options_inner(cfg, json, true)
+}
+
+priv fn apply_routing_options_inner(cfg: LspRoutingConfig, json: str, allow_fallback: bool) -> LspRoutingConfig {
+    match extract_json_object_field_at_opt_depth(json, "lsp", .Some(1u32)) {
+        .Some(section) => return apply_lsp_section(cfg, section, allow_fallback),
+        .None => {},
+    }
+    match extract_json_object_field_at_opt_depth(json, "vaeljs", .Some(1u32)) {
+        .Some(section) => {
+            match extract_json_object_field_at_opt_depth(section, "lsp", .Some(1u32)) {
+                .Some(inner) => return apply_lsp_section(cfg, inner, allow_fallback),
+                .None => return apply_lsp_section(cfg, section, allow_fallback),
+            }
+        }
+        .None => {},
+    }
+    apply_lsp_section(cfg, json, allow_fallback)
+}
+
+/// Strips `//` line comments and `/* … */` block comments from JSON text,
+/// leaving string literals (and their escapes) untouched.
+pub fn strip_json_comments(text: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(text.len())
+    let n = text.len()
+    let i: u64 = 0
+    while i < n {
+        let b = text.byte(i)
+        if b == '"' {
+            out.push_byte(b)
+            i += 1
+            while i < n {
+                let c = text.byte(i)
+                out.push_byte(c)
+                i += 1
+                if c == '\\' && i < n {
+                    out.push_byte(text.byte(i))
+                    i += 1
+                    continue
+                }
+                if c == '"' {
+                    break
+                }
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '/' {
+            i += 2
+            while i < n && text.byte(i) != '\n' {
+                i += 1
+            }
+            continue
+        }
+        if b == '/' && i + 1 < n && text.byte(i + 1) == '*' {
+            out.push_byte(' ')
+            i += 2
+            while i + 1 < n && !(text.byte(i) == '*' && text.byte(i + 1) == '/') {
+                if text.byte(i) == '\n' {
+                    out.push_byte('\n')
+                }
+                i += 1
+            }
+            if i + 1 < n {
+                i += 2
+            } else {
+                i = n
+            }
+            continue
+        }
+        out.push_byte(b)
+        i += 1
+    }
+    out.to_str() ?? ""
+}
+
+/// Reads the `lsp` section of `vael.jsonc` (preferred) or `vael.json` at
+/// `root` into `cfg`, when such a file exists. Comments are stripped safely
+/// before parsing.
+priv fn read_text_opt(path: str) -> Option<str> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Reads the `lsp` section of the first manifest at `root` — in
+/// `vaeljs.manifest` order `vaeljs.jsonc`, `vaeljs.json`, `vael.jsonc`,
+/// `vael.json` — into `cfg`, when such a file exists. Comments are stripped
+/// safely before parsing.
+///
+/// Security boundary: a workspace manifest is untrusted input (it may come
+/// from a cloned repository), so only `enablePaths` / `disablePaths` are
+/// honored here. `fallback` / `autoFallbackTs` in a manifest are ignored;
+/// those keys are accepted only from CLI flags or editor
+/// `initializationOptions` / `workspace/didChangeConfiguration`.
+pub fn load_vael_config_at(cfg: LspRoutingConfig, root: str) -> LspRoutingConfig needs { std.sys.Fs } {
+    let text_opt: Option<str> = .None
+    for name in vael_manifest_names().view_of() {
+        if text_opt.is_some() {
+            break
+        }
+        let candidate = std.path.join(root, name)
+        let exists = std.sys.Fs.exists(candidate) catch { std.sys.IoError { .. } => false }
+        if exists {
+            text_opt = read_text_opt(candidate)
+        }
+    }
+    match text_opt {
+        .Some(text) => {
+            if text.is_empty() {
+                cfg.clone()
+            } else {
+                apply_routing_options_inner(cfg, strip_json_comments(text), false)
+            }
+        }
+        .None => cfg.clone(),
+    }
+}
+
+/// Auto-detects the first available TS/JS language server on `PATH`:
+/// `vtsls --stdio`, then `typescript-language-server --stdio`, then
+/// `tsc --lsp --stdio`. Returns an empty vector when none is found.
+pub fn auto_detect_fallback_cmd() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.which("vtsls", .AllowScripts) is .Some(_) {
+        return ["vtsls", "--stdio"]
+    }
+    if std.sys.which("typescript-language-server", .AllowScripts) is .Some(_) {
+        return ["typescript-language-server", "--stdio"]
+    }
+    if std.sys.which("tsc", .AllowScripts) is .Some(_) {
+        return ["tsc", "--lsp", "--stdio"]
+    }
+    Vec.new<str>()
+}
+
+/// Resolves the effective fallback command for `cfg`: the configured command
+/// verbatim (entries are never space-split here, so an executable path
+/// containing spaces passed via `--` or a JSON array survives intact; only
+/// the CLI `--fallback "cmd arg"` form is split, in the flag parser), or the
+/// auto-detected TS/JS server when `auto_fallback_ts` is set. Empty when
+/// unavailable.
+pub fn resolve_fallback_cmd(cfg: LspRoutingConfig) -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let configured = Vec.new<str>()
+    for entry in cfg.fallback_cmd.view_of() {
+        if !entry.is_empty() {
+            configured.push(entry.clone())
+        }
+    }
+    if !configured.is_empty() {
+        return configured
+    }
+    if cfg.auto_fallback_ts {
+        return auto_detect_fallback_cmd()
+    }
+    Vec.new<str>()
+}

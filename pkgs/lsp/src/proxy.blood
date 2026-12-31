@@ -1,0 +1,1108 @@
+/// Lazy stdio JSON-RPC fallback proxy: routes each document to the built-in
+/// VaelJS server or to an external language server spawned on first use.
+namespace vaeljs.lsp
+
+/// Stateful proxy session over one editor connection.
+///
+/// Owns a built-in `LspServer`, the routing configuration, per-URI ownership
+/// learned from `textDocument/didOpen`, the cached `initialize` request for
+/// handshake replay, and the lazily spawned fallback child (never spawned
+/// until a message first routes to `RouteTarget.Fallback`).
+pub struct LspProxySession {
+    server: LspServer,
+    cfg: LspRoutingConfig,
+    owners: Map<str, RouteTarget>,
+    init_body: str,
+    initialized: bool,
+    exited: bool,
+    fallback_child: Option<std.sys.IoChild>,
+    fallback_unavailable: bool,
+    fallback_announced: bool,
+    pending: std.bytes.Bytes,
+    pending_pos: u64,
+    cli_enable_paths: Vec<str>,
+    cli_disable_paths: Vec<str>,
+    cli_fallback_cmd: Vec<str>,
+    cli_auto_fallback_ts: bool,
+}
+
+/// Creates a proxy session with a fresh built-in server and `cfg`. The
+/// CLI-provided routing overrides inside `cfg` are remembered separately so
+/// they keep winning over both `initialize` options and later
+/// `workspace/didChangeConfiguration` settings.
+pub fn LspProxySession.new(cfg: LspRoutingConfig) -> LspProxySession {
+    let base = cfg.clone()
+    LspProxySession {
+        server: LspServer.new(),
+        cfg: base.clone(),
+        owners: Map.new<str, RouteTarget>(),
+        init_body: "",
+        initialized: false,
+        exited: false,
+        fallback_child: .None,
+        fallback_unavailable: false,
+        fallback_announced: false,
+        pending: std.bytes.Bytes.new(),
+        pending_pos: 0u64,
+        cli_enable_paths: base.enable_paths.clone(),
+        cli_disable_paths: base.disable_paths.clone(),
+        cli_fallback_cmd: base.fallback_cmd.clone(),
+        cli_auto_fallback_ts: base.auto_fallback_ts,
+    }
+}
+
+/// Re-applies the CLI-provided routing overrides over `sess.cfg`
+/// (CLI > `initializationOptions` / `didChangeConfiguration` > manifest).
+priv fn apply_cli_precedence(mut sess: LspProxySession) {
+    if !sess.cli_enable_paths.is_empty() {
+        sess.cfg.enable_paths = sess.cli_enable_paths.clone()
+    }
+    if !sess.cli_disable_paths.is_empty() {
+        sess.cfg.disable_paths = sess.cli_disable_paths.clone()
+    }
+    if !sess.cli_fallback_cmd.is_empty() {
+        sess.cfg.fallback_cmd = sess.cli_fallback_cmd.clone()
+    }
+    if sess.cli_auto_fallback_ts {
+        sess.cfg.auto_fallback_ts = true
+    }
+}
+
+/// Returns whether the fallback child process is currently running.
+pub fn LspProxySession.fallback_running(sess: LspProxySession) -> bool {
+    match sess.fallback_child {
+        .Some(c) => std.sys.IoChild.pid(c) > 0u32,
+        .None => false,
+    }
+}
+
+/// Returns the fallback child's process id, or `0` when not running.
+pub fn LspProxySession.fallback_pid(sess: LspProxySession) -> u32 {
+    match sess.fallback_child {
+        .Some(c) => std.sys.IoChild.pid(c),
+        .None => 0u32,
+    }
+}
+
+/// Returns whether an `exit` notification has been received.
+pub fn LspProxySession.should_exit(sess: LspProxySession) -> bool {
+    sess.exited
+}
+
+/// Returns whether the editor has sent `initialized`.
+pub fn LspProxySession.is_initialized(sess: LspProxySession) -> bool {
+    sess.initialized
+}
+
+/// Returns the recorded owner of `uri`, if it was opened in this session.
+pub fn LspProxySession.route_of(sess: LspProxySession, uri: str) -> Option<RouteTarget> {
+    sess.owners.lookup(uri.clone())
+}
+
+/// Consumes the session, aborting the fallback child when present (used on
+/// EOF and shutdown paths).
+pub fn LspProxySession.close_fallback(move sess: LspProxySession) needs { std.sys.Process } {
+    let child = move sess.fallback_child
+    match child {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+}
+
+priv fn take_fallback_child(mut sess: LspProxySession) -> Option<std.sys.IoChild> {
+    let old = move sess.fallback_child
+    sess.fallback_child = .None
+    old
+}
+
+priv fn has_fallback_child(sess: LspProxySession) -> bool {
+    match sess.fallback_child {
+        .Some(_) => true,
+        .None => false,
+    }
+}
+
+priv fn restore_fallback_child(mut sess: LspProxySession, move child: std.sys.IoChild) needs { std.sys.Process } {
+    let old = move sess.fallback_child
+    sess.fallback_child = .Some(child)
+    match old {
+        .Some(prev) => std.sys.IoChild.abort(move prev),
+        .None => {},
+    }
+}
+
+/// Probes the fallback child with a non-blocking `try_wait`: a present but
+/// exited child is dead even though its pid has not been reaped yet.
+priv fn child_is_running(mut sess: LspProxySession) -> bool needs { std.sys.Process } {
+    match take_fallback_child(mut sess) {
+        .Some(c) => {
+            let exited = try {
+                let waited = std.sys.IoChild.try_wait(mut c)?
+                waited is .Some(_)
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            restore_fallback_child(mut sess, move c)
+            !exited
+        }
+        .None => false,
+    }
+}
+
+priv fn announce_fallback_unavailable(mut sess: LspProxySession, reason: str) needs { std.sys.Stdio } {
+    if !sess.fallback_announced {
+        sess.fallback_announced = true
+        std.sys.Stdio.eprintln("vjs lsp: fallback unavailable ($reason)")
+    }
+}
+
+priv fn clear_pending(mut sess: LspProxySession) {
+    let spare = std.bytes.Bytes.new()
+    let _old = std.mem.replace(mut sess.pending, spare)
+    sess.pending_pos = 0u64
+}
+
+/// Aborts the fallback child (when present), drops any buffered bytes, and
+/// marks the fallback unavailable (announced once).
+priv fn abort_and_mark_unavailable(mut sess: LspProxySession, reason: str) needs { std.sys.Process, std.sys.Stdio } {
+    match take_fallback_child(mut sess) {
+        .Some(c) => std.sys.IoChild.abort(move c),
+        .None => {},
+    }
+    clear_pending(mut sess)
+    sess.fallback_unavailable = true
+    announce_fallback_unavailable(mut sess, reason)
+}
+
+priv fn child_write(mut sess: LspProxySession, bytes: [u8]) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    match take_fallback_child(mut sess) {
+        .Some(c) => {
+            let ok = try {
+                std.sys.IoChild.write_all(mut c, bytes)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false,
+            }
+            if ok {
+                restore_fallback_child(mut sess, move c)
+                true
+            } else {
+                std.sys.IoChild.abort(move c)
+                clear_pending(mut sess)
+                sess.fallback_unavailable = true
+                announce_fallback_unavailable(mut sess, "write failed")
+                false
+            }
+        }
+        .None => false,
+    }
+}
+
+priv fn child_write_frame(mut sess: LspProxySession, frame: str) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let b = std.bytes.Bytes.with_capacity(frame.len())
+    b.push_str(frame)
+    child_write(mut sess, b.view_of())
+}
+
+/// Reads once from the fallback child's stdout into the byte pending buffer.
+/// Returns `0` when bytes arrived, `1` on timeout while the child is still
+/// alive, and `2` when the child is gone (EOF or a fatal error after exit);
+/// in the last case the dead child is aborted and cleared.
+priv fn child_read_within(mut sess: LspProxySession, timeout_ns: u64) -> u32 needs { std.sys.Process, std.sys.Stdio } {
+    match take_fallback_child(mut sess) {
+        .Some(c) => {
+            let buf = std.mem.replace(mut sess.pending, std.bytes.Bytes.new())
+            let outcome: u64 = 0
+            let n: u64 = try {
+                std.sys.IoChild.read_stdout_within(mut c, mut buf, timeout_ns)?
+            } catch {
+                std.sys.IoError { kind: .TimedOut, .. } => {
+                    outcome = 1
+                    0u64
+                }
+                std.sys.IoError { .. } => {
+                    outcome = 2
+                    0u64
+                }
+            }
+            sess.pending = buf
+            if outcome == 0u64 && n > 0 {
+                restore_fallback_child(mut sess, move c)
+                return 0u32
+            }
+            if outcome == 0u64 {
+                std.sys.IoChild.abort(move c)
+                clear_pending(mut sess)
+                sess.fallback_unavailable = true
+                announce_fallback_unavailable(mut sess, "fallback exited")
+                return 2u32
+            }
+            let exited = try {
+                let waited = std.sys.IoChild.try_wait(mut c)?
+                waited is .Some(_)
+            } catch {
+                std.sys.IoError { .. } => true,
+            }
+            if exited {
+                std.sys.IoChild.abort(move c)
+                clear_pending(mut sess)
+                sess.fallback_unavailable = true
+                announce_fallback_unavailable(mut sess, "fallback exited")
+                return 2u32
+            }
+            restore_fallback_child(mut sess, move c)
+            1u32
+        }
+        .None => 2u32,
+    }
+}
+
+/// Maximum bytes accepted for one LSP header block before `\r\n\r\n`.
+pub const MAX_LSP_HEADER_BYTES: u64 = 16 * 1024
+
+priv fn lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' {
+        b + 32u8
+    } else {
+        b
+    }
+}
+
+priv fn bytes_eq_ignore_case(buf: std.bytes.Bytes, start: u64, word: str) -> bool {
+    if start + word.len() > buf.len() {
+        return false
+    }
+    for k in 0..word.len() {
+        if lower_byte(buf.byte(start + k)) != lower_byte(word.byte(k)) {
+            return false
+        }
+    }
+    true
+}
+
+priv fn bytes_slice_to_str(mut buf: std.bytes.Bytes, start: u64, end: u64) -> Option<str> {
+    let owned = std.bytes.Bytes.with_capacity(end - start)
+    owned.push_bytes(buf.slice_mut(start, end))
+    try {
+        .Some(owned.to_str()?)
+    } catch {
+        std.Malformed { .. } => .None,
+    }
+}
+
+/// Decodes one `Content-Length` frame from `buf` starting at byte `start`,
+/// working strictly on bytes so a multi-byte UTF-8 character split across
+/// read chunks is never mangled: only a complete body slice is decoded.
+/// Returns `(code, body, consumed)`: `0` = frame decoded (`consumed` counts
+/// from `start`), `1` = incomplete (more bytes needed; keep the buffer),
+/// `2` = invalid header, an over-cap header (`MAX_LSP_HEADER_BYTES`), an
+/// over-cap body (`MAX_LSP_CONTENT_LENGTH`), or invalid UTF-8. The
+/// `Content-Length` header name is matched case-insensitively.
+pub fn decode_next_frame_bytes(mut buf: std.bytes.Bytes, start: u64) -> (u32, str, u64) {
+    if start >= buf.len() {
+        return (1u32, "", 0u64)
+    }
+    let sep: i64 = -1
+    let i = start
+    while i + 3 < buf.len() {
+        if buf.byte(i) == '\r' && buf.byte(i + 1) == '\n' && buf.byte(i + 2) == '\r' && buf.byte(i + 3) == '\n' {
+            sep = i.to_i64()
+            break
+        }
+        i += 1
+    }
+    if sep < 0 {
+        if buf.len() - start > MAX_LSP_HEADER_BYTES {
+            return (2u32, "", 0u64)
+        }
+        return (1u32, "", 0u64)
+    }
+    let header_end = (sep).to_u64()
+    if header_end + 4 - start > MAX_LSP_HEADER_BYTES {
+        return (2u32, "", 0u64)
+    }
+    let content_len: u64 = 0
+    let saw_len = false
+    let invalid = false
+    let line_start = start
+    let j = start
+    while j <= header_end {
+        if j == header_end || buf.byte(j) == '\n' {
+            let line_end = j
+            if line_end > line_start && buf.byte(line_end - 1) == '\r' {
+                line_end -= 1
+            }
+            let p = line_start
+            while p < line_end && (buf.byte(p) == ' ' || buf.byte(p) == '\t') {
+                p += 1
+            }
+            if bytes_eq_ignore_case(buf, p, "content-length") {
+                p += 14
+                while p < line_end && (buf.byte(p) == ' ' || buf.byte(p) == '\t') {
+                    p += 1
+                }
+                if p >= line_end || buf.byte(p) != ':' {
+                    invalid = true
+                } else {
+                    p += 1
+                    while p < line_end && (buf.byte(p) == ' ' || buf.byte(p) == '\t') {
+                        p += 1
+                    }
+                    let value: u64 = 0
+                    let digits: u64 = 0
+                    while p < line_end {
+                        let b = buf.byte(p)
+                        if b >= '0' && b <= '9' {
+                            value = value * 10u64 + (b - '0').to_u64()
+                            digits += 1
+                            if value > MAX_LSP_CONTENT_LENGTH {
+                                return (2u32, "", 0u64)
+                            }
+                        } else if b == ' ' || b == '\t' {
+                            break
+                        } else {
+                            invalid = true
+                            break
+                        }
+                        p += 1
+                    }
+                    if digits == 0u64 {
+                        invalid = true
+                    }
+                    content_len = value
+                    saw_len = true
+                }
+            }
+            line_start = j + 1
+        }
+        j += 1
+    }
+    if invalid || !saw_len {
+        return (2u32, "", 0u64)
+    }
+    let body_start = header_end + 4
+    let end = body_start + content_len
+    if buf.len() < end {
+        return (1u32, "", 0u64)
+    }
+    match bytes_slice_to_str(mut buf, body_start, end) {
+        .Some(body) => (0u32, body, end - start),
+        .None => (2u32, "", 0u64),
+    }
+}
+
+/// Drops consumed prefix bytes from the session pending buffer: resets the
+/// cursor when everything was consumed, and compacts (copies the live tail
+/// into a fresh buffer) once at least 64 KiB of prefix has accumulated so
+/// the cursor does not turn framing into `O(n^2)` copies.
+priv fn compact_pending(mut sess: LspProxySession) {
+    if sess.pending_pos == 0u64 {
+        return
+    }
+    let total = sess.pending.len()
+    if sess.pending_pos >= total {
+        clear_pending(mut sess)
+        return
+    }
+    if sess.pending_pos >= 64 * 1024 {
+        let old = std.mem.replace(mut sess.pending, std.bytes.Bytes.new())
+        let fresh = std.bytes.Bytes.with_capacity(total - sess.pending_pos)
+        fresh.push_bytes(old.slice_mut(sess.pending_pos, total))
+        sess.pending = fresh
+        sess.pending_pos = 0u64
+    }
+}
+
+priv fn next_child_frame(mut sess: LspProxySession) -> Option<str> {
+    let buf = std.mem.replace(mut sess.pending, std.bytes.Bytes.new())
+    let (code, body, consumed) = decode_next_frame_bytes(mut buf, sess.pending_pos)
+    sess.pending = buf
+    if code == 0u32 {
+        sess.pending_pos += consumed
+        compact_pending(mut sess)
+        return .Some(body)
+    }
+    if code == 2u32 {
+        clear_pending(mut sess)
+    }
+    .None
+}
+
+priv fn collect_buffered_frames(mut sess: LspProxySession, mut outs: Vec<str>) {
+    let guard: u64 = 0
+    while guard < 128 {
+        guard += 1
+        match next_child_frame(mut sess) {
+            .Some(frame) => outs.push(frame),
+            .None => break,
+        }
+    }
+}
+
+/// Returns whether `frame` is the response to `want_id`: the `id` must
+/// match and the frame must carry no `method`. A server-to-client request
+/// reusing the same `id` has a `method` and is therefore forwarded to the
+/// editor instead of being mistaken for the response.
+priv fn is_fallback_response(frame: str, want_id: str) -> bool {
+    extract_json_id(frame) == want_id && extract_json_str_field_at_depth(frame, "method", 1u32).is_none()
+}
+
+priv fn wait_for_child_response(mut sess: LspProxySession, mut outs: Vec<str>, want_id: str, forward_match: bool) -> bool needs { std.sys.Process, std.sys.Stdio } {
+    let idle: u64 = 0
+    let loops: u64 = 0
+    while loops < 256 {
+        loops += 1
+        let found = false
+        let guard: u64 = 0
+        while guard < 128 {
+            guard += 1
+            match next_child_frame(mut sess) {
+                .Some(frame) => {
+                    if is_fallback_response(frame, want_id) {
+                        if forward_match {
+                            outs.push(frame)
+                        }
+                        found = true
+                        break
+                    }
+                    outs.push(frame)
+                }
+                .None => break,
+            }
+        }
+        if found {
+            return true
+        }
+        let read_code = child_read_within(mut sess, 250 * 1000 * 1000)
+        if read_code == 2u32 {
+            break
+        }
+        if read_code == 0u32 {
+            idle = 0
+        } else {
+            idle += 1
+        }
+        if idle >= 20 {
+            break
+        }
+    }
+    false
+}
+
+priv fn drain_child_brief(mut sess: LspProxySession, mut outs: Vec<str>) needs { std.sys.Process, std.sys.Stdio } {
+    collect_buffered_frames(mut sess, mut outs)
+    if child_read_within(mut sess, 20 * 1000 * 1000) == 0u32 {
+        collect_buffered_frames(mut sess, mut outs)
+    }
+}
+
+priv fn rewrite_json_id(body: str, new_id_json: str) -> str {
+    let .Some(pos) = find_json_value_start_at_depth(body, "id", .Some(1u32)) else {
+        return body.clone()
+    }
+    if pos >= body.len() {
+        return body.clone()
+    }
+    let end: u64 = pos
+    if body.byte(pos) == '"' {
+        match scan_string_end(body, pos) {
+            .Some(e) => end = e,
+            .None => return body.clone(),
+        }
+    } else {
+        let i = pos
+        while i < body.len() {
+            let b = body.byte(i)
+            if b == ',' || b == '}' || b == ']' || is_json_ws(b) {
+                break
+            }
+            i += 1
+        }
+        end = i
+    }
+    if end <= pos {
+        return body.clone()
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + new_id_json.len())
+    out.push_str(slice_str(body, 0, pos))
+    out.push_str(new_id_json)
+    out.push_str(slice_str(body, end, body.len()))
+    out.to_str() ?? body.clone()
+}
+
+priv fn ensure_fallback(mut sess: LspProxySession, mut outs: Vec<str>) -> bool needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    if has_fallback_child(sess) {
+        if child_is_running(mut sess) {
+            return true
+        }
+        abort_and_mark_unavailable(mut sess, "fallback exited")
+        return false
+    }
+    if sess.fallback_unavailable {
+        return false
+    }
+    let cmd = resolve_fallback_cmd(sess.cfg)
+    if cmd.is_empty() {
+        sess.fallback_unavailable = true
+        announce_fallback_unavailable(mut sess, "no fallback command configured")
+        return false
+    }
+    let prog = cmd[0].clone()
+    let args = Vec.new<str>()
+    for i in 1..cmd.len() {
+        args.push(cmd[i].clone())
+    }
+    let command = std.sys.command(prog)
+    command.args = args
+    let spawn_options = std.sys.SpawnOptions {
+        stdin: std.sys.StdinMode.Pipe,
+        stdout: std.sys.Stream.Capture,
+        stderr: std.sys.Stream.Inherit,
+        own_group: true,
+        reset_sigpipe: true,
+    }
+    let spawned: Option<std.sys.IoChild> = try {
+        .Some(std.sys.spawn_io(command, spawn_options)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    match spawned {
+        .None => {
+            sess.fallback_unavailable = true
+            announce_fallback_unavailable(mut sess, "spawn failed")
+            false
+        }
+        .Some(c) => {
+            restore_fallback_child(mut sess, move c)
+            let init_body = if sess.init_body.is_empty() {
+                "{\"jsonrpc\":\"2.0\",\"id\":\"__vael_init__\",\"method\":\"initialize\",\"params\":{}}"
+            } else {
+                rewrite_json_id(sess.init_body, "\"__vael_init__\"")
+            }
+            if !child_write_frame(mut sess, encode_frame(init_body)) {
+                abort_and_mark_unavailable(mut sess, "handshake failed")
+                return false
+            }
+            if !wait_for_child_response(mut sess, mut outs, "\"__vael_init__\"", false) {
+                abort_and_mark_unavailable(mut sess, "handshake failed")
+                return false
+            }
+            let _sent = child_write_frame(mut sess, encode_frame("{\"jsonrpc\":\"2.0\",\"method\":\"initialized\",\"params\":{}}"))
+            true
+        }
+    }
+}
+
+priv fn extract_params_uri(params: str) -> str {
+    extract_json_str_field(params, "uri") ?? ""
+}
+
+priv fn route_for_open_uri(sess: LspProxySession, uri: str, source_opt: Option<str>) -> RouteTarget needs { std.sys.Fs } {
+    match sess.owners.lookup(uri.clone()) {
+        .Some(t) => t,
+        .None => route_uri(sess.cfg, uri, source_opt),
+    }
+}
+
+/// Processes one JSON-RPC message body through the proxy and returns the
+/// ordered list of message bodies to write to the editor. Fallback-routed
+/// messages lazily spawn the fallback server (replaying `initialize` +
+/// `initialized`), forward interleaved child notifications verbatim, and
+/// fail safe (`null` results / empty diagnostics) when it is unavailable.
+pub fn LspProxySession.handle_message(mut sess: LspProxySession, body: str) -> Vec<str> needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let outs = Vec.new<str>()
+    let method = extract_json_str_field_at_depth(body, "method", 1u32) ?? ""
+    let id = extract_json_id(body)
+    let params = extract_json_object_field_at_depth(body, "params", 1u32) ?? ""
+
+    if method == "initialize" {
+        sess.init_body = body.clone()
+        let root_found: Option<str> = .None
+        match extract_json_str_field_at_depth(params, "rootUri", 1u32) {
+            .Some(u) => {
+                if !u.is_empty() {
+                    root_found = .Some(uri_to_path(u))
+                }
+            }
+            .None => {},
+        }
+        if root_found.is_none() {
+            match extract_json_str_field_at_depth(params, "rootPath", 1u32) {
+                .Some(p) => {
+                    if !p.is_empty() {
+                        root_found = .Some(normalize_route_path(p))
+                    }
+                }
+                .None => {},
+            }
+        }
+        if root_found.is_none() {
+            match extract_json_object_field_at_depth(params, "workspaceFolders", 1u32) {
+                .Some(folders) => {
+                    match extract_json_str_field_at_depth(folders, "uri", 2u32) {
+                        .Some(u) => {
+                            if !u.is_empty() {
+                                root_found = .Some(uri_to_path(u))
+                            }
+                        }
+                        .None => {},
+                    }
+                }
+                .None => {},
+            }
+        }
+        if root_found.is_none() && sess.cfg.workspace_root.is_none() {
+            match std.sys.Env.var("PWD") {
+                .Some(pwd) => {
+                    if !pwd.is_empty() {
+                        root_found = .Some(normalize_route_path(pwd))
+                    }
+                }
+                .None => {},
+            }
+        }
+        if root_found is .Some(r) {
+            sess.cfg.workspace_root = .Some(r.clone())
+            sess.cfg = load_vael_config_at(sess.cfg, r)
+        }
+        match extract_json_object_field_at_depth(params, "initializationOptions", 1u32) {
+            .Some(opts) => sess.cfg = apply_routing_options(sess.cfg, opts),
+            .None => {},
+        }
+        apply_cli_precedence(mut sess)
+        match sess.server.handle_message(body) {
+            .Some(resp) => outs.push(resp),
+            .None => {},
+        }
+        return outs
+    }
+
+    if method == "initialized" {
+        sess.initialized = true
+        if has_fallback_child(sess) {
+            let _w = child_write_frame(mut sess, encode_frame(body))
+        }
+        return outs
+    }
+
+    if method == "shutdown" {
+        if has_fallback_child(sess) && child_is_running(mut sess) {
+            if child_write_frame(mut sess, encode_frame(body)) {
+                let _got = wait_for_child_response(mut sess, mut outs, id, false)
+            }
+        }
+        match sess.server.handle_message(body) {
+            .Some(resp) => outs.push(resp),
+            .None => outs.push(build_null_result(id)),
+        }
+        return outs
+    }
+
+    if method == "exit" {
+        if has_fallback_child(sess) {
+            let _w = child_write_frame(mut sess, encode_frame(body))
+            match take_fallback_child(mut sess) {
+                .Some(c) => {
+                    std.sys.IoChild.close_stdin(mut c)
+                    let waited: Option<std.sys.Exit> = try {
+                        std.sys.IoChild.wait_within(mut c, 500 * 1000 * 1000)?
+                    } catch {
+                        std.sys.IoError { .. } => .None,
+                    }
+                    match waited {
+                        .Some(_) => {},
+                        .None => {},
+                    }
+                    std.sys.IoChild.abort(move c)
+                }
+                .None => {},
+            }
+        }
+        sess.exited = true
+        return outs
+    }
+
+    if method == "workspace/didChangeConfiguration" {
+        let before_fallback = sess.cfg.fallback_cmd.clone()
+        let before_auto = sess.cfg.auto_fallback_ts
+        match extract_json_object_field_at_depth(params, "settings", 1u32) {
+            .Some(settings) => sess.cfg = apply_routing_options(sess.cfg, settings),
+            .None => {},
+        }
+        apply_cli_precedence(mut sess)
+        if sess.cli_fallback_cmd.is_empty() && !sess.cli_auto_fallback_ts {
+            if sess.cfg.fallback_cmd != before_fallback || sess.cfg.auto_fallback_ts != before_auto {
+                sess.fallback_unavailable = false
+                sess.fallback_announced = false
+            }
+        }
+        if child_is_running(mut sess) {
+            if child_write_frame(mut sess, encode_frame(body)) {
+                drain_child_brief(mut sess, mut outs)
+            }
+        }
+        return outs
+    }
+
+    if method == "$/cancelRequest" {
+        if has_fallback_child(sess) {
+            if child_write_frame(mut sess, encode_frame(body)) {
+                drain_child_brief(mut sess, mut outs)
+            }
+        }
+        return outs
+    }
+
+    if method == "textDocument/didOpen" {
+        let uri = extract_params_uri(params)
+        let text = extract_json_str_field(params, "text") ?? ""
+        let target = route_uri(sess.cfg, uri, .Some(text))
+        sess.owners.insert(uri.clone(), target)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    } else {
+                        outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                    }
+                } else {
+                    outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                }
+            }
+        }
+        return outs
+    }
+
+    if method == "textDocument/didChange" {
+        let uri = extract_params_uri(params)
+        let text_opt = extract_json_str_field(params, "text")
+        let target = route_for_open_uri(sess, uri, text_opt)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    } else {
+                        outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                    }
+                } else {
+                    outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                }
+            }
+        }
+        return outs
+    }
+
+    if method == "textDocument/didClose" {
+        let uri = extract_params_uri(params)
+        let target = route_for_open_uri(sess, uri, .None)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    } else {
+                        outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                    }
+                } else {
+                    outs.push(build_diagnostics_notification(uri, Vec.new<Diagnostic>()))
+                }
+            }
+        }
+        let _removed = sess.owners.remove(uri.clone())
+        return outs
+    }
+
+    if method == "textDocument/didSave" {
+        let uri = extract_params_uri(params)
+        let target = route_for_open_uri(sess, uri, .None)
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => {},
+            },
+            .Fallback => {
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        drain_child_brief(mut sess, mut outs)
+                    }
+                }
+            }
+        }
+        return outs
+    }
+
+    if method.is_empty() && id != "null" {
+        if child_is_running(mut sess) {
+            let _w = child_write_frame(mut sess, encode_frame(body))
+        }
+        return outs
+    }
+
+    if id != "null" {
+        let uri = extract_params_uri(params)
+        let target = if uri.is_empty() {
+            if has_fallback_child(sess) && !method.starts_with("textDocument/") {
+                RouteTarget.Fallback
+            } else {
+                RouteTarget.Vael
+            }
+        } else {
+            route_for_open_uri(sess, uri, .None)
+        }
+        match target {
+            .Vael => match sess.server.handle_message(body) {
+                .Some(resp) => outs.push(resp),
+                .None => outs.push(build_null_result(id)),
+            },
+            .Fallback => {
+                let answered = false
+                if ensure_fallback(mut sess, mut outs) {
+                    if child_write_frame(mut sess, encode_frame(body)) {
+                        answered = wait_for_child_response(mut sess, mut outs, id, true)
+                    }
+                }
+                if !answered {
+                    outs.push(build_null_result(id))
+                }
+            }
+        }
+        return outs
+    }
+
+    if has_fallback_child(sess) {
+        if child_write_frame(mut sess, encode_frame(body)) {
+            drain_child_brief(mut sess, mut outs)
+        }
+    }
+    outs
+}
+
+/// Runs the streaming stdio LSP loop: reads `Content-Length` frames from
+/// stdin until EOF or an `exit` notification, routes each through a fresh
+/// `LspProxySession`, and writes framed responses to stdout. Returns `0` on
+/// clean shutdown, `1` on a malformed frame.
+pub fn run_stdio_lsp(cfg: LspRoutingConfig) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let sess = LspProxySession.new(cfg)
+    let buf = std.bytes.Bytes.new()
+    let cursor: u64 = 0
+    while true {
+        let n: u64 = try {
+            std.sys.Stdio.read_in(mut buf)?
+        } catch {
+            std.sys.IoError { .. } => 0,
+        }
+        if n == 0 {
+            break
+        }
+        while true {
+            let (code, body, consumed) = decode_next_frame_bytes(mut buf, cursor)
+            if code == 1u32 {
+                break
+            }
+            if code == 2u32 {
+                std.sys.Stdio.eprintln("vjs lsp: frame error: invalid Content-Length frame")
+                LspProxySession.close_fallback(move sess)
+                return 1u8
+            }
+            cursor += consumed
+            let bodies = sess.handle_message(body)
+            let broken_pipe = false
+            for i in 0..bodies.len() {
+                let framed = encode_frame(bodies[i].clone())
+                let wb = std.bytes.Bytes.with_capacity(framed.len())
+                wb.push_str(framed)
+                std.sys.Stdio.write_out_no_sigpipe(wb.view_of()) catch {
+                    std.sys.IoError { kind: .BrokenPipe, .. } => {
+                        broken_pipe = true
+                    }
+                    e => std.sys.Stdio.eprintln("vjs lsp: write failed: ${std.text.show(e)}"),
+                }
+                if broken_pipe {
+                    break
+                }
+            }
+            if broken_pipe {
+                LspProxySession.close_fallback(move sess)
+                return 0u8
+            }
+            if sess.exited {
+                LspProxySession.close_fallback(move sess)
+                return 0u8
+            }
+        }
+        if cursor >= buf.len() {
+            std.bytes.Bytes.clear(mut buf)
+            cursor = 0u64
+        } else if cursor >= 64 * 1024 {
+            let total = buf.len()
+            let fresh = std.bytes.Bytes.with_capacity(total - cursor)
+            fresh.push_bytes(buf.slice_mut(cursor, total))
+            buf = fresh
+            cursor = 0u64
+        }
+    }
+    LspProxySession.close_fallback(move sess)
+    0u8
+}
+
+/// Usage text for the `lsp` subcommand of binary `bin_name`.
+pub fn lsp_cli_usage(bin_name: str) -> str {
+    "usage: $bin_name lsp [--fallback <cmd>] [--fallback-arg <arg>] [--fallback-ts] [--enable-path <path>] [--disable-path <path>] [-- <cmd> [args...]]\n\n  --fallback <cmd>       External TS/JS language server command (spaces split it\n                         when no --fallback-arg is given, e.g. --fallback \"vtsls --stdio\")\n  --fallback-arg <arg>   Additional fallback argument (repeatable)\n  --fallback-ts          Auto-detect vtsls, typescript-language-server, then tsc on PATH\n  --enable-path <path>   Route only paths under <path> to the built-in server (repeatable)\n  --disable-path <path>  Route paths under <path> to the fallback server (repeatable)\n  -- <cmd> [args...]     Fallback command and its arguments, taken verbatim\n\nAll valued flags also accept the --flag=value form."
+}
+
+priv fn print_lsp_usage(bin_name: str) needs { std.sys.Stdio } {
+    let text = lsp_cli_usage(bin_name)
+    let b = std.bytes.Bytes.with_capacity(text.len() + 1)
+    b.push_str(text)
+    b.push_byte('\n')
+    std.sys.Stdio.write_out(b.view_of()) catch {
+        std.sys.IoError { .. } => std.sys.Stdio.eprintln("$bin_name lsp: failed to write usage"),
+    }
+}
+
+/// Parses `lsp` subcommand arguments (excluding the leading `lsp`) for
+/// binary `bin_name`. Returns `(0, .Some(cfg))` when the stdio loop should
+/// run, `(0, .None)` after printing `--help` usage, and `(2, .None)` after
+/// printing an error and usage. `--flag=value` is accepted for every valued
+/// flag; an empty `--fallback ""` (or `--fallback=`) is an error. A single
+/// `--fallback "cmd arg"` value is space-split only when no
+/// `--fallback-arg` was given; commands after `--` are taken verbatim so
+/// executable paths containing spaces survive.
+pub fn parse_lsp_cli_args(bin_name: str, args: Vec<str>) -> (u8, Option<LspRoutingConfig>) needs { std.sys.Stdio } {
+    let fallback_cmd = Vec.new<str>()
+    let enable_paths = Vec.new<str>()
+    let disable_paths = Vec.new<str>()
+    let auto_ts = false
+    let fallback_from_flag = false
+    let fallback_arg_given = false
+    let idx: u64 = 0
+    while idx < args.len() {
+        let a = args.get(idx) ?? ""
+        if a == "--help" || a == "-h" {
+            print_lsp_usage(bin_name)
+            return (0u8, .None)
+        } else if a == "--" {
+            idx += 1
+            if idx >= args.len() {
+                std.sys.Stdio.eprintln("$bin_name lsp: -- requires a command")
+                print_lsp_usage(bin_name)
+                return (2u8, .None)
+            }
+            while idx < args.len() {
+                fallback_cmd.push(args.get(idx) ?? "")
+                idx += 1
+            }
+            fallback_from_flag = false
+            break
+        } else if a == "--fallback-ts" {
+            auto_ts = true
+            idx += 1
+            continue
+        }
+        let flag_value: Option<str> = .None
+        let flag_name = ""
+        if a == "--fallback" || a.starts_with("--fallback=") {
+            flag_name = "--fallback"
+        } else if a == "--fallback-arg" || a.starts_with("--fallback-arg=") {
+            flag_name = "--fallback-arg"
+        } else if a == "--enable-path" || a.starts_with("--enable-path=") {
+            flag_name = "--enable-path"
+        } else if a == "--disable-path" || a.starts_with("--disable-path=") {
+            flag_name = "--disable-path"
+        } else if a.starts_with("-") {
+            std.sys.Stdio.eprintln("$bin_name lsp: unknown flag '$a'")
+            print_lsp_usage(bin_name)
+            return (2u8, .None)
+        } else {
+            std.sys.Stdio.eprintln("$bin_name lsp: unexpected argument '$a'")
+            print_lsp_usage(bin_name)
+            return (2u8, .None)
+        }
+        if a.contains("=") {
+            let eq_at: i64 = -1
+            for i in 0..a.len() {
+                if a.byte(i) == '=' {
+                    eq_at = i.to_i64()
+                    break
+                }
+            }
+            if eq_at < 0 {
+                flag_value = .Some("")
+            } else {
+                flag_value = .Some(slice_str(a, (eq_at + 1).to_u64(), a.len()))
+            }
+        } else {
+            if idx + 1 >= args.len() {
+                std.sys.Stdio.eprintln("$bin_name lsp: $flag_name requires a value")
+                print_lsp_usage(bin_name)
+                return (2u8, .None)
+            }
+            flag_value = .Some(args.get(idx + 1) ?? "")
+            idx += 1
+        }
+        let value = flag_value ?? ""
+        if value.is_empty() {
+            std.sys.Stdio.eprintln("$bin_name lsp: $flag_name requires a non-empty value")
+            print_lsp_usage(bin_name)
+            return (2u8, .None)
+        }
+        if flag_name == "--fallback" {
+            fallback_cmd = Vec.new<str>()
+            fallback_cmd.push(value.clone())
+            fallback_from_flag = true
+        } else if flag_name == "--fallback-arg" {
+            fallback_cmd.push(value.clone())
+            fallback_arg_given = true
+        } else if flag_name == "--enable-path" {
+            enable_paths.push(value.clone())
+        } else if flag_name == "--disable-path" {
+            disable_paths.push(value.clone())
+        }
+        idx += 1
+    }
+    if fallback_from_flag && !fallback_arg_given && fallback_cmd.len() == 1 {
+        let split = split_spaces(fallback_cmd[0].clone())
+        if split.is_empty() {
+            std.sys.Stdio.eprintln("$bin_name lsp: --fallback requires a non-empty value")
+            print_lsp_usage(bin_name)
+            return (2u8, .None)
+        }
+        if split.len() > 1 {
+            fallback_cmd = split
+        }
+    }
+    let cfg = LspRoutingConfig {
+        workspace_root: .None,
+        enable_paths: enable_paths,
+        disable_paths: disable_paths,
+        fallback_cmd: fallback_cmd,
+        auto_fallback_ts: auto_ts,
+    }
+    (0u8, .Some(cfg))
+}
+
+/// Shared `lsp` subcommand entry point for `vjs` and `vjs-lite`: parses
+/// `args` (excluding the leading `lsp`) with `parse_lsp_cli_args` and runs
+/// the stdio proxy loop. Exit codes: `0` clean/help, `1` malformed frame,
+/// `2` usage error.
+pub fn run_lsp_cli(bin_name: str, args: Vec<str>) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Process, std.sys.Stdio } {
+    let (code, cfg_opt) = parse_lsp_cli_args(bin_name, args)
+    match cfg_opt {
+        .Some(cfg) => run_stdio_lsp(cfg),
+        .None => code,
+    }
+}

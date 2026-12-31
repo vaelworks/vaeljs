@@ -2,7 +2,7 @@
 /// and TypeScript/ESM diagnostics powered by `vaeljs.swc` and `vaeljs.dts`.
 Package {
     name: "vaeljs.lsp"
-    caps: [.Fs]
+    caps: [.Env, .Fs, .Process, .Stdio]
     deps: [
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.dts", caps: [.Fs] }

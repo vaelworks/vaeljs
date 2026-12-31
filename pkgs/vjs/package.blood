@@ -11,7 +11,7 @@ Package {
         Dep { name: "vaeljs.module_policy" }
         Dep { name: "vaeljs.dbapi" }
         Dep { name: "vaeljs.dts", caps: [.Fs] }
-        Dep { name: "vaeljs.lsp", caps: [.Fs] }
+        Dep { name: "vaeljs.lsp", caps: [.Env, .Fs, .Process, .Stdio] }
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.npm", caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
         Dep { name: "neotales.args", source: .Git { url: "https://github.com/neotales/blood.git", tag: "v0.0.6", path: "lib/args" } }
