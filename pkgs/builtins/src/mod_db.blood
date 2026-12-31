@@ -3594,7 +3594,7 @@ function __querySql(conn, sql) {
       __noteStmtEffects(conn, st);
       if (!__isMemoryPath(conn.path)) __recordPragmaSetup(conn, st);
       const verb = __firstVerb(st);
-      if (!__isReadOnlyVerb(verb) && __isMemoryPath(conn.path)) __arrPush.call(conn.log, st);
+      if ((!__isReadOnlyVerb(verb) || __parsePragmaAssign(st) !== null) && __isMemoryPath(conn.path)) __arrPush.call(conn.log, st);
     }
   } catch (ignoredQueryLog) {}
   return __mapDeclaredTypes(conn, sql, rows);

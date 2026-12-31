@@ -1211,6 +1211,36 @@ test "core runtime vael:db :memory: PRAGMA replay ordering (V84 P1 fix)" {
     }
 }
 
+test "core runtime vael:db :memory: PRAGMA assignment via query persists (V84 r3 fix)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { openSqlite } from "vael:db";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function firstVal(r) { return r === null || r === undefined ? null : Object.values(r)[0]; }
+
+            // A PRAGMA assignment routed through query() (not execute())
+            // must be recorded in the :memory: replay log so it persists
+            // across subsequent queries.
+            const mem = await openSqlite(":memory:");
+            await mem.query("PRAGMA foreign_keys = ON");
+            check(firstVal(await mem.queryOne("PRAGMA foreign_keys")) === 1);
+            await mem.query("SELECT 1 AS one");
+            check(firstVal(await mem.queryOne("PRAGMA foreign_keys")) === 1);
+            await mem.close();
+
+            export const out = failures;
+            """,
+            "db_memory_pragma_query_v84_r3.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
+
 test "core runtime vael:template define registration is atomic (P2 review fix)" {
     provide { vaeljs.v8.Native, HostOps } {
         let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?

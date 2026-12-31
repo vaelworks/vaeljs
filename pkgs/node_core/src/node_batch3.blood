@@ -1667,44 +1667,6 @@ export class ClientRequest extends OutgoingMessage {
       if (!result || typeof result !== "object") { failInproc(_makeErr("aborted", "ECONNRESET")); return; }
       let statusCode = Math.trunc(Number(result.status));
       if (!(statusCode >= 100 && statusCode <= 999)) { failInproc(_makeErr("aborted", "ECONNRESET")); return; }
-      {
-        const _srcH = result.headers && typeof result.headers === "object" ? result.headers : {};
-        const _hks = _objKeys(_srcH);
-        for (let _hi = 0; _hi < _hks.length; _hi++) {
-          const _hk = _hks[_hi];
-          const _hv = _srcH[_hk];
-          try {
-            validateHeaderName(_hk);
-            if (Array.isArray(_hv)) {
-              for (let _vi = 0; _vi < _hv.length; _vi++) validateHeaderValue(_hk, _hv[_vi]);
-            } else {
-              validateHeaderValue(_hk, _hv);
-            }
-          } catch {
-            failInproc(_makeErr("aborted", "HPE_INVALID_HEADER_TOKEN"));
-            return;
-          }
-        }
-      }
-      settled = true;
-      this._inprocActive = false;
-      clearInprocTimer();
-      this._removeSignalListener();
-      const rawBody = result.bodyBytes;
-      let bodyBytes = Buffer.alloc(0);
-      if (rawBody instanceof Uint8Array) bodyBytes = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
-      else if (rawBody instanceof ArrayBuffer) bodyBytes = Buffer.from(rawBody);
-      else if (typeof rawBody === "string" && rawBody.length > 0) bodyBytes = Buffer.from(rawBody, "utf8");
-      else if (rawBody !== undefined && rawBody !== null && rawBody.length > 0) bodyBytes = Buffer.from(rawBody);
-      const res = new IncomingMessage(this.socket);
-      res.statusCode = statusCode;
-      res.statusMessage = STATUS_CODES[statusCode] || "";
-      res.httpVersion = "1.1";
-      res.httpVersionMajor = 1;
-      res.httpVersionMinor = 1;
-      const headers = Object.create(null);
-      const headersDistinct = Object.create(null);
-      const rawHeaders = [];
       const srcHeaders = result.headers && typeof result.headers === "object" ? result.headers : {};
       // Prefer explicit headerPairs (one entry per repeated header, e.g.
       // set-cookie); otherwise expand array values from the headers
@@ -1727,6 +1689,37 @@ export class ClientRequest extends OutgoingMessage {
           }
         }
       }
+      // Validate EVERY pair that will populate IncomingMessage, so invalid
+      // names or CRLF in headerPairs cannot bypass HPE_INVALID_HEADER_TOKEN.
+      for (let _hi = 0; _hi < srcPairs.length; _hi++) {
+        try {
+          validateHeaderName(srcPairs[_hi][0]);
+          validateHeaderValue(srcPairs[_hi][0], srcPairs[_hi][1]);
+        } catch {
+          failInproc(_makeErr("aborted", "HPE_INVALID_HEADER_TOKEN"));
+          return;
+        }
+      }
+      settled = true;
+      this._inprocActive = false;
+      clearInprocTimer();
+      this._removeSignalListener();
+      const rawBody = result.bodyBytes;
+      let bodyBytes = Buffer.alloc(0);
+      if (rawBody instanceof Uint8Array) bodyBytes = Buffer.from(rawBody.buffer, rawBody.byteOffset, rawBody.byteLength);
+      else if (rawBody instanceof ArrayBuffer) bodyBytes = Buffer.from(rawBody);
+      else if (typeof rawBody === "string" && rawBody.length > 0) bodyBytes = Buffer.from(rawBody, "utf8");
+      else if (rawBody !== undefined && rawBody !== null && rawBody.length > 0) bodyBytes = Buffer.from(rawBody);
+      const res = new IncomingMessage(this.socket);
+      res.statusCode = statusCode;
+      res.statusMessage = STATUS_CODES[statusCode] || "";
+      res.httpVersion = "1.1";
+      res.httpVersionMajor = 1;
+      res.httpVersionMinor = 1;
+      const headers = Object.create(null);
+      const headersDistinct = Object.create(null);
+      const rawHeaders = [];
+      // srcPairs was constructed and validated above, before this point.
       for (let hi = 0; hi < srcPairs.length; hi++) {
         const rawName = srcPairs[hi][0];
         if (_lower(rawName) === "transfer-encoding") continue;

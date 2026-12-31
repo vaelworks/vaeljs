@@ -640,7 +640,7 @@ priv fn canonicalize_dir(path: str) -> str needs { std.sys.Fs } fails { Error } 
     std.path.resolve(candidate) catch {
         std.sys.IoError { .. } => {
             let exists = std.sys.Fs.exists(candidate) catch {
-                std.sys.IoError { .. } => false,
+                std.sys.IoError { .. } => fail Error.Io { path: candidate.clone(), detail: "failed to stat path" },
             }
             if exists {
                 fail Error.Io { path: candidate.clone(), detail: "failed to resolve path" }
@@ -677,7 +677,7 @@ priv fn check_member_target_contained(check: MemberTargetCheck) -> () needs { st
     // escape: when the joined target exists on disk, resolve it fully
     // and require containment under the canonical workspace root.
     let target_exists = std.sys.Fs.exists(joined) catch {
-        std.sys.IoError { .. } => false,
+        std.sys.IoError { .. } => fail Error.Io { path: joined.clone(), detail: "failed to stat path" },
     }
     if target_exists {
         let resolved_target = std.path.resolve(joined) catch {
@@ -806,6 +806,10 @@ priv fn expand_workspace_exports(mut m: Manifest, root_dir: str) needs { std.sys
             }
             let .Some(member_path) = manifest_file_in(member_dir) else {
                 continue
+            }
+            let canon_member_path = canonicalize_dir(member_path)?
+            if !dir_contains(canon_root, canon_member_path, false) {
+                fail Error.InvalidManifest { detail: "workspace member manifest escapes the workspace root through a symlink" }
             }
             let member = parse_manifest_file_no_expand(member_path)?
             let .Some(member_name) = member.name.clone() else {

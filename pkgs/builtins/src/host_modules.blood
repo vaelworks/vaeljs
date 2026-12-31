@@ -2071,7 +2071,9 @@ export function realpathSync(path) {
   try {
     const nativeReal = _op(39, "realpath", p);
     if (typeof nativeReal === "string" && nativeReal) return nativeReal;
-  } catch {}
+  } catch (realpathErr) {
+    if (realpathErr && (realpathErr.code === "VAEL_PERMISSION_DENIED" || String(realpathErr.message ? realpathErr.message : realpathErr).indexOf("VAEL_PERMISSION_DENIED") !== -1)) throw realpathErr;
+  }
   if (!_isWin) {
     try {
       const r = _runCmd("realpath -- " + _quoteArg(p));

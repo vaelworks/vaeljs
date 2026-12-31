@@ -435,6 +435,16 @@ test "manifest from_path rejects symlinked member directory and export target es
         let rejected_target = try { let _ = Manifest.from_path("$base/root2/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
         assert(rejected_target)
 
+        // Member directory is real and inside the workspace, but its
+        // manifest file itself is a symlink pointing outside the root:
+        // containment must be checked before the manifest is read.
+        std.sys.Fs.make_dir_all("$base/root3/packages/good")?
+        std.sys.write_text("$base/root3/vael.jsonc", "{\"name\":\"root\",\"workspaces\":[\"packages/*\"]}")?
+        std.sys.write_text("$base/outside-manifest.jsonc", "{\"name\":\"evil\",\"exports\":{\".\":\"./mod.ts\"}}")?
+        std.sys.Fs.symlink("$base/outside-manifest.jsonc", "$base/root3/packages/good/vael.jsonc")?
+        let rejected_manifest = try { let _ = Manifest.from_path("$base/root3/vael.jsonc")?; false } catch { Error.InvalidManifest { .. } => true, _ => ? }
+        assert(rejected_manifest)
+
         std.sys.Fs.remove_tree(base)?
     }
 }
