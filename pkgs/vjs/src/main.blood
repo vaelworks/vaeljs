@@ -21,7 +21,7 @@ Usage:
   vjs db <parse|redact|migration> <arg>
   vjs repl
   vjs types [--out <dir>]
-  vjs lsp [--fallback <cmd>] [--fallback-ts] [--enable-path <path>] [--disable-path <path>]
+  vjs lsp [--fallback <cmd>] [--fallback-arg <arg>] [--fallback-ts] [--enable-path <path>] [--disable-path <path>] [-- <cmd> [args...]]
   vjs --version | --help
 
 Options:
@@ -51,17 +51,6 @@ Options:
                       trailing arguments after <file> or `-`
                       (optionally separated by `--`) are passed to
                       the script as process.argv[2...]
-"""
-
-priv const LSP_USAGE: str = """
-usage: vjs lsp [--fallback <cmd>] [--fallback-arg <arg>] [--fallback-ts] [--enable-path <path>] [--disable-path <path>]
-
-  --fallback <cmd>       External TS/JS language server command (spaces split it,
-                         e.g. --fallback "vtsls --stdio")
-  --fallback-arg <arg>   Additional fallback argument (repeatable)
-  --fallback-ts          Auto-detect vtsls, typescript-language-server, then tsc on PATH
-  --enable-path <path>   Route only paths under <path> to VaelJS (repeatable)
-  --disable-path <path>  Route paths under <path> to the fallback server (repeatable)
 """
 
 priv fn write_line(s: str) needs { std.sys.Stdio } {
@@ -654,80 +643,13 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     }
 
     if first == "lsp" {
-        let fallback_cmd = Vec.new<str>()
-        let enable_paths = Vec.new<str>()
-        let disable_paths = Vec.new<str>()
-        let auto_ts = false
+        let rest = Vec.new<str>()
         let idx: u64 = 1
         while idx < raw_args.len() {
-            let a = raw_args.get(idx) ?? ""
-            if a == "--help" || a == "-h" {
-                write_line(LSP_USAGE)
-                return 0u8
-            } else if a == "--" {
-                idx += 1
-                while idx < raw_args.len() {
-                    fallback_cmd.push(raw_args.get(idx) ?? "")
-                    idx += 1
-                }
-                break
-            } else if a == "--fallback" {
-                if idx + 1 >= raw_args.len() {
-                    std.sys.Stdio.eprintln("vjs lsp: --fallback requires a value")
-                    write_line(LSP_USAGE)
-                    return 2u8
-                }
-                fallback_cmd = vaeljs.lsp.split_spaces(raw_args.get(idx + 1) ?? "")
-                idx += 2
-                continue
-            } else if a == "--fallback-arg" {
-                if idx + 1 >= raw_args.len() {
-                    std.sys.Stdio.eprintln("vjs lsp: --fallback-arg requires a value")
-                    write_line(LSP_USAGE)
-                    return 2u8
-                }
-                fallback_cmd.push(raw_args.get(idx + 1) ?? "")
-                idx += 2
-                continue
-            } else if a == "--fallback-ts" {
-                auto_ts = true
-            } else if a == "--enable-path" {
-                if idx + 1 >= raw_args.len() {
-                    std.sys.Stdio.eprintln("vjs lsp: --enable-path requires a value")
-                    write_line(LSP_USAGE)
-                    return 2u8
-                }
-                enable_paths.push(raw_args.get(idx + 1) ?? "")
-                idx += 2
-                continue
-            } else if a == "--disable-path" {
-                if idx + 1 >= raw_args.len() {
-                    std.sys.Stdio.eprintln("vjs lsp: --disable-path requires a value")
-                    write_line(LSP_USAGE)
-                    return 2u8
-                }
-                disable_paths.push(raw_args.get(idx + 1) ?? "")
-                idx += 2
-                continue
-            } else if a.starts_with("-") {
-                std.sys.Stdio.eprintln("vjs lsp: unknown flag '$a'")
-                write_line(LSP_USAGE)
-                return 2u8
-            } else {
-                std.sys.Stdio.eprintln("vjs lsp: unexpected argument '$a'")
-                write_line(LSP_USAGE)
-                return 2u8
-            }
+            rest.push(raw_args.get(idx) ?? "")
             idx += 1
         }
-        let cfg = vaeljs.lsp.LspRoutingConfig {
-            workspace_root: .None,
-            enable_paths: enable_paths,
-            disable_paths: disable_paths,
-            fallback_cmd: fallback_cmd,
-            auto_fallback_ts: auto_ts,
-        }
-        return vaeljs.lsp.run_stdio_lsp(cfg)
+        return vaeljs.lsp.run_lsp_cli("vjs", rest)
     }
 
     if first == "install" {

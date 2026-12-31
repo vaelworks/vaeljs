@@ -30,6 +30,10 @@ test "uri_to_path decodes escapes and Windows drive prefixes" {
     assert(uri_to_path("file:///home/a%20b/c.ts") == "/home/a b/c.ts")
     assert(uri_to_path("file:///C:/work/a.ts") == "C:/work/a.ts")
     assert(uri_to_path("file:///w/src/vael/app.ts") == "/w/src/vael/app.ts")
+    assert(uri_to_path("file:///w/a.ts?query=1#frag") == "/w/a.ts")
+    assert(uri_to_path("file:/w/a.ts#frag") == "/w/a.ts")
+    assert(uri_to_path("file:/C:/work/a.ts?q=1") == "C:/work/a.ts")
+    assert(uri_to_path("file:///w/a%00.ts") == "")
 }
 
 test "route_uri always routes VaelJS files to Vael even when disabled" {
@@ -40,6 +44,8 @@ test "route_uri always routes VaelJS files to Vael even when disabled" {
         assert(route_uri(cfg, "file:///w/A.VJS", .None) == .Vael)
         assert(route_uri(cfg, "file:///w/vael.jsonc", .None) == .Vael)
         assert(route_uri(cfg, "file:///w/vael.json", .None) == .Vael)
+        assert(route_uri(cfg, "file:///w/vaeljs.jsonc", .None) == .Vael)
+        assert(route_uri(cfg, "file:///w/vaeljs.json", .None) == .Vael)
         assert(route_uri(cfg, "file:///w/a.ts", .None) == .Fallback)
     }
 }
@@ -81,7 +87,10 @@ test "route_uri walks ancestors for vael.jsonc and honors vael: imports" {
         std.sys.write_text("/vael_dir/vael.jsonc", "{}")?
         let cfg = cfg_with("/vael_dir")
         assert(route_uri(cfg, "file:///vael_dir/sub/a.ts", .None) == .Vael)
-        assert(route_uri(cfg, "file:///node_dir/b.ts", .None) == .Fallback)
+        assert(route_uri(cfg, "file:///node_dir/b.ts", .None) == .Vael)
+        let with_fallback = cfg_with("/vael_dir")
+        with_fallback.fallback_cmd = str_vec(["vtsls", "--stdio"])
+        assert(route_uri(with_fallback, "file:///node_dir/b.ts", .None) == .Fallback)
         let bare = LspRoutingConfig.new()
         assert(route_uri(bare, "file:///elsewhere/a.ts", .Some("import \"vael:fs\"")) == .Vael)
         assert(route_uri(bare, "file:///vael_dir/sub/a.ts", .None) == .Vael)
@@ -122,7 +131,8 @@ test "vael.jsonc lsp section loads with comments stripped safely" {
               /* "enablePaths": ["/wrong-two"] */
               "lsp": {
                 "enablePaths": ["src/vael"], // trailing comment
-                "fallback": ["vtsls", "--stdio"]
+                "fallback": ["vtsls", "--stdio"],
+                "autoFallbackTs": true
               }
             }
             """,
@@ -131,19 +141,24 @@ test "vael.jsonc lsp section loads with comments stripped safely" {
         assert(cfg.enable_paths.contains("src/vael"))
         assert(!cfg.enable_paths.contains("/wrong-two"))
         assert(!cfg.disable_paths.contains("/wrong"))
-        assert(cfg.fallback_cmd.len() == 2 && cfg.fallback_cmd[0] == "vtsls")
+        assert(cfg.fallback_cmd.is_empty())
+        assert(!cfg.auto_fallback_ts)
     }
 }
 
-test "strip_json_comments preserves strings and resolve splits single command strings" {
+test "strip_json_comments preserves strings and resolve keeps command entries verbatim" {
     let stripped = strip_json_comments("{\"a\":\"http://x\"} // gone\n")
     assert(stripped.contains("\"http://x\""))
     assert(!stripped.contains("gone"))
     provide { std.sys.Host } {
         let cfg = cfg_with("/w")
-        cfg.fallback_cmd = str_vec(["vtsls --stdio"])
+        cfg.fallback_cmd = str_vec(["/path with spaces/vtsls", "--stdio"])
         let resolved = resolve_fallback_cmd(cfg)
-        assert(resolved.len() == 2 && resolved[0] == "vtsls" && resolved[1] == "--stdio")
+        assert(resolved.len() == 2 && resolved[0] == "/path with spaces/vtsls" && resolved[1] == "--stdio")
+        let single = cfg_with("/w")
+        single.fallback_cmd = str_vec(["/path with spaces/vtsls"])
+        let resolved_single = resolve_fallback_cmd(single)
+        assert(resolved_single.len() == 1 && resolved_single[0] == "/path with spaces/vtsls")
     }
 }
 
@@ -208,8 +223,13 @@ while True:
         send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri, 'diagnostics': [{'severity': 2, 'message': 'mock-diag'}]}})
     elif method == 'textDocument/hover':
         uri = msg['params']['textDocument']['uri']
+        send({'jsonrpc': '2.0', 'id': ident, 'method': 'window/workDoneProgress/create', 'params': {'token': 'srv-req-1'}})
         send({'jsonrpc': '2.0', 'method': 'textDocument/publishDiagnostics', 'params': {'uri': uri, 'diagnostics': [{'severity': 2, 'message': 'mock-hover-diag'}]}})
         send({'jsonrpc': '2.0', 'id': ident, 'result': {'contents': {'kind': 'markdown', 'value': 'mock-hover'}}})
+    elif method is None and ident is not None:
+        send({'jsonrpc': '2.0', 'method': 'mock/editorResponseReceived', 'params': {'forId': ident}})
+    elif method == 'test/kill':
+        break
     elif method == 'shutdown':
         send({'jsonrpc': '2.0', 'id': ident, 'result': None})
     elif method == 'exit':
@@ -235,18 +255,30 @@ while True:
             let ts_open = sess.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"$ts_uri\",\"text\":\"export const plain: number = 1;\"}}}")
             assert(sess.fallback_running())
             assert(sess.fallback_pid() > 0u32)
-            assert(joined_bodies(ts_open).contains("mock-diag"))
+            assert(joined_bodies(ts_open).contains("\"message\":\"mock-diag\""))
+
+            let editor_resp_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"id\":\"srv-req-1\",\"result\":null}")
+            assert(editor_resp_out.is_empty())
+            assert(sess.fallback_running())
 
             let hover_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"id\":77,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$ts_uri\"},\"position\":{\"line\":0,\"character\":14}}}")
             let hover_text = joined_bodies(hover_out)
-            assert(hover_text.contains("mock-hover-diag"))
-            assert(hover_text.contains("mock-hover"))
+            assert(hover_text.contains("window/workDoneProgress/create"))
+            assert(hover_text.contains("mock/editorResponseReceived"))
+            assert(hover_text.contains("\"message\":\"mock-hover-diag\""))
+            assert(hover_text.contains("\"value\":\"mock-hover\""))
             assert(hover_text.contains("\"id\":77"))
 
             let vael_hover = sess.handle_message("{\"jsonrpc\":\"2.0\",\"id\":78,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"$vts_uri\"},\"position\":{\"line\":1,\"character\":12}}}")
             let vael_hover_text = joined_bodies(vael_hover)
             assert(vael_hover_text.contains("\"id\":78"))
             assert(vael_hover_text.contains("greet"))
+
+            let kill_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"id\":55,\"method\":\"test/kill\",\"params\":{\"textDocument\":{\"uri\":\"$ts_uri\"}}}")
+            let kill_text = joined_bodies(kill_out)
+            assert(kill_text.contains("\"id\":55"))
+            assert(kill_text.contains("\"result\":null"))
+            assert(!sess.fallback_running())
 
             let shut_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"id\":99,\"method\":\"shutdown\"}")
             assert(joined_bodies(shut_out).contains("\"id\":99"))
@@ -258,8 +290,208 @@ while True:
             LspProxySession.close_fallback(move sess)
             }
             .None => {
-                assert(std.sys.which("python3", .BinaryOnly).is_none())
+                assert(false)
             }
         }
+    }
+}
+
+test "byte framing survives split multi-byte UTF-8 across chunk boundaries" {
+    let body = "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"text\":\"héllo 😀\"}}"
+    let frame = encode_frame(body)
+    let full = std.bytes.Bytes.with_capacity(frame.len())
+    full.push_str(frame)
+    let cut: u64 = 0
+    for i in 0..full.len() {
+        if full.byte(i) == 0xC3u8 {
+            cut = i + 1
+            break
+        }
+    }
+    assert(cut > 0u64)
+    let partial = std.bytes.Bytes.with_capacity(cut)
+    partial.push_bytes(full.slice_mut(0, cut))
+    let (code1, body1, consumed1) = decode_next_frame_bytes(mut partial, 0)
+    assert(code1 == 1u32 && body1.is_empty() && consumed1 == 0u64)
+    partial.push_bytes(full.slice_mut(cut, full.len()))
+    let (code2, body2, consumed2) = decode_next_frame_bytes(mut partial, 0)
+    assert(code2 == 0u32 && body2 == body && consumed2 == full.len())
+
+    let mixed = std.bytes.Bytes.new()
+    mixed.push_str("cOnTeNt-LeNgTh: 2\r\n\r\n{}")
+    let (code3, body3, consumed3) = decode_next_frame_bytes(mut mixed, 0)
+    assert(code3 == 0u32 && body3 == "{}" && consumed3 == mixed.len())
+
+    let big_header = std.bytes.Bytes.new()
+    big_header.push_str("X-Pad: ")
+    for _i in 0..(17 * 1024) {
+        big_header.push_byte('a')
+    }
+    let (code4, body4, consumed4) = decode_next_frame_bytes(mut big_header, 0)
+    assert(code4 == 2u32 && body4.is_empty() && consumed4 == 0u64)
+
+    let huge_body = std.bytes.Bytes.new()
+    huge_body.push_str("Content-Length: 16777217\r\n\r\n{}")
+    let (code5, body5, consumed5) = decode_next_frame_bytes(mut huge_body, 0)
+    assert(code5 == 2u32 && body5.is_empty() && consumed5 == 0u64)
+}
+
+test "fallback response matching requires a missing method field" {
+    assert(!is_fallback_response("{\"jsonrpc\":\"2.0\",\"id\":\"77\",\"method\":\"window/workDoneProgress/create\",\"params\":{}}", "\"77\""))
+    assert(is_fallback_response("{\"jsonrpc\":\"2.0\",\"id\":77,\"result\":{}}", "77"))
+    assert(!is_fallback_response("{\"jsonrpc\":\"2.0\",\"id\":78,\"result\":{}}", "77"))
+}
+
+test "depth-1 extraction ignores nested lsp and fallback keys" {
+    let base = LspRoutingConfig.new()
+    let nested = apply_routing_options(base, "{\"tasks\":{\"lsp\":{\"enablePaths\":[\"evil\"],\"fallback\":[\"evil\"]},\"enablePaths\":[\"evil2\"]}}")
+    assert(nested.enable_paths.is_empty())
+    assert(nested.fallback_cmd.is_empty())
+    let top = apply_routing_options(base, "{\"lsp\":{\"enablePaths\":[\"ok\"]},\"tasks\":{\"lsp\":{\"enablePaths\":[\"evil\"]}}}")
+    assert(top.enable_paths.contains("ok"))
+    assert(!top.enable_paths.contains("evil"))
+}
+
+test "workspace manifest fallback keys are ignored for security" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/ws2")?
+        std.sys.write_text("/ws2/vael.jsonc", "{\"lsp\":{\"enablePaths\":[\"ok\"],\"fallback\":[\"evil\"],\"autoFallbackTs\":true}}")?
+        let cfg = load_vael_config_at(cfg_with("/ws2"), "/ws2")
+        assert(cfg.enable_paths.contains("ok"))
+        assert(cfg.fallback_cmd.is_empty())
+        assert(!cfg.auto_fallback_ts)
+    }
+}
+
+test "vaeljs.jsonc ancestor detection and manifest load order" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/vu/sub")?
+        std.sys.write_text("/vu/vaeljs.jsonc", "{\"lsp\":{\"enablePaths\":[\"from-vaeljs\"]}}")?
+        std.sys.write_text("/vu/vael.jsonc", "{\"lsp\":{\"enablePaths\":[\"from-vael\"]}}")?
+        let cfg = cfg_with("/vu")
+        cfg.fallback_cmd = str_vec(["vtsls", "--stdio"])
+        assert(route_uri(cfg, "file:///vu/sub/a.ts", .None) == .Vael)
+        let loaded = load_vael_config_at(cfg_with("/vu"), "/vu")
+        assert(loaded.enable_paths.contains("from-vaeljs"))
+        assert(!loaded.enable_paths.contains("from-vael"))
+    }
+}
+
+test "bare lsp without fallback routes standalone ts to Vael" {
+    provide { std.sys.MemFs } {
+        assert(route_uri(cfg_with("/bare"), "file:///bare/a.ts", .None) == .Vael)
+        assert(route_uri(cfg_with("/bare"), "file:///bare/a.js", .None) == .Vael)
+        let with_cmd = cfg_with("/bare")
+        with_cmd.fallback_cmd = str_vec(["vtsls", "--stdio"])
+        assert(route_uri(with_cmd, "file:///bare/a.ts", .None) == .Fallback)
+        let with_auto = cfg_with("/bare")
+        with_auto.auto_fallback_ts = true
+        assert(route_uri(with_auto, "file:///bare/a.ts", .None) == .Fallback)
+        let disabled = cfg_with("/bare")
+        disabled.disable_paths = str_vec(["."])
+        assert(route_uri(disabled, "file:///bare/a.ts", .None) == .Fallback)
+    }
+}
+
+test "dot route entries match everything under the workspace root" {
+    assert(path_matches_route_prefix("/w/a/b.ts", ".", .Some("/w")))
+    assert(!path_matches_route_prefix("/other/b.ts", ".", .Some("/w")))
+    assert(path_matches_route_prefix("/any/b.ts", ".", .None))
+    assert(path_matches_route_prefix("/w/a/b.ts", "./", .Some("/w")))
+    let parsed = apply_routing_options(LspRoutingConfig.new(), "{\"enablePaths\":[\".\"]}")
+    assert(parsed.enable_paths.contains("."))
+    provide { std.sys.MemFs } {
+        let cfg = cfg_with("/w")
+        cfg.enable_paths = str_vec(["."])
+        cfg.fallback_cmd = str_vec(["vtsls", "--stdio"])
+        assert(route_uri(cfg, "file:///w/a.ts", .None) == .Vael)
+    }
+}
+
+test "didChangeConfiguration preserves CLI precedence and recovers fallback" {
+    provide { std.sys.Host } {
+        let pinned = cfg_with("/w")
+        pinned.fallback_cmd = str_vec(["cli-vtsls", "--stdio"])
+        pinned.enable_paths = str_vec(["cli-enable"])
+        let sess = LspProxySession.new(pinned)
+        sess.fallback_unavailable = true
+        sess.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{\"lsp\":{\"enablePaths\":[\"evil\"],\"fallback\":[\"evil-cmd\"]}}}}")
+        assert(sess.cfg.fallback_cmd.len() == 2 && sess.cfg.fallback_cmd[0] == "cli-vtsls")
+        assert(sess.cfg.enable_paths.contains("cli-enable"))
+        assert(sess.fallback_unavailable)
+        LspProxySession.close_fallback(move sess)
+
+        let sess2 = LspProxySession.new(cfg_with("/w"))
+        sess2.fallback_unavailable = true
+        sess2.fallback_announced = true
+        sess2.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeConfiguration\",\"params\":{\"settings\":{\"lsp\":{\"fallback\":[\"vtsls\",\"--stdio\"]}}}}")
+        assert(!sess2.fallback_unavailable)
+        assert(!sess2.fallback_announced)
+        assert(sess2.cfg.fallback_cmd.len() == 2 && sess2.cfg.fallback_cmd[0] == "vtsls")
+        LspProxySession.close_fallback(move sess2)
+    }
+}
+
+test "proxy fails safe with empty diagnostics when fallback cannot spawn" {
+    provide { std.sys.Host } {
+        let cfg = cfg_with("/w")
+        cfg.fallback_cmd = str_vec(["nonexistent-v83-lsp-xyz", "--stdio"])
+        let sess = LspProxySession.new(cfg)
+        let open_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/plain.ts\",\"text\":\"export const n: number = 1;\"}}}")
+        let open_text = joined_bodies(open_out)
+        assert(open_text.contains("publishDiagnostics"))
+        assert(open_text.contains("file:///w/plain.ts"))
+        assert(!sess.fallback_running())
+        let hover_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"textDocument/hover\",\"params\":{\"textDocument\":{\"uri\":\"file:///w/plain.ts\"},\"position\":{\"line\":0,\"character\":1}}}")
+        let hover_text = joined_bodies(hover_out)
+        assert(hover_text.contains("\"id\":42"))
+        assert(hover_text.contains("\"result\":null"))
+        LspProxySession.close_fallback(move sess)
+    }
+}
+
+test "lsp CLI parsing supports equals forms and verbatim dashdash commands" {
+    provide { std.sys.Host } {
+        let (code1, cfg1) = parse_lsp_cli_args("vjs-lite", str_vec(["--fallback=vtsls --stdio"]))
+        assert(code1 == 0u8)
+        match cfg1 {
+            .Some(c) => assert(c.fallback_cmd.len() == 2 && c.fallback_cmd[0] == "vtsls" && c.fallback_cmd[1] == "--stdio"),
+            .None => assert(false),
+        }
+
+        let (code2, cfg2) = parse_lsp_cli_args("vjs-lite", str_vec(["--fallback", "/path with spaces/vtsls", "--fallback-arg=--stdio"]))
+        assert(code2 == 0u8)
+        match cfg2 {
+            .Some(c) => assert(c.fallback_cmd.len() == 2 && c.fallback_cmd[0] == "/path with spaces/vtsls" && c.fallback_cmd[1] == "--stdio"),
+            .None => assert(false),
+        }
+
+        let (code3, cfg3) = parse_lsp_cli_args("vjs-lite", str_vec(["--", "/path with spaces/vtsls", "--stdio"]))
+        assert(code3 == 0u8)
+        match cfg3 {
+            .Some(c) => assert(c.fallback_cmd.len() == 2 && c.fallback_cmd[0] == "/path with spaces/vtsls"),
+            .None => assert(false),
+        }
+
+        let (code4, cfg4) = parse_lsp_cli_args("vjs-lite", str_vec(["--fallback", ""]))
+        assert(code4 == 2u8 && cfg4.is_none())
+        let (code5, cfg5) = parse_lsp_cli_args("vjs-lite", str_vec(["--fallback="]))
+        assert(code5 == 2u8 && cfg5.is_none())
+        let (code6, cfg6) = parse_lsp_cli_args("vjs-lite", str_vec(["--bogus"]))
+        assert(code6 == 2u8 && cfg6.is_none())
+        let (code7, cfg7) = parse_lsp_cli_args("vjs-lite", str_vec(["--help"]))
+        assert(code7 == 0u8 && cfg7.is_none())
+
+        let (code8, cfg8) = parse_lsp_cli_args("vjs-lite", str_vec(["--enable-path=.", "--disable-path=legacy", "--fallback-ts"]))
+        assert(code8 == 0u8)
+        match cfg8 {
+            .Some(c) => assert(c.enable_paths.contains(".") && c.disable_paths.contains("legacy") && c.auto_fallback_ts),
+            .None => assert(false),
+        }
+
+        assert(run_lsp_cli("vjs-lite", str_vec(["--fallback", ""])) == 2u8)
+        assert(run_lsp_cli("vjs-lite", str_vec(["--unknown-flag"])) == 2u8)
+        assert(lsp_cli_usage("vjs-lite").starts_with("usage: vjs-lite lsp"))
+        assert(lsp_cli_usage("vjs").starts_with("usage: vjs lsp"))
     }
 }
