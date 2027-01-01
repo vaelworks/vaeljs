@@ -7829,11 +7829,22 @@ function _staticIsContained(st, filePath) {
   }
 }
 
+function _staticRealBaseIsDotfile(filePath) {
+  try {
+    const real = String(globalThis.__vael_op(39, "realpath", String(filePath)));
+    const base = real.slice(real.lastIndexOf("/") + 1);
+    return base.charAt(0) === "." && base.length > 1;
+  } catch (e) {
+    return false;
+  }
+}
+
 function _staticTryRead(st, filePath) {
   try {
     const info = _staticStatSync(filePath);
     if (!info || !info.isFile) return null;
     if (!_staticIsContained(st, filePath)) return null;
+    if (st.options && st.options.dotfiles !== true && _staticRealBaseIsDotfile(filePath)) return null;
     return _staticReadFileSync(filePath);
   } catch (e) {
     return null;
@@ -7844,7 +7855,7 @@ async function _serveStatic(st, pathname) {
   const prefix = _normalizeStaticPrefix(st.prefix || "");
   const relRaw = pathname.slice(prefix.length);
   let rel = relRaw;
-  try { rel = decodeURIComponent(relRaw); } catch (e) {}
+  try { rel = decodeURIComponent(relRaw); } catch (e) { return _errorToResponse(new HttpError(400, "bad request", "BAD_REQUEST")); }
   if (_staticHasForbiddenChars(rel)) return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
   const segments = rel.split("/");
   for (let i = 0; i < segments.length; i++) {
@@ -7872,7 +7883,7 @@ async function _serveStatic(st, pathname) {
   const dot = filePath.lastIndexOf(".");
   const ext = dot === -1 ? "" : filePath.slice(dot).toLowerCase();
   const ct = _STATIC_TYPES[ext] || "application/octet-stream";
-  return new HttpResponse(200, [["content-type", ct]], _toBodyBytes(bytes));
+  return new HttpResponse(200, [["content-type", ct], ["x-content-type-options", "nosniff"]], _toBodyBytes(bytes));
 }
 
 export function createRouter() {

@@ -4,6 +4,13 @@ namespace vaeljs.ecosystem
 
 priv const MAX_TMPL_DEPTH: u64 = 64
 
+/// Maximum total template execution steps (token visits plus loop
+/// iterations) across one render; bounds loop-amplification attacks.
+pub const MAX_TMPL_STEPS: u64 = 100_000
+
+/// Maximum rendered template output size (16 MiB).
+pub const MAX_TMPL_OUTPUT_BYTES: u64 = 16 * 1024 * 1024
+
 @derive(Copy, Eq, Show)
 priv enum TmplTokenKind {
     Text,
@@ -586,6 +593,7 @@ priv fn exec_tokens(
     sprig: bool,
     hermetic: bool,
     depth: u64,
+    mut budget: u64,
     mut out: std.bytes.Bytes,
 ) needs { std.sys.Env } fails { Error } {
     if depth > MAX_TMPL_DEPTH {
@@ -593,6 +601,13 @@ priv fn exec_tokens(
     }
     let i = start
     while i < end {
+        if budget == 0u64 {
+            fail Error { message: "template error: execution step budget exceeded" }
+        }
+        budget -= 1
+        if out.len() > MAX_TMPL_OUTPUT_BYTES {
+            fail Error { message: "template error: output exceeds 16 MiB limit" }
+        }
         let tok = tokens[i]
         if tok.kind == .Text {
             out.push_str(tok.text)
@@ -628,7 +643,7 @@ priv fn exec_tokens(
                 let b_end = if b_idx + 1 < branch_starts.len() { branch_starts[b_idx + 1] } else { end_idx }
                 let b_act = tokens[b_tok].text
                 if b_act == "else" {
-                    exec_tokens(tokens, b_tok + 1, b_end, dot, root, sprig, hermetic, depth + 1, mut out)?
+                    exec_tokens(tokens, b_tok + 1, b_end, dot, root, sprig, hermetic, depth + 1, mut budget, mut out)?
                     break
                 }
                 let cond_expr = if b_act.starts_with("if ") {
@@ -638,7 +653,7 @@ priv fn exec_tokens(
                 }
                 let cond_val = eval_pipeline(cond_expr, dot, root, sprig, hermetic)?
                 if json_is_truthy(cond_val) {
-                    exec_tokens(tokens, b_tok + 1, b_end, dot, root, sprig, hermetic, depth + 1, mut out)?
+                    exec_tokens(tokens, b_tok + 1, b_end, dot, root, sprig, hermetic, depth + 1, mut budget, mut out)?
                     break
                 }
             }
@@ -651,9 +666,9 @@ priv fn exec_tokens(
             let val = eval_pipeline(expr, dot, root, sprig, hermetic)?
             if json_is_truthy(val) {
                 let body_end = else_opt ?? end_idx
-                exec_tokens(tokens, i + 1, body_end, val, root, sprig, hermetic, depth + 1, mut out)?
+                exec_tokens(tokens, i + 1, body_end, val, root, sprig, hermetic, depth + 1, mut budget, mut out)?
             } else if else_opt is .Some(e_idx) {
-                exec_tokens(tokens, e_idx + 1, end_idx, dot, root, sprig, hermetic, depth + 1, mut out)?
+                exec_tokens(tokens, e_idx + 1, end_idx, dot, root, sprig, hermetic, depth + 1, mut budget, mut out)?
             }
             i = end_idx + 1
             continue
@@ -668,23 +683,31 @@ priv fn exec_tokens(
                 .List { .. } => {
                     let count = val.len()
                     for idx in 0..count {
+                        if budget == 0u64 {
+                            fail Error { message: "template error: execution step budget exceeded" }
+                        }
+                        budget -= 1
                         ran = true
                         let item = val.at(idx) catch { NotFound { .. } => std.json.Value.Null }
-                        exec_tokens(tokens, i + 1, body_end, item, root, sprig, hermetic, depth + 1, mut out)?
+                        exec_tokens(tokens, i + 1, body_end, item, root, sprig, hermetic, depth + 1, mut budget, mut out)?
                     }
                 }
                 .Object { keys, .. } => {
                     for idx in 0..keys.len() {
+                        if budget == 0u64 {
+                            fail Error { message: "template error: execution step budget exceeded" }
+                        }
+                        budget -= 1
                         ran = true
                         let item = val.get(keys[idx]) catch { NotFound { .. } => std.json.Value.Null }
-                        exec_tokens(tokens, i + 1, body_end, item, root, sprig, hermetic, depth + 1, mut out)?
+                        exec_tokens(tokens, i + 1, body_end, item, root, sprig, hermetic, depth + 1, mut budget, mut out)?
                     }
                 }
                 _ => {}
             }
             if !ran {
                 if else_opt is .Some(e_idx) {
-                    exec_tokens(tokens, e_idx + 1, end_idx, dot, root, sprig, hermetic, depth + 1, mut out)?
+                    exec_tokens(tokens, e_idx + 1, end_idx, dot, root, sprig, hermetic, depth + 1, mut budget, mut out)?
                 }
             }
             i = end_idx + 1
@@ -723,6 +746,7 @@ pub fn render_template_with_options(
     }
     let tokens = tokenize_template(tmpl)?
     let out = std.bytes.Bytes.with_capacity(tmpl.len() + 32)
-    exec_tokens(tokens, 0, tokens.len(), data, data, options.sprig, options.hermetic, 0, mut out)?
+    let budget: u64 = MAX_TMPL_STEPS
+    exec_tokens(tokens, 0, tokens.len(), data, data, options.sprig, options.hermetic, 0, mut budget, mut out)?
     out.to_str() ?? ""
 }

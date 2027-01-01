@@ -81,3 +81,47 @@ test "permissions enforce allow-all, deny-all, and allow-lists" {
     all.check_run("ls")?
     all.check_ffi()?
 }
+
+test "permissions allow-list path matching enforces separator boundary" {
+    let scoped = Permissions {
+        read: .AllowList { entries: ["/tmp/foo"] },
+        write: .DenyAll,
+        env: .DenyAll,
+        net: .DenyAll,
+        run: .DenyAll,
+        ffi: false,
+    }
+    scoped.check_read("/tmp/foo")?
+    scoped.check_read("/tmp/foo/bar.txt")?
+    let sibling_denied = try {
+        scoped.check_read("/tmp/foobar")?
+        false
+    } catch {
+        PermissionError.Denied { .. } => true,
+    }
+    assert(sibling_denied)
+    let traversal_denied = try {
+        scoped.check_read("/tmp/foo/../foobar")?
+        false
+    } catch {
+        PermissionError.Denied { .. } => true,
+    }
+    assert(traversal_denied)
+
+    let deny_scoped = Permissions {
+        read: .DenyList { entries: ["/tmp/foo"] },
+        write: .DenyAll,
+        env: .DenyAll,
+        net: .DenyAll,
+        run: .DenyAll,
+        ffi: false,
+    }
+    deny_scoped.check_read("/tmp/other")?
+    let denied = try {
+        deny_scoped.check_read("/tmp/foo/bar.txt")?
+        false
+    } catch {
+        PermissionError.Denied { .. } => true,
+    }
+    assert(denied)
+}

@@ -5110,7 +5110,7 @@ export function kill(pid, signal) {
         if (info && info.isSelf && info.signalDir) {
           try {
             if (_fsNs && typeof _fsNs.appendFileSync === "function") _fsNs.appendFileSync(info.signalDir + "/signals", sigName + _LF);
-            else globalThis.__vael_op(17, "/bin/sh -c " + _BS + "\\"printf '%s" + _BS + "n' " + sigName + " >> " + info.signalDir + "/signals" + _BS + "\\"");
+            else globalThis.__vael_op(17, "/bin/sh -c " + _BS + "\\"printf '%s" + _BS + "n' " + sigName + " >> '" + String(info.signalDir).split(String.fromCharCode(39)).join(String.fromCharCode(39, 34, 39, 34, 39)) + "/signals'" + _BS + "\\"");
           } catch {}
           return true;
         }

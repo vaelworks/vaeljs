@@ -24,15 +24,21 @@ pub struct WorkerResult {
 
 priv const BOOTSTRAP_WORKER_POSTMESSAGE_JS: str = r"(function() {
   const __msgs = [];
+  let __msgBytes = 0;
   const __stringify = JSON.stringify;
   const __toString = String;
   globalThis.postMessage = function postMessage(msg) {
+    let text;
     if (typeof msg === 'string') {
-      __msgs.push(msg);
+      text = msg;
     } else {
       const encoded = __stringify(msg);
-      __msgs.push(encoded === undefined ? 'undefined' : encoded);
+      text = encoded === undefined ? 'undefined' : encoded;
     }
+    if (__msgs.length >= 10000) return;
+    if (__msgBytes + text.length > 67108864) return;
+    __msgBytes += text.length;
+    __msgs.push(text);
   };
   Object.defineProperty(globalThis, '__vael_worker_msg_count', {
     value: () => __toString(__msgs.length),
@@ -262,11 +268,19 @@ priv fn collect_messages(
         "<worker:msg_count>",
     )?
     let count = parse_u64_decimal(count_val.text)
+    if count > 10_000 {
+        count = 10_000
+    }
+    let total_bytes: u64 = 0
     for i in 0..count {
         let item = ctx.eval(
             "globalThis.__vael_worker_msg_at($i)",
             "<worker:msg_at>",
         )?
+        if total_bytes + item.text.len() > 67108864u64 {
+            break
+        }
+        total_bytes += item.text.len()
         messages.push(item.text)
     }
     messages
@@ -305,9 +319,12 @@ pub fn run_worker(cfg: WorkerConfig) -> WorkerResult needs { vaeljs.quickjs.Nati
     defer rt.close()
 
     let mem_limit = worker_memory_limit_bytes(cfg.worker_data_json)
-    if mem_limit > 0u64 {
-        rt.set_memory_limit(mem_limit)
+    if mem_limit == 0u64 {
+        // Default 256 MiB QuickJS heap cap when the worker meta JSON sets
+        // no explicit `maxOldGenerationSizeMb` limit.
+        mem_limit = 268435456u64
     }
+    rt.set_memory_limit(mem_limit)
 
     let ctx = rt.new_context() catch {
         e => return fail_result(std.text.show(e)),

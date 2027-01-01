@@ -1,6 +1,13 @@
 /// Pure-Blood HTML5-ish parser, entity codec, and CSS selector query engine.
 namespace vaeljs.ecosystem
 
+/// Maximum compound selectors in one complex CSS selector.
+pub const MAX_SELECTOR_PARTS: u64 = 64
+
+/// Maximum ancestor-matching steps across one CSS selector query; bounds
+/// descendant-combinator backtracking on deeply nested documents.
+pub const MAX_SELECTOR_STEPS: u64 = 100_000
+
 /// A single HTML attribute (`name="value"`).
 @derive(Eq, Show)
 pub struct HtmlAttr {
@@ -707,6 +714,9 @@ priv fn parse_selector_list(selector: str) -> Vec<ComplexSelector> fails { Error
                 fail Error { message: "invalid CSS selector: unexpected character at position $pos" }
             }
         }
+        if parts.len() > MAX_SELECTOR_PARTS {
+            fail Error { message: "invalid CSS selector: too many compound selectors (max $MAX_SELECTOR_PARTS)" }
+        }
         list.push(ComplexSelector { parts, combinators })
         if pos >= n {
             break
@@ -782,7 +792,11 @@ priv fn matches_simple(node: HtmlNode, sel: SimpleSelector) -> bool {
     true
 }
 
-priv fn matches_complex_at(doc: HtmlDocument, node_idx: u64, sel: ComplexSelector, part_idx: u64) -> bool {
+priv fn matches_complex_at(doc: HtmlDocument, node_idx: u64, sel: ComplexSelector, part_idx: u64, mut steps: u64) -> bool fails { Error } {
+    if steps == 0u64 {
+        fail Error { message: "CSS selector matching step budget exceeded" }
+    }
+    steps -= 1
     if !matches_simple(doc.nodes[node_idx], sel.parts[part_idx]) {
         return false
     }
@@ -795,11 +809,11 @@ priv fn matches_complex_at(doc: HtmlDocument, node_idx: u64, sel: ComplexSelecto
         return false
     }
     match comb {
-        .Child => matches_complex_at(doc, parent_i64.to_u64(), sel, part_idx - 1),
+        .Child => matches_complex_at(doc, parent_i64.to_u64(), sel, part_idx - 1, mut steps)?,
         .Descendant => {
             let cur = parent_i64
             while cur > 0 {
-                if matches_complex_at(doc, cur.to_u64(), sel, part_idx - 1) {
+                if matches_complex_at(doc, cur.to_u64(), sel, part_idx - 1, mut steps)? {
                     return true
                 }
                 cur = doc.nodes[cur.to_u64()].parent
@@ -812,13 +826,14 @@ priv fn matches_complex_at(doc: HtmlDocument, node_idx: u64, sel: ComplexSelecto
 priv fn query_node_indices(doc: HtmlDocument, selector: str) -> Vec<u64> fails { Error } {
     let selectors = parse_selector_list(selector)?
     let matched = Vec.new<u64>()
+    let steps: u64 = MAX_SELECTOR_STEPS
     for idx in 1..doc.nodes.len() {
         if doc.nodes[idx].is_text {
             continue
         }
         let hit = for s_idx in 0..selectors.len() {
             let sel = selectors[s_idx]
-            if matches_complex_at(doc, idx, sel, sel.parts.len() - 1) {
+            if matches_complex_at(doc, idx, sel, sel.parts.len() - 1, mut steps)? {
                 break true
             }
         } else {

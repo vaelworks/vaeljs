@@ -750,7 +750,7 @@ pub fn vault_open_json(passphrase: str, vault_json: str) -> str fails { Error } 
     let .Some(iters_u64) = json_obj_get_u64(env, "iterations") else {
         fail Error { message: "vault: missing or invalid KDF iteration count" }
     }
-    if iters_u64 < 1 || iters_u64 > 1_000_000 {
+    if iters_u64 < 1 || iters_u64 > 600_000 {
         fail Error { message: "vault: invalid KDF iteration count" }
     }
     let iters = iters_u64.to_u32()

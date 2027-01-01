@@ -49,6 +49,7 @@ pub enum PermissionRule {
     DenyAll,
     AllowAll,
     AllowList { entries: Vec<str> },
+    DenyList { entries: Vec<str> },
 }
 
 /// Runtime capability policy matching VaelJS's `--allow-*` permission model.
@@ -393,6 +394,22 @@ pub fn Permissions.allow_all() -> Permissions {
     }
 }
 
+/// Returns `true` when `target` equals `entry` or lies beneath it at a `/`
+/// separator boundary, so granting `/tmp/foo` never matches `/tmp/foobar`
+/// and a `..` segment cannot smuggle a sibling path past the prefix check
+/// (both sides are normalized first).
+priv fn path_prefix_matches(entry: str, target: str) -> bool {
+    let e = std.path.normalize(entry)
+    let t = std.path.normalize(target)
+    if e == "/" {
+        return t.starts_with("/")
+    }
+    if t == e {
+        return true
+    }
+    t.starts_with(e) && t.len() > e.len() && t.byte(e.len()) == '/'
+}
+
 priv fn rule_allows(rule: PermissionRule, target: str, prefix_match: bool) -> bool {
     match rule {
         .AllowAll => true,
@@ -402,11 +419,22 @@ priv fn rule_allows(rule: PermissionRule, target: str, prefix_match: bool) -> bo
                 if entry == target {
                     return true
                 }
-                if prefix_match && !entry.is_empty() && target.starts_with(entry) {
+                if prefix_match && !entry.is_empty() && path_prefix_matches(entry, target) {
                     return true
                 }
             }
             false
+        }
+        .DenyList { entries } => {
+            for entry in entries {
+                if entry == target {
+                    return false
+                }
+                if prefix_match && !entry.is_empty() && path_prefix_matches(entry, target) {
+                    return false
+                }
+            }
+            true
         }
     }
 }

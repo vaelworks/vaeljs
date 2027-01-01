@@ -513,10 +513,10 @@ priv fn git_security_args(url: str) -> Vec<str> {
     args.push("-c")
     args.push("protocol.allow=never")
     args.push("-c")
-    if url.starts_with("https://") || url.starts_with("HTTPS://") {
+    if vaeljs.module_policy.to_ascii_lower(url).starts_with("https://") {
         args.push("protocol.https.allow=always")
     } else {
-        args.push("protocol.file.allow=always")
+        args.push("protocol.file.allow=user")
     }
     args
 }
@@ -556,7 +556,7 @@ pub fn install_git_source(cas_root: str, spec: str, expected_sri: Option<str>) -
     let canon = vaeljs.manifest.canonicalize_git_specifier(spec, .None) catch {
         e => fail NpmError.ExternalFetchFailed { specifier: spec.clone(), reason: std.text.show(e) },
     }
-    if parsed.url.starts_with("https://") {
+    if vaeljs.module_policy.to_ascii_lower(parsed.url).starts_with("https://") {
         let _host = vaeljs.remote.validate_remote_url(parsed.url) catch {
             e => fail NpmError.ExternalFetchFailed { specifier: canon.clone(), reason: std.text.show(e) },
         }

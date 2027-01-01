@@ -223,6 +223,16 @@ priv fn encode_perm_rule_json(rule: vaeljs.module_policy.PermissionRule) -> str 
             out.push_byte(']')
             out.to_str() ?? "[]"
         }
+        .DenyList { entries } => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            out.push_str("{\"deny\":[")
+            for i in 0..entries.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(vaeljs.swc.js_string_literal(entries[i]))
+            }
+            out.push_str("]}")
+            out.to_str() ?? "{\"deny\":[]}"
+        }
     }
 }
 
@@ -266,6 +276,23 @@ priv fn decode_perm_rule_json(val: std.json.Value) -> vaeljs.module_policy.Permi
             }
         }
         return .AllowList { entries }
+    }
+    if val.is_object() {
+        let deny_val = val.get("deny") catch {
+            NotFound { .. } => return .DenyAll,
+        }
+        if deny_val.is_array() {
+            let entries = Vec.new<str>()
+            let n = deny_val.len()
+            for i in 0..n {
+                let item = deny_val.at(i) catch { NotFound { .. } => continue }
+                if item.as_str() is .Some(s) {
+                    entries.push(s)
+                }
+            }
+            return .DenyList { entries }
+        }
+        return .DenyAll
     }
     .DenyAll
 }
@@ -1125,6 +1152,40 @@ priv fn canonicalize_write_path(path: str) -> str needs { std.sys.Fs } {
     "$canon_parent/$base"
 }
 
+/// Returns `true` when SQL text appears to mutate state or touch the host
+/// filesystem (`ATTACH`, `VACUUM`), so read-path query batches over
+/// file-backed databases also require `write` permission.
+priv fn sql_batch_looks_mutating(sql_text: str) -> bool {
+    let lower = vaeljs.module_policy.to_ascii_lower(sql_text)
+    lower.contains("insert") || lower.contains("update") || lower.contains("delete")
+        || lower.contains("replace") || lower.contains("drop") || lower.contains("alter")
+        || lower.contains("create") || lower.contains("truncate") || lower.contains("vacuum")
+        || lower.contains("attach") || lower.contains("detach") || lower.contains("reindex")
+        || (lower.contains("pragma") && lower.contains("="))
+}
+
+/// Permission gate for SQLite host ops 18/25: `:memory:` and empty paths
+/// touch no host filesystem and are always allowed, while file-backed
+/// databases require `write` (op 18) or `read` — plus `write` for mutating
+/// batches (op 25) — checked against the canonicalized path.
+priv fn check_sqlite_perm(perms: vaeljs.module_policy.Permissions, db_path: str, sql_text: str, write_op: bool) -> Option<str> needs { std.sys.Fs } {
+    if db_path.is_empty() || db_path == ":memory:" {
+        return .None
+    }
+    if write_op {
+        let canon = canonicalize_write_path(db_path)
+        return check_perm(perms, "write", canon)
+    }
+    let canon = canonicalize_path(db_path)
+    if check_perm(perms, "read", canon.clone()) is .Some(msg) {
+        return .Some(msg)
+    }
+    if sql_batch_looks_mutating(sql_text) {
+        return check_perm(perms, "write", canon)
+    }
+    .None
+}
+
 priv fn path_to_file_url(path: str) -> str {
     if path.starts_with("file://") {
         return path.clone()
@@ -1144,8 +1205,9 @@ priv fn file_url_to_path(url_or_path: str) -> str {
 
 /// Returns an error message when code inside `node_modules` attempts to load
 /// a forbidden external module specifier, otherwise `.None`.
-priv fn check_node_modules_external_specifier(from_path: str, specifier: str) -> Option<str> {
-    if is_inside_node_modules(from_path) && is_forbidden_external_specifier(specifier) {
+priv fn check_node_modules_external_specifier(from_path: str, specifier: str) -> Option<str> needs { std.sys.Fs } {
+    let canon_from = canonicalize_path(from_path)
+    if is_inside_node_modules(canon_from) && is_forbidden_external_specifier(specifier) {
         return .Some("external module specifier '$specifier' is not permitted inside npm/jsr packages")
     }
     .None
@@ -1492,7 +1554,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let p = a1.as_str()?
-                    if check_perm(perms, "read", p) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    if check_perm(perms, "read", canonicalize_path(p.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let text = std.sys.Fs.read_text(p) catch {
                         std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }
                         std.Malformed { .. } => { info.set_error("file is not valid UTF-8"); return -1i32 }
@@ -1506,7 +1568,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a2 = info.arg(2u32)?
                     defer a2.close()
                     let p = a1.as_str()?
-                    if check_perm(perms, "write", p) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    if check_perm(perms, "write", canonicalize_write_path(p.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let content = a2.as_str()?
                     let append = if info.argc() >= 4u32 {
                         let a3 = info.arg(3u32)?
@@ -1534,7 +1596,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let p = a1.as_str()?
-                    if check_perm(perms, "read", p) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    if check_perm(perms, "read", canonicalize_path(p.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let ok = std.sys.Fs.exists(p) catch { std.sys.IoError { .. } => false }
                     let r = info.new_bool(ok)?
                     defer r.close()
@@ -1543,7 +1605,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let p = a1.as_str()?
-                    if check_perm(perms, "write", p) is .Some(msg) { info.set_error(msg); return -1i32 }
+                    if check_perm(perms, "write", canonicalize_write_path(p.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                     std.sys.Fs.make_dir_all(p) catch {
                         std.sys.IoError { .. } => { info.set_error("I/O error creating directory"); return -1i32 }
                     }
@@ -1638,6 +1700,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     } else {
                         ""
                     }
+                    if check_sqlite_perm(perms, db_path.clone(), "${setup} ${sql}", true) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let affected = vaeljs.sqlite.exec_batch(db_path, setup, sql) catch {
                         e => { info.set_error(std.text.show(e)); return -1i32 }
                     }
@@ -1864,6 +1927,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let db_path = a1.as_str()?
                     let setup = a2.as_str()?
                     let query_sql = a3.as_str()?
+                    if check_sqlite_perm(perms, db_path.clone(), "${setup} ${query_sql}", false) is .Some(msg) { info.set_error(msg); return -1i32 }
                     let json = vaeljs.sqlite.query_batch_json(db_path, setup, query_sql) catch {
                         e => { info.set_error(std.text.show(e)); return -1i32 }
                     }
@@ -1962,6 +2026,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let sub = a1.as_str()?
+                    if check_perm(perms, "sys", sub) is .Some(msg) { info.set_error(msg); return -1i32 }
                     provide { vaeljs.os_native.Native } {
                         if sub == "isatty" {
                             let a2 = info.arg(2u32)?
@@ -2030,7 +2095,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer a1.close()
                     let p1 = a1.as_str()?
                     if perms.read != .AllowAll {
-                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "read", canonicalize_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                     }
                     let compact = provide { vaeljs.os_native.Native } {
                         vaeljs.os_native.stat_compact(p1) catch {
@@ -2048,7 +2113,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     let sub = if peek_sub.is_empty() { a1.as_str()? } else { peek_sub.clone() }
                     let p1 = a2.as_str()?
                     if sub == "stat" {
-                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "read", canonicalize_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let json = vaeljs.os_native.stat_json(p1) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
@@ -2056,7 +2121,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "readdir" {
-                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "read", canonicalize_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let json = vaeljs.os_native.readdir_json(p1) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
@@ -2064,7 +2129,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "realpath" {
-                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "read", canonicalize_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let resolved = std.sys.Fs.resolve(p1) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
@@ -2072,7 +2137,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "stat_fast" {
-                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "read", canonicalize_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let compact = provide { vaeljs.os_native.Native } {
                             vaeljs.os_native.stat_compact(p1) catch {
                                 e => { info.set_error(std.text.show(e)); return -1i32 }
@@ -2082,7 +2147,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "readdir_fast" {
-                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "read", canonicalize_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let out = provide { vaeljs.os_native.Native } {
                             vaeljs.os_native.readdir_fast(p1) catch {
                                 e => { info.set_error(std.text.show(e)); return -1i32 }
@@ -2092,7 +2157,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "rm" {
-                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", canonicalize_write_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let a3 = info.arg(3u32)?
                         defer a3.close()
                         let rec = a3.as_bool()?
@@ -2103,8 +2168,8 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let a3 = info.arg(3u32)?
                         defer a3.close()
                         let p2 = a3.as_str()?
-                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
-                        if check_perm(perms, "write", p2) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", canonicalize_write_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", canonicalize_write_path(p2.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         vaeljs.os_native.rename_path(p1, p2) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
@@ -2112,7 +2177,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let a3 = info.arg(3u32)?
                         defer a3.close()
                         let p2 = a3.as_str()?
-                        if check_perm(perms, "read", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "read", canonicalize_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         // A symlink inside an allowed directory may resolve to a
                         // target outside `--allow-read`; resolve once, fail
                         // immediately on IoError (no fallthrough to copy), and
@@ -2120,12 +2185,12 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         // bypass the read allow-list via a TOCTOU swap.
                         let resolved_p1 = std.sys.Fs.resolve(p1) catch { e => { info.set_error(std.text.show(e)); return -1i32 } }
                         if check_perm(perms, "read", resolved_p1) is .Some(msg) { info.set_error(msg); return -1i32 }
-                        if check_perm(perms, "write", p2) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", canonicalize_write_path(p2.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         vaeljs.os_native.copy_file(resolved_p1, p2) catch {
                             e => { info.set_error(std.text.show(e)); return -1i32 }
                         }
                     } else if sub == "mkdtemp" {
-                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", canonicalize_write_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         if check_perm(perms, "write", "${p1}XXXXXX") is .Some(msg) { info.set_error(msg); return -1i32 }
                         let created = provide { vaeljs.os_native.Native } {
                             vaeljs.os_native.mkdtemp(p1) catch {
@@ -2136,7 +2201,7 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         defer r.close()
                         info.set_return(r)
                     } else if sub == "chmod" {
-                        if check_perm(perms, "write", p1) is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if check_perm(perms, "write", canonicalize_write_path(p1.clone())) is .Some(msg) { info.set_error(msg); return -1i32 }
                         let a3 = info.arg(3u32)?
                         defer a3.close()
                         let mode_f = a3.as_f64()?
@@ -2204,14 +2269,15 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     } else {
                         ""
                     }
-                    if module == "os_dirs" && perms.env == .DenyAll {
-                        info.set_error("VAEL_PERMISSION_DENIED: env access is denied by policy")
-                        return -1i32
+                    if module == "os_dirs" {
+                        if check_perm(perms, "env", "HOME") is .Some(msg) { info.set_error(msg); return -1i32 }
                     }
-                    if module == "template" && op == "render_with_options" && perms.env == .DenyAll {
+                    if module == "template" && op == "render_with_options" {
                         if template_requests_non_hermetic(arg2) {
-                            info.set_error("VAEL_PERMISSION_DENIED: env access is denied by policy")
-                            return -1i32
+                            if perms.env != .AllowAll {
+                                info.set_error("VAEL_PERMISSION_DENIED: env access is denied by policy")
+                                return -1i32
+                            }
                         }
                     }
                     let req = vaeljs.ecosystem.EcosystemRequest { module, op, arg1, arg2 }
@@ -2617,12 +2683,16 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             e => { info.set_error(e.message); return -1i32 }
                         }
                         let resolved = resolve_dyn_import_path(referrer, specifier)
-                        if check_perm(perms, "read", resolved) is .Some(msg) {
+                        if check_perm(perms, "read", canonicalize_path(resolved.clone())) is .Some(msg) {
                             info.set_error(msg)
                             return -1i32
                         }
                         let raw_bytes = std.sys.Fs.read(resolved) catch {
                             std.sys.IoError { .. } => { info.set_error("I/O error reading module file"); return -1i32 }
+                        }
+                        if raw_bytes.len() > 67108864u64 {
+                            info.set_error("module file exceeds 64 MiB limit")
+                            return -1i32
                         }
                         match kind {
                             .Json => {

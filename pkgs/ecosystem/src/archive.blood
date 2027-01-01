@@ -294,10 +294,11 @@ priv fn tar_parse_bytes(tar: [u8]) -> Vec<TarParsedEntry> fails { Error } {
             fail Error { message: "tar archive exceeds 16 MiB extraction cap" }
         }
         let typeflag = tar[offset + 156]
+        if typeflag == '1' || typeflag == '2' || typeflag == '3' || typeflag == '4' || typeflag == '6' || typeflag == '7' {
+            fail Error { message: "tar archive entry type for '$full_name' is not permitted (links/devices/FIFOs are rejected)" }
+        }
         let kind = if typeflag == '5' {
             "dir"
-        } else if typeflag == '2' {
-            "symlink"
         } else {
             "file"
         }
@@ -597,6 +598,10 @@ priv fn zip_parse_central_dir(zip: [u8]) -> Vec<ZipCentralMeta> fails { Error } 
         }
         let name = nb.to_str() ?? ""
         validate_archive_path(name)?
+        let ext_attrs = read_u32_le(zip, cur + 38)
+        if ((ext_attrs >> 16u32) & 0o170000u32) == 0o120000u32 {
+            fail Error { message: "zip archive entry '$name' is a symbolic link and is rejected" }
+        }
         metas.push(ZipCentralMeta {
             name,
             method,

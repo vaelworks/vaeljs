@@ -885,7 +885,7 @@ int32_t vael_lite_fs_read_alloc(const uint8_t *path, size_t path_len, uint64_t *
     if (cpath == NULL) return -1;
     if (path_len > 0) memcpy(cpath, path, path_len);
     cpath[path_len] = '\0';
-    int fd = open(cpath, O_RDONLY);
+    int fd = open(cpath, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
     free(cpath);
     if (fd < 0) return -1;
     struct stat st;
@@ -903,6 +903,10 @@ int32_t vael_lite_fs_read_alloc(const uint8_t *path, size_t path_len, uint64_t *
        streams correctly (and yields empty bytes for a truly empty
        regular file). */
     if (st.st_size == 0) {
+        close(fd);
+        return -2;
+    }
+    if (st.st_size < 0 || (uint64_t)st.st_size > 64ull * 1024ull * 1024ull) {
         close(fd);
         return -2;
     }
@@ -943,7 +947,7 @@ int32_t vael_lite_fs_write_ptr(const uint8_t *path, size_t path_len, uint64_t sr
     if (cpath == NULL) return -1;
     if (path_len > 0) memcpy(cpath, path, path_len);
     cpath[path_len] = '\0';
-    int fd = open(cpath, O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC), 0666);
+    int fd = open(cpath, O_WRONLY | O_CREAT | O_CLOEXEC | (append ? O_APPEND : O_TRUNC), 0666);
     free(cpath);
     if (fd < 0) return -1;
     const uint8_t *src = (const uint8_t *)(uintptr_t)src_ptr;

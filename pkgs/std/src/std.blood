@@ -3,6 +3,13 @@
 /// `neotales.crypto`).
 namespace vaeljs.std
 
+/// Maximum expanded YAML nodes (including every alias expansion) converted
+/// by a single `yaml_to_json` call; bounds alias-amplification attacks.
+pub const MAX_YAML_EXPANDED_NODES: u64 = 100_000
+
+/// Maximum JSON bytes produced by a single `yaml_to_json` call (16 MiB).
+pub const MAX_YAML_JSON_BYTES: u64 = 16 * 1024 * 1024
+
 /// Error raised by `vaeljs.std` operations.
 @derive(Eq, Show)
 pub struct Error {
@@ -123,22 +130,29 @@ pub fn csv_to_json(source: str) -> str fails { Error } {
     out.to_str() ?? "[]"
 }
 
-priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32, mut out: std.bytes.Bytes) fails { Error } {
+priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32, mut expanded: u64, mut out: std.bytes.Bytes) fails { Error } {
     if depth > 128u32 {
         fail Error { message: "YAML nesting depth exceeds 128" }
+    }
+    expanded += 1
+    if expanded > MAX_YAML_EXPANDED_NODES {
+        fail Error { message: "YAML expanded node count exceeds limit" }
+    }
+    if out.len() > MAX_YAML_JSON_BYTES {
+        fail Error { message: "YAML JSON output exceeds 16 MiB limit" }
     }
     let kind = doc.kind(id)
     match kind {
         .Doc => {
             if doc.first_child(id) is .Some(child) {
-                yaml_node_to_json(doc, child, depth + 1u32, mut out)?
+                yaml_node_to_json(doc, child, depth + 1u32, mut expanded, mut out)?
             } else {
                 out.push_str("null")
             }
         }
         .Alias => {
             if doc.resolve(id) is .Some(target) {
-                yaml_node_to_json(doc, target, depth + 1u32, mut out)?
+                yaml_node_to_json(doc, target, depth + 1u32, mut expanded, mut out)?
             } else {
                 out.push_str("null")
             }
@@ -150,7 +164,7 @@ priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32, mut out: s
             while cur is .Some(cid) {
                 if !first { out.push_byte(',') }
                 first = false
-                yaml_node_to_json(doc, cid, depth + 1u32, mut out)?
+                yaml_node_to_json(doc, cid, depth + 1u32, mut expanded, mut out)?
                 cur = doc.next_child(id, cid)
             }
             out.push_byte(']')
@@ -166,7 +180,7 @@ priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32, mut out: s
                 push_json_str(mut out, kstr)
                 out.push_byte(':')
                 if doc.next_child(id, kid) is .Some(vid) {
-                    yaml_node_to_json(doc, vid, depth + 1u32, mut out)?
+                    yaml_node_to_json(doc, vid, depth + 1u32, mut expanded, mut out)?
                     cur = doc.next_child(id, vid)
                 } else {
                     out.push_str("null")
@@ -214,8 +228,9 @@ pub fn yaml_to_json(source: str) -> str fails { Error } {
         e => fail Error { message: std.text.show(e) },
     }
     let out = std.bytes.Bytes.with_capacity(source.len() + 32)
+    let expanded: u64 = 0
     if doc.root_id() is .Some(root) {
-        yaml_node_to_json(doc, root, 0u32, mut out)?
+        yaml_node_to_json(doc, root, 0u32, mut expanded, mut out)?
     } else {
         out.push_str("null")
     }

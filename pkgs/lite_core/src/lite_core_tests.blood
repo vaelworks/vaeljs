@@ -1455,3 +1455,30 @@ test "lite_core runtime seal_env_secret seals host-side without JS eval (V85c)" 
         }
     }
 }
+test "lite_core runtime sqlite host ops enforce permissions (V86 P0)" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.deny_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            let memOut = null;
+            try {
+              globalThis.__vael_op(18, ":memory:", "CREATE TABLE t (x INTEGER); INSERT INTO t VALUES (42);", "");
+              memOut = globalThis.__vael_op(25, ":memory:", "", "SELECT 42 AS v");
+            } catch (e) { failures += 1; }
+            check(typeof memOut === "string" && memOut.includes("42"));
+            let denied18 = false;
+            try { globalThis.__vael_op(18, "/tmp/vael_v86_should_not_exist.db", "CREATE TABLE t (x INTEGER)", ""); } catch (e) { denied18 = String(e).includes("VAEL_PERMISSION_DENIED"); }
+            check(denied18);
+            let denied25 = false;
+            try { globalThis.__vael_op(25, "/tmp/vael_v86_should_not_exist.db", "", "SELECT 1 AS v"); } catch (e) { denied25 = String(e).includes("VAEL_PERMISSION_DENIED"); }
+            check(denied25);
+            export const out = failures;
+            """,
+            "sqlite_perm_v86.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
