@@ -7,4 +7,5 @@ Workspace {
         Grant { via: ["http", "tls.io"], source: .Blood, caps: [.Fs, .Net] }
         Grant { via: ["neotales.db.sqlite", "bsqlite"], source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
+    toolchain: "0.0.30"
 }

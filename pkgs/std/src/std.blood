@@ -224,7 +224,7 @@ priv fn yaml_node_to_json(doc: yaml.Doc, id: yaml.NodeId, depth: u32, mut expand
 
 /// Parses a YAML 1.2.2 document via upstream Blood `yaml` and returns RFC 8259 JSON.
 pub fn yaml_to_json(source: str) -> str fails { Error } {
-    let doc = yaml.parse(source) catch {
+    let doc = yaml.Doc.parse(source) catch {
         e => fail Error { message: std.text.show(e) },
     }
     let out = std.bytes.Bytes.with_capacity(source.len() + 32)

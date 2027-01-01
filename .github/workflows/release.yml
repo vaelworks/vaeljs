@@ -21,7 +21,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  BLOOD_VERSION: "0.0.28"
+  BLOOD_VERSION: "0.0.30"
   BLOOD_INSTALLER_REF: "3c889b769cdcdf0b42da387940485d4677b5fd9b"
   ZIG_VERSION: "0.14.0"
   XWIN_VERSION: "0.6.6"

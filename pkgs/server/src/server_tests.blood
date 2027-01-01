@@ -861,7 +861,7 @@ test "UdpSocket recv_timeout returns None after short timeout when idle" {
 }
 
 test "UdpSocket into_raw and from_raw round-trip preserves socket and closes cleanly" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
         let sender = UdpSocket.bind("127.0.0.1", 0u16)?
         defer UdpSocket.close(move sender)
 
@@ -925,7 +925,7 @@ test "TcpServer.accept_http_timeout returns None when no client connects within 
 }
 
 test "TcpServer.accept_http_timeout and respond_http_conn handle live GET/POST round-trip" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
         let orig = TcpServer.bind("127.0.0.1", 0u16)?
         let port = orig.local_port()
         assert(port > 0u16)
@@ -1079,7 +1079,7 @@ test "http_request_tcp GET and POST round-trip against live TcpServer" {
 }
 
 test "http_request_tcp_bytes binary payload (0..255) round-trip via accept_http_timeout and respond_http_conn_bytes" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.tasks.PoolTasks, std.os.Libc } {
         let server = TcpServer.bind("127.0.0.1", 0u16)?
         defer TcpServer.close(move server)
         let port = server.local_port()
@@ -1435,7 +1435,7 @@ test "http_request_tcp_bytes overrides caller-supplied mismatched Content-Length
 }
 
 test "tcp_connect_nonblocking send recv wouldblock data eof and close" {
-    provide { std.sys.Net.Live, std.sys.Clock.Live } {
+    provide { std.sys.Net.Live, std.sys.Clock.Live, std.os.Libc } {
         let srv = TcpServer.bind("127.0.0.1", 0u16)?
         defer TcpServer.close(move srv)
         let port = srv.local_port()

@@ -245,7 +245,7 @@ pub fn UdpSocket.into_raw(move s: UdpSocket) -> i32 {
 
 /// Reconstructs a `UdpSocket` from a raw OS descriptor previously obtained via
 /// `UdpSocket.into_raw`.
-pub fn UdpSocket.from_raw(raw_fd: i32, port: u16, is_ipv6: bool) -> UdpSocket {
+pub fn UdpSocket.from_raw(raw_fd: i32, port: u16, is_ipv6: bool) -> UdpSocket needs { std.os.Libc } {
     UdpSocket {
         fd: std.os.from_raw(raw_fd),
         port: port,
