@@ -18435,6 +18435,16 @@ declare module "vael:dotenv" {
      * @since 0.0.0-alpha.8
      */
     onInvalid?: (invalid: DotenvInvalid) => void;
+
+    /**
+     * VSHP key used to decrypt `# vsh:encrypted secret` entries into the
+     * secret vault on load (string bytes or raw bytes). When omitted, the
+     * `VAEL_SECRET_KEY` env var is used if set; otherwise encrypted
+     * entries stay envelope-only handles.
+     *
+     * @since 0.0.0-alpha.19
+     */
+    key?: string | Uint8Array;
   }
 
   /**
@@ -47353,6 +47363,22 @@ declare module "vael:os/env" {
   export function getSecret(key: string): import("vael:secrets").SecretValue | undefined;
 
   /**
+   * Explicitly clears the secret env var `key` from memory: its vault
+   * entry is zeroized and removed and the env binding dropped, so the
+   * old handle fails with `VAEL_SECRET_CLEARED`.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function clearSecret(key: string): boolean;
+
+  /**
+   * Clears every secret env var from memory and rotates the vault key.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function clearAllSecrets(): boolean;
+
+  /**
    * Seals an existing env var value as a secret in place.
    *
    * @since 0.0.0-alpha.18
@@ -57923,6 +57949,27 @@ declare module "vael:secrets" {
     reveal(): string;
     isRevoked(): boolean;
     revoke(): boolean;
+    /** Explicitly clear this secret from memory (same as `revoke`). */
+    clear(): boolean;
+    /** Alias of `clear()` for `using` declarations. */
+    dispose(): void;
+    /** Whether this handle has been cleared from memory. */
+    readonly isCleared: boolean;
+    [Symbol.dispose](): void;
+  }
+
+  /** Options accepted by `protect` and `unprotect` (VSHP envelopes). */
+  export interface ProtectOptions {
+    /** Key material: string bytes or raw bytes. Defaults to the `VAEL_SECRET_KEY` env var, then the runtime vault key. */
+    key?: string | Uint8Array;
+    /** Base64 form of `key`, when the caller already holds it encoded. */
+    keyBase64?: string;
+    /** Key-derivation function: PBKDF2-HMAC-SHA256 (default) or HKDF-SHA256. */
+    kdf?: "pbkdf2" | "hkdf";
+    /** PBKDF2 iteration count (default: 60000 for PBKDF2). */
+    iterations?: number;
+    /** Chunk size triggering chunked (mode 2) envelopes above it. */
+    chunkSize?: number;
   }
 
   /**
@@ -57956,6 +58003,18 @@ declare module "vael:secrets" {
   export function scrub(text: string): string;
   /** Non-secret metadata for a `SecretValue`. */
   export function meta(value: SecretValue): SecretMeta | undefined;
+  /**
+   * Encrypts a value into a VaelShell-compatible VSHP envelope: strings
+   * (and secrets) return `"vshp1:<base64>"`, bytes return raw envelope bytes.
+   */
+  export function protect(value: string | Uint8Array | SecretValue, opts?: ProtectOptions): string | Uint8Array;
+  /**
+   * Decrypts a VSHP envelope (raw base64, `"vshp1:..."`, or
+   * `"vsh:enc:v1:..."`) or unmasks a secret; other strings pass through.
+   */
+  export function unprotect(value: string | Uint8Array | SecretValue, opts?: ProtectOptions): string | Uint8Array;
+  /** Clears every secret from the vault and rotates its key. */
+  export function clearAll(): boolean;
 
   const _default: {
     SecretValue: typeof SecretValue;
@@ -57970,6 +58029,9 @@ declare module "vael:secrets" {
     useSecret: typeof useSecret;
     scrub: typeof scrub;
     meta: typeof meta;
+    protect: typeof protect;
+    unprotect: typeof unprotect;
+    clearAll: typeof clearAll;
   };
   export default _default;
 }

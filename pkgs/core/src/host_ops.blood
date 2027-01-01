@@ -3912,10 +3912,46 @@ priv fn parse_hosts_json(json: str) -> Vec<str> {
     out
 }
 
+
+/// Maps a vault open failure to the cleared-handle error text: cleared
+/// (or wiped) tombstones surface as `VAEL_SECRET_CLEARED`, everything else
+/// keeps its existing rendering.
+priv fn secret_error_text(e: vaeljs.secrets.SecretError) -> str {
+    if e == vaeljs.secrets.SecretError.Cleared || e == vaeljs.secrets.SecretError.Wiped {
+        "VAEL_SECRET_CLEARED: secret has been cleared from memory"
+    } else {
+        std.text.show(e)
+    }
+}
+
+/// Resolves VSHP key material for host sub-ops: explicit base64 key bytes
+/// first, then the `VAEL_SECRET_KEY` host env var (UTF-8 bytes), then the
+/// slot vault's own key material. Returns `.None` on malformed base64.
+priv fn resolve_vshp_key(perm_slot: u64, key_b64: str) -> Option<std.bytes.Bytes> needs { HostOps, std.sys.Env, std.sys.Random } {
+    if !key_b64.is_empty() {
+        let raw = std.bytes.Bytes.with_capacity(key_b64.len())
+        raw.push_str(key_b64.clone())
+        let decoded = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch {
+            std.Malformed { .. } => return .None,
+        }
+        return .Some(std.bytes.Bytes.from_vec(move decoded))
+    }
+    let env_key = std.sys.Env.var("VAEL_SECRET_KEY") ?? ""
+    if !env_key.is_empty() {
+        let b = std.bytes.Bytes.with_capacity(env_key.len())
+        b.push_str(env_key.clone())
+        return .Some(b)
+    }
+    match load_or_new_secret_vault(perm_slot) {
+        .Some(v) => .Some(v.key_material()),
+        .None => .None,
+    }
+}
+
 /// Handles host op 57 (`secret`): seal/open/delete/scrub/env-metadata and
 /// authorized fs writes, all against the slot's `SecretVault`. Plaintext
 /// never crosses back to JS except via the explicit `unseal_bytes` sub-op.
-priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Permissions, perm_slot: u64) -> i32 needs { vaeljs.v8.Native, HostOps, std.sys.Fs, std.sys.Random, std.sys.Stdio, vaeljs.os_native.Native } {
+priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Permissions, perm_slot: u64) -> i32 needs { vaeljs.v8.Native, HostOps, std.sys.Fs, std.sys.Random, std.sys.Env, std.sys.Stdio, vaeljs.os_native.Native } {
     try {
         let sub = secret_arg_str(info, 1u32)?
         if sub == "seal" || sub == "seal_b64" {
@@ -4047,7 +4083,7 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                 .Some(x) => x,
                 .None => return secret_return_json(info, "0")?,
             }
-            let ok = v.delete(id, cap.clone())
+            let ok = v.delete_entry(id, cap.clone())
             if ok {
                 let _ = save_secret_vault(perm_slot, v)
             }
@@ -4070,7 +4106,7 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             }
             let opened = v.open(id, cap.clone()) catch {
                 e => {
-                    info.set_error(std.text.show(e))
+                    info.set_error(secret_error_text(e))
                     return -1i32
                 }
             }
@@ -4149,7 +4185,7 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             }
             let opened = v.open(id, cap.clone()) catch {
                 e => {
-                    info.set_error(std.text.show(e))
+                    info.set_error(secret_error_text(e))
                     return -1i32
                 }
             }
@@ -4183,6 +4219,156 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                 }
             }
             return secret_return_json(info, "")?
+        } else if sub == "clear_all" {
+            let v = match load_or_new_secret_vault(perm_slot) {
+                .Some(x) => x,
+                .None => return secret_return_json(info, "0")?,
+            }
+            v.clear_all() catch {
+                e => {
+                    info.set_error(std.text.show(e))
+                    return -1i32
+                }
+            }
+            let _ = save_secret_vault(perm_slot, v)
+            return secret_return_json(info, "1")?
+        } else if sub == "vshp_validate" {
+            let raw = secret_arg_str(info, 2u32)?
+            match vaeljs.secrets.vshp_validate(raw.clone()) {
+                .Some(s) => return secret_return_json(info, s.clone())?,
+                .None => return secret_return_json(info, "")?,
+            }
+        } else if sub == "vshp_protect_b64" {
+            let plain_b64 = secret_arg_str(info, 2u32)?
+            let raw_plain = std.bytes.Bytes.with_capacity(plain_b64.len())
+            raw_plain.push_str(plain_b64.clone())
+            let plain_vec = std.enc.base64_decode_vec(raw_plain.view_of(), std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => {
+                    info.set_error("invalid base64 plaintext")
+                    return -1i32
+                }
+            }
+            let plain = std.bytes.Bytes.from_vec(move plain_vec)
+            let payload_type = (parse_u64_decimal_str(secret_arg_str(info, 3u32)?) ?? 1u64).to_u8()
+            let key_b64 = secret_arg_str(info, 4u32)?
+            let key_bytes = match resolve_vshp_key(perm_slot, key_b64.clone()) {
+                .Some(k) => k,
+                .None => {
+                    zeroize_host_bytes(mut plain)
+                    info.set_error("invalid VSHP key")
+                    return -1i32
+                }
+            }
+            let kdf_parsed = parse_u64_decimal_str(secret_arg_str(info, 5u32)?) ?? 1u64
+            let kdf = if kdf_parsed == 0u64 { 1u8 } else { kdf_parsed.to_u8() }
+            let iterations = (parse_u64_decimal_str(secret_arg_str(info, 6u32)?) ?? 0u64).to_u32()
+            let chunk_size = (parse_u64_decimal_str(secret_arg_str(info, 7u32)?) ?? 0u64).to_u32()
+            let envelope = vaeljs.secrets.vshp_protect(plain.view_of(), payload_type, key_bytes.view_of(), kdf, iterations, chunk_size) catch {
+                e => {
+                    zeroize_host_bytes(mut plain)
+                    zeroize_host_bytes(mut key_bytes)
+                    info.set_error(std.text.show(e))
+                    return -1i32
+                }
+            }
+            zeroize_host_bytes(mut plain)
+            zeroize_host_bytes(mut key_bytes)
+            return secret_return_json(info, encode_b64(envelope.view_of()).clone())?
+        } else if sub == "vshp_unprotect_b64" {
+            let env_b64 = secret_arg_str(info, 2u32)?
+            let raw_env = std.bytes.Bytes.with_capacity(env_b64.len())
+            raw_env.push_str(env_b64.clone())
+            let env_vec = std.enc.base64_decode_vec(raw_env.view_of(), std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => {
+                    info.set_error("invalid base64 VSHP envelope")
+                    return -1i32
+                }
+            }
+            let envelope = std.bytes.Bytes.from_vec(move env_vec)
+            let key_b64 = secret_arg_str(info, 3u32)?
+            let key_bytes = match resolve_vshp_key(perm_slot, key_b64.clone()) {
+                .Some(k) => k,
+                .None => {
+                    info.set_error("invalid VSHP key")
+                    return -1i32
+                }
+            }
+            let (payload_type, plain) = vaeljs.secrets.vshp_unprotect(envelope.view_of(), key_bytes.view_of()) catch {
+                e => {
+                    zeroize_host_bytes(mut key_bytes)
+                    info.set_error(std.text.show(e))
+                    return -1i32
+                }
+            }
+            zeroize_host_bytes(mut key_bytes)
+            let plain_bytes = plain
+            let b64 = encode_b64(plain_bytes.view_of())
+            zeroize_host_bytes(mut plain_bytes)
+            let json = "{\"payloadType\":$payload_type,\"b64\":${vaeljs.swc.js_string_literal(b64.clone())}}"
+            return secret_return_json(info, json.clone())?
+        } else if sub == "vshp_unprotect_seal" {
+            let env_b64 = secret_arg_str(info, 2u32)?
+            let raw_env = std.bytes.Bytes.with_capacity(env_b64.len())
+            raw_env.push_str(env_b64.clone())
+            let env_vec = std.enc.base64_decode_vec(raw_env.view_of(), std.enc.Base64.Standard) catch {
+                std.Malformed { .. } => {
+                    info.set_error("invalid base64 VSHP envelope")
+                    return -1i32
+                }
+            }
+            let envelope = std.bytes.Bytes.from_vec(move env_vec)
+            let key_b64 = secret_arg_str(info, 3u32)?
+            let key_bytes = match resolve_vshp_key(perm_slot, key_b64.clone()) {
+                .Some(k) => k,
+                .None => {
+                    info.set_error("invalid VSHP key")
+                    return -1i32
+                }
+            }
+            let (payload_type, plain) = vaeljs.secrets.vshp_unprotect(envelope.view_of(), key_bytes.view_of()) catch {
+                e => {
+                    zeroize_host_bytes(mut key_bytes)
+                    info.set_error(std.text.show(e))
+                    return -1i32
+                }
+            }
+            zeroize_host_bytes(mut key_bytes)
+            let label = secret_arg_str(info, 4u32)?
+            let env_key_s = secret_arg_str(info, 5u32)?
+            let hosts = parse_hosts_json(secret_arg_str(info, 6u32)?)
+            let v = match load_or_new_secret_vault(perm_slot) {
+                .Some(x) => x,
+                .None => {
+                    let p = plain
+                    zeroize_host_bytes(mut p)
+                    info.set_error("secret vault unavailable")
+                    return -1i32
+                }
+            }
+            let (id, cap) = if env_key_s.is_empty() {
+                v.seal(plain.view_of(), label.clone(), .None, hosts) catch {
+                    e => {
+                        let p = plain
+                        zeroize_host_bytes(mut p)
+                        info.set_error(std.text.show(e))
+                        return -1i32
+                    }
+                }
+            } else {
+                v.mark_env_secret(env_key_s.clone(), plain.view_of(), hosts) catch {
+                    e => {
+                        let p = plain
+                        zeroize_host_bytes(mut p)
+                        info.set_error(std.text.show(e))
+                        return -1i32
+                    }
+                }
+            }
+            let plain_bytes = plain
+            zeroize_host_bytes(mut plain_bytes)
+            let _ = save_secret_vault(perm_slot, v)
+            let json = "{\"id\":$id,\"cap\":${vaeljs.swc.js_string_literal(cap.clone())},\"payloadType\":$payload_type}"
+            return secret_return_json(info, json.clone())?
         } else {
             info.set_error("unknown secret sub-op")
             -1i32

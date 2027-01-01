@@ -42,6 +42,14 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     if (globalThis[_sym]) return;
     const _store = new WeakMap();
     const _exprStore = new WeakMap();
+    const _cleared = new WeakSet();
+    const _clearedInfos = new WeakSet();
+    function _clearedError() {
+      const err = new Error("VAEL_SECRET_CLEARED: secret has been cleared from memory");
+      err.code = "VAEL_SECRET_CLEARED";
+      return err;
+    }
+    function _msgOf(e) { return String(e && e.message ? e.message : e); }
     const _MASK = "********";
     const _B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
     function _op57(sub, a, b, c, d) { return globalThis.__vael_op(57, sub, a, b, c, d); }
@@ -76,8 +84,31 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       }
       return Uint8Array.from(bytes);
     }
+    function _stripEnvPrefix(env) {
+      const t = String(env);
+      if (t.startsWith("vsh:enc:v1:")) return t.slice(11);
+      if (t.startsWith("vshp1:")) return t.slice(6);
+      return t;
+    }
     function _plainBytes(info) {
-      return _fromB64(String(_op57("unseal_bytes", info.id, info.cap)));
+      if (!info) throw new TypeError("not a SecretValue");
+      if (_clearedInfos.has(info)) throw _clearedError();
+      if (info.envelope && !(Number(info.id) > 0)) {
+        const raw = _op57("vshp_unprotect_b64", _stripEnvPrefix(info.envelope), "");
+        const parsed = typeof raw === "string" && raw !== "" ? JSON.parse(raw) : raw;
+        const b64 = parsed && typeof parsed.b64 === "string" ? parsed.b64 : String(raw);
+        return _fromB64(b64);
+      }
+      if (!(Number(info.id) > 0)) throw new TypeError("not a SecretValue");
+      try {
+        return _fromB64(String(_op57("unseal_bytes", info.id, info.cap)));
+      } catch (e) {
+        if (_msgOf(e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw _clearedError();
+        let metaEmpty = false;
+        try { metaEmpty = String(_op57("meta", info.id)) === ""; } catch { metaEmpty = true; }
+        if (metaEmpty) throw _clearedError();
+        throw e;
+      }
     }
     function _renderExpr(parts) {
       if (!parts) return _MASK;
@@ -134,8 +165,33 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       revoke() {
         const info = _store.get(this);
         if (!info) return false;
+        _cleared.add(this);
+        _clearedInfos.add(info);
         try { return _op57("delete", info.id, info.cap) === "1"; } catch { return false; }
       }
+      clear() {
+        const info = _store.get(this);
+        if (!info || _clearedInfos.has(info)) return false;
+        _cleared.add(this);
+        _clearedInfos.add(info);
+        if (Number(info.id) > 0) {
+          try { return _op57("delete", info.id, info.cap) === "1"; } catch { return false; }
+        }
+        return true;
+      }
+      dispose() {
+        this.clear();
+      }
+      get isCleared() {
+        const info = _store.get(this);
+        if (!info) return true;
+        if (_clearedInfos.has(info)) return true;
+        if (info.envelope && !(Number(info.id) > 0)) return false;
+        try { return String(_op57("meta", info.id)) === ""; } catch { return true; }
+      }
+    }
+    if (typeof Symbol.dispose === "symbol") {
+      SecretValue.prototype[Symbol.dispose] = function () { this.clear(); };
     }
     class SecretExpr {
       constructor() {
@@ -148,7 +204,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       [Symbol.for("nodejs.util.inspect.custom")]() { return this.toString(); }
     }
     function _isObj(v) { return (typeof v === "object" && v !== null) || typeof v === "function"; }
-    function _makeSecret(id, cap, label, envKey, allowedHosts) {
+    function _makeSecret(id, cap, label, envKey, allowedHosts, envelope) {
       const inst = Object.create(SecretValue.prototype);
       _store.set(inst, Object.freeze({
         __proto__: null,
@@ -157,6 +213,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
         label: label || "",
         envKey: envKey || null,
         allowedHosts: Object.freeze((allowedHosts || []).slice()),
+        envelope: envelope ? String(envelope) : null,
       }));
       return Object.freeze(inst);
     }
@@ -184,8 +241,51 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       },
       descriptor: (v) => {
         const i = _isObj(v) ? _store.get(v) : undefined;
-        return i ? JSON.stringify({ __vael_secret_id: i.id, __vael_secret_cap: i.cap }) : null;
+        if (i && (_cleared.has(v) || _clearedInfos.has(i))) throw _clearedError();
+        if (i && i.envelope && !(Number(i.id) > 0)) {
+          // Envelope-only secrets have no vault entry to descriptor-link;
+          // sinks that need plaintext go through plainBytes instead.
+          return null;
+        }
+        if (i && !(Number(i.id) > 0)) return null;
+        if (i) {
+          try {
+            if (String(_op57("meta", i.id)) === "") throw _clearedError();
+          } catch (e) {
+            if (_msgOf(e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw _clearedError();
+          }
+          return JSON.stringify({ __vael_secret_id: i.id, __vael_secret_cap: i.cap });
+        }
+        return null;
       },
+      clearedError: _clearedError,
+      assertNotCleared: (v) => {
+        const i = _isObj(v) ? _store.get(v) : undefined;
+        if (!i) return;
+        if (_cleared.has(v) || _clearedInfos.has(i)) throw _clearedError();
+        if (i.envelope && !(Number(i.id) > 0)) return;
+        try {
+          if (Number(i.id) > 0 && String(_op57("meta", i.id)) === "") throw _clearedError();
+        } catch (e) {
+          if (_msgOf(e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw _clearedError();
+        }
+      },
+      isClearedOf: (v) => {
+        const i = _isObj(v) ? _store.get(v) : undefined;
+        if (!i) return true;
+        if (_cleared.has(v) || _clearedInfos.has(i)) return true;
+        if (i.envelope && !(Number(i.id) > 0)) return false;
+        try { return String(_op57("meta", i.id)) === ""; } catch { return true; }
+      },
+      envelopeOf: (v) => {
+        const i = _isObj(v) ? _store.get(v) : undefined;
+        return i && i.envelope ? i.envelope : null;
+      },
+      clearAll: () => String(_op57("clear_all")) === "1",
+      vshpProtectB64: (plainB64, payloadType, keyB64, kdf, iterations, chunkSize) => String(_op57("vshp_protect_b64", plainB64, String(payloadType), keyB64 || "", String(kdf), String(iterations), String(chunkSize))),
+      vshpUnprotectB64: (envB64, keyB64) => JSON.parse(String(_op57("vshp_unprotect_b64", envB64, keyB64 || ""))),
+      vshpValidate: (text) => String(_op57("vshp_validate", String(text))),
+      stripEnvPrefix: _stripEnvPrefix,
       plainBytes: _plainBytes,
       sealBytes: (bytes, label, envKey, hosts) => JSON.parse(String(_op57("seal_b64", _toB64(bytes), label || "", envKey || "", JSON.stringify(hosts || [])))),
       fromB64: _fromB64,
@@ -3437,8 +3537,8 @@ pub fn builtin_export_names(specifier: str) -> Vec<str> {
         "vael:metrics" => ["ConsoleMeterProvider", "MemoryMeterProvider", "NoopMeterProvider", "createMeter", "defineMeterProvider", "getMeter", "getMeterProvider", "renderConsoleSummary", "renderPrometheus", "setMeterProvider", "snapshotMetrics"],
         "vael:os" => ["DARWIN", "DEV_NULL", "DIR_SEP", "EOL", "EXE_EXT", "FREEBSD", "LINUX", "PATH_SEP", "UNIX", "WINDOWS", "arch", "platform"],
         "vael:os/dirs" => ["cacheDir", "configDir", "dataDir", "desktopDir", "documentsDir", "downloadsDir", "homeDir", "localDataDir", "picturesDir", "runtimeDir", "specialFolder", "stateDir", "tempDir", "xdgDirs"],
-        "vael:os/env" => ["EnvDiff", "UnpermittedCommandError", "appendPath", "delete", "diff", "entries", "expand", "expandAsync", "get", "getPath", "getSecret", "has", "hasPath", "home", "hostname", "isSecret", "joinPath", "markSecret", "merge", "meta", "os", "path", "prependPath", "proxy", "remove", "removePath", "replacePath", "set", "setPath", "setSecret", "shell", "splitPath", "toObject", "toRedactedObject", "union", "user"],
-        "vael:secrets" => ["SecretExpr", "SecretValue", "isSecret", "isSecretExpr", "meta", "scrub", "seal", "secret", "secretBasicAuth", "secretHeader", "useSecret", "withPlaintext"],
+        "vael:os/env" => ["EnvDiff", "UnpermittedCommandError", "appendPath", "clearAllSecrets", "clearSecret", "delete", "diff", "entries", "expand", "expandAsync", "get", "getPath", "getSecret", "has", "hasPath", "home", "hostname", "isSecret", "joinPath", "markSecret", "merge", "meta", "os", "path", "prependPath", "proxy", "remove", "removePath", "replacePath", "set", "setPath", "setSecret", "shell", "splitPath", "toObject", "toRedactedObject", "union", "user"],
+        "vael:secrets" => ["SecretExpr", "SecretValue", "clearAll", "isSecret", "isSecretExpr", "meta", "protect", "scrub", "seal", "secret", "secretBasicAuth", "secretHeader", "unprotect", "useSecret", "withPlaintext"],
         "vael:os/keyring" => ["getSecret", "getSecretString", "getSecretStringSync", "getSecretSync", "isAvailable", "isAvailableAsync", "listAccounts", "listAccountsSync", "listSecrets", "listSecretsSync", "removeSecret", "removeSecretSync", "saveSecret", "saveSecretSync", "wipeSecret"],
         "vael:os/proc" => ["current", "findByName", "get", "isRunning", "list"],
         "vael:os/release" => ["parseOsRelease", "parseSystemVersionPlist", "release"],

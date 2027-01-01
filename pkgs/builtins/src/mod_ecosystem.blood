@@ -4363,6 +4363,7 @@ export function set(key, value) {
   _validateKey(key);
   const _core = _secretCore();
   if (_core && _core.isSecret(value)) {
+    _core.assertNotCleared(value);
     const _info = _core.info(value);
     try { _op57("mark_env_ref", _info.id, _info.cap, String(key)); } catch {}
     _overlay.delete(String(key));
@@ -4380,6 +4381,7 @@ export function setSecret(key, value, opts) {
   const core = _secretCore();
   if (!core) throw _envError("VAEL_ENV_SECRET_UNAVAILABLE", "Secret vault is unavailable in this runtime");
   if (core.isSecret(value)) {
+    core.assertNotCleared(value);
     const info = core.info(value);
     let ok = false;
     try { ok = _op57("mark_env_ref", info.id, info.cap, k) === "1"; } catch {}
@@ -4394,6 +4396,22 @@ export function setSecret(key, value, opts) {
   _overlay.delete(k);
   _deleted.delete(k);
   return core.makeSecret(parsed.id, parsed.cap, k, k, hosts);
+}
+
+export function clearSecret(key) {
+  const k = String(key);
+  let ok = false;
+  const sv = _getSecretValue(k);
+  if (sv !== undefined) {
+    try { ok = sv.clear() !== false; } catch { ok = false; }
+  }
+  try { _op57("unmark_env", k); } catch {}
+  _overlay.delete(k);
+  return ok || sv !== undefined;
+}
+
+export function clearAllSecrets() {
+  try { return _op57("clear_all") === "1"; } catch { return false; }
 }
 
 export function getSecret(key) {

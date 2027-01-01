@@ -42,6 +42,7 @@ static void unlock_store(void) {
 }
 #else
 #include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -64,6 +65,70 @@ typedef struct {
 static PermSlot *g_slots = NULL;
 static size_t g_cap = 0;
 static uint64_t g_next_id = 1;
+
+/* Secure zeroization (process-stop hardening): every perm-store buffer
+   is wiped with a compiler-/optimizer-proof wipe before it is freed, and
+   all live buffers are wiped on normal exit (`atexit`) and on
+   SIGINT/SIGTERM. The signal path deliberately takes no lock (a signal
+   may interrupt a lock holder) and wipes through the unlocked loop. */
+static void vael_secure_zero(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0) return;
+#if defined(_WIN32)
+    SecureZeroMemory(ptr, len);
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+    explicit_bzero(ptr, len);
+#else
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+#endif
+}
+
+static void vael_perm_zero_all_unlocked(void) {
+    for (size_t i = 0; i < g_cap; i++) {
+        if (g_slots[i].id != 0 && g_slots[i].data != NULL) {
+            vael_secure_zero(g_slots[i].data, g_slots[i].len);
+        }
+    }
+}
+
+void vael_perm_store_zero_all_on_exit(void) {
+    lock_store();
+    vael_perm_zero_all_unlocked();
+    unlock_store();
+}
+
+#if defined(_WIN32)
+static INIT_ONCE g_exit_hooks_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK vael_exit_hooks_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    atexit(vael_perm_store_zero_all_on_exit);
+    return TRUE;
+}
+static void vael_ensure_exit_hooks(void) {
+    InitOnceExecuteOnce(&g_exit_hooks_once, vael_exit_hooks_init_cb, NULL, NULL);
+}
+#else
+typedef void (*vael_sighandler_t)(int);
+static vael_sighandler_t g_prev_sigint_handler = SIG_DFL;
+static vael_sighandler_t g_prev_sigterm_handler = SIG_DFL;
+static void vael_perm_signal_handler(int sig) {
+    vael_perm_zero_all_unlocked();
+    vael_sighandler_t prev = (sig == SIGTERM) ? g_prev_sigterm_handler : g_prev_sigint_handler;
+    signal(sig, prev != NULL ? prev : SIG_DFL);
+    raise(sig);
+    _exit(128 + sig);
+}
+static pthread_once_t g_exit_hooks_once = PTHREAD_ONCE_INIT;
+static void vael_install_exit_hooks(void) {
+    g_prev_sigint_handler = signal(SIGINT, vael_perm_signal_handler);
+    g_prev_sigterm_handler = signal(SIGTERM, vael_perm_signal_handler);
+    atexit(vael_perm_store_zero_all_on_exit);
+}
+static void vael_ensure_exit_hooks(void) {
+    pthread_once(&g_exit_hooks_once, vael_install_exit_hooks);
+}
+#endif
+
 
 
 /* Optional runtime-loaded libzstd: the host ops for node:zlib zstd use
@@ -908,6 +973,7 @@ static uint32_t vael_perm_compute_quick_flags(const uint8_t *json, size_t len) {
 }
 
 uint64_t vael_lite_perm_store_insert(const uint8_t *json, size_t len) {
+    vael_ensure_exit_hooks();
     uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);
     if (copy == NULL) {
         return 0;
@@ -1003,10 +1069,12 @@ void vael_lite_perm_store_remove(uint64_t slot_id) {
         return;
     }
     uint8_t *to_free = NULL;
+    size_t to_free_len = 0;
     lock_store();
     for (size_t i = 0; i < g_cap; i++) {
         if (g_slots[i].id == slot_id) {
             to_free = g_slots[i].data;
+            to_free_len = g_slots[i].len;
             g_slots[i].id = 0;
             g_slots[i].data = NULL;
             g_slots[i].len = 0;
@@ -1015,6 +1083,7 @@ void vael_lite_perm_store_remove(uint64_t slot_id) {
         }
     }
     unlock_store();
+    vael_secure_zero(to_free, to_free_len);
     free(to_free);
 }
 
@@ -1047,9 +1116,7 @@ int32_t vael_lite_perm_store_replace(uint64_t slot_id, const uint8_t *json, size
     }
     unlock_store();
     if (to_free != NULL) {
-        if (to_free_len > 0) {
-            memset(to_free, 0, to_free_len);
-        }
+        vael_secure_zero(to_free, to_free_len);
         free(to_free);
         return 0;
     }
