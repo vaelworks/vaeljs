@@ -758,15 +758,6 @@ void vael_v8_isolate_free(void *iso_ptr) {
     VaelV8Isolate *vis = (VaelV8Isolate *)iso_ptr;
     if (!vis) return;
     vael_v8_isolate_clear_modules(vis);
-    {
-        struct VaelV8CbData *cbd = vis->cb_data_head;
-        while (cbd) {
-            struct VaelV8CbData *next = cbd->next;
-            free(cbd);
-            cbd = next;
-        }
-        vis->cb_data_head = NULL;
-    }
     free(vis->modules);
     free(vis->script_id_urls);
     if (vis->context_global) {
@@ -777,6 +768,17 @@ void vael_v8_isolate_free(void *iso_ptr) {
     }
     if (vis->allocator) {
         v8__ArrayBuffer__Allocator__DELETE(vis->allocator);
+    }
+    /* Host-callback data may be referenced by JS functions (via their
+     * External) until the isolate is disposed; free it only now. */
+    {
+        struct VaelV8CbData *cbd = vis->cb_data_head;
+        while (cbd) {
+            struct VaelV8CbData *next = cbd->next;
+            free(cbd);
+            cbd = next;
+        }
+        vis->cb_data_head = NULL;
     }
     free(vis);
 }
@@ -1794,17 +1796,8 @@ int32_t vael_v8_register_host_fn(void *iso_ptr,
     if (!fn || v8__TryCatch__HasCaught(tc)) {
         format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
         rc = VAEL_V8_ERR_EXCEPTION;
-    } else {
-        const void *global = v8__Context__Global(sc.ctx);
-        const void *key = v8_str(vis->isolate, (const char *)name, name_len);
-        int r = v8__Object__Set(global, sc.ctx, key, fn);
-        if (r != V8_MAYBE_TRUE || v8__TryCatch__HasCaught(tc)) {
-            format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
-            rc = VAEL_V8_ERR_EXCEPTION;
-        }
-    }
-
-    if (rc != VAEL_V8_OK) {
+        /* Function creation failed: no JS function holds `cbd` yet, so
+         * it is safe to unlink and free it here (before Object__Set). */
         struct VaelV8CbData **pp = &vis->cb_data_head;
         while (*pp) {
             if (*pp == cbd) {
@@ -1814,6 +1807,17 @@ int32_t vael_v8_register_host_fn(void *iso_ptr,
             pp = &(*pp)->next;
         }
         free(cbd);
+    } else {
+        const void *global = v8__Context__Global(sc.ctx);
+        const void *key = v8_str(vis->isolate, (const char *)name, name_len);
+        int r = v8__Object__Set(global, sc.ctx, key, fn);
+        if (r != V8_MAYBE_TRUE || v8__TryCatch__HasCaught(tc)) {
+            format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
+            rc = VAEL_V8_ERR_EXCEPTION;
+        }
+        /* Once `fn` has been passed to Object__Set the JS function may
+         * retain `cbd` (via its External) even on a failed Set, so keep
+         * it linked until isolate teardown frees it. */
     }
 
     v8__TryCatch__DESTRUCT(tc);

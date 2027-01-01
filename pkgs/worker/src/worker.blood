@@ -369,7 +369,7 @@ priv fn scan_worker_specifiers(source: str) -> Vec<str> {
                     continue
                 }
                 if nx.kind == .LParen {
-                    if i + 2u64 < n && worker_is_spec_token(tokens[i + 2u64]) {
+                    if i + 2u64 < n && worker_is_spec_token(tokens[i + 2u64]) && i + 3u64 < n && (tokens[i + 3u64].kind == .RParen || tokens[i + 3u64].kind == .Comma) {
                         specs.push(worker_unquote_token(source, tokens[i + 2u64]))
                         i += 3u64
                         continue
@@ -386,7 +386,7 @@ priv fn scan_worker_specifiers(source: str) -> Vec<str> {
             }
         } else if txt == "require" {
             if i + 1u64 < n && tokens[i + 1u64].kind == .LParen {
-                if i + 2u64 < n && worker_is_spec_token(tokens[i + 2u64]) {
+                if i + 2u64 < n && worker_is_spec_token(tokens[i + 2u64]) && i + 3u64 < n && tokens[i + 3u64].kind == .RParen {
                     specs.push(worker_unquote_token(source, tokens[i + 2u64]))
                     i += 3u64
                     continue

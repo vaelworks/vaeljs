@@ -525,6 +525,8 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     const _state = { pending: _pending, handler: null, origThen: _origThen, origFinally: _origFinally, origReject: _P.reject, hooked: new _SetCtor([_P]), wrappedThen: null, wrappedFinally: null, makeReject: null, wrap: null, intrinsics: { __proto__: null, fnCall: _fnCall, reflectApply: _reflectApply, objectCreate: _objCreate, objectDefineProperty: _objDefineProperty, mapGet: _mapGet, mapSet: _mapSet, mapHas: _mapHas, mapDelete: _mapDelete, mapClear: _mapClear, mapForEach: _mapForEach, weakMapGet: _weakMapGet, weakMapSet: _weakMapSet, setHas: _setHas, setAdd: _setAdd } };
     const _isObj = (v) => v !== null && (typeof v === "object" || typeof v === "function");
     const _getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor;
+    const _getProto = Object.getPrototypeOf;
+    const _getOwnDesc = _getOwnPropertyDescriptor;
     const _speciesSym = Symbol.species;
     // Species-neutralized registration, mirroring the telemetry
     // module's `withSafeSpecies`: the engine consults
@@ -551,21 +553,29 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     };
     function _withSafeSpecies(fn, thisArg) {
       if (!_speciesSym || typeof _P !== "function") return fn();
-      // O(1) fast path: a plain native Promise (its constructor is the
-      // intrinsic Promise, or it is the Promise constructor itself for
-      // `reject`) whose species is the intrinsic Promise or untouched
-      // needs no neutralization -- the engine derives a plain Promise
-      // either way. Subclasses and custom species keep the full guard.
+      // O(1) fast path (non-`reject` calls only): a plain native
+      // Promise needs no neutralization -- the engine derives a plain
+      // Promise either way. Verified getter-free via
+      // getPrototypeOf/getOwnPropertyDescriptor only (never reading
+      // `thisArg.constructor` or `_ctor[_speciesSym]`, which would
+      // invoke user getters): the receiver's prototype is
+      // `_P.prototype`, any own `constructor` on the receiver is a data
+      // descriptor for `_P`, the own `constructor` on `_P.prototype` is
+      // a data descriptor for `_P`, and any own species on `_P` is a
+      // data descriptor for `_P`/`undefined`. Everything else
+      // (subclasses, `reject`, custom species) keeps the full guard.
       try {
-        let _ctor;
-        if (thisArg === _P) {
-          _ctor = _P;
-        } else if (thisArg !== null && (typeof thisArg === "object" || typeof thisArg === "function")) {
-          _ctor = thisArg.constructor;
-        }
-        if (_ctor === _P) {
-          const _species = _ctor[_speciesSym];
-          if (_species === _P || _species === undefined) return fn();
+        if (thisArg !== null && thisArg !== _P && (typeof thisArg === "object" || typeof thisArg === "function")) {
+          const _isDataDesc = (desc, key) => !!desc && !!_reflectApply(_fnCall, _getOwnDesc, [desc, key]);
+          if (_reflectApply(_fnCall, _getProto, [thisArg]) === _P.prototype) {
+            const _thisCtorDesc = _reflectApply(_fnCall, _getOwnDesc, [thisArg, "constructor"]);
+            const _protoCtorDesc = _reflectApply(_fnCall, _getOwnDesc, [_P.prototype, "constructor"]);
+            const _speciesDesc = _reflectApply(_fnCall, _getOwnDesc, [_P, _speciesSym]);
+            const _thisCtorOk = !_thisCtorDesc || (_isDataDesc(_thisCtorDesc, "value") && _thisCtorDesc.value === _P);
+            const _protoCtorOk = !!_protoCtorDesc && _isDataDesc(_protoCtorDesc, "value") && _protoCtorDesc.value === _P;
+            const _speciesOk = !_speciesDesc || (_isDataDesc(_speciesDesc, "value") && (_speciesDesc.value === _P || _speciesDesc.value === undefined));
+            if (_thisCtorOk && _protoCtorOk && _speciesOk) return fn();
+          }
         }
       } catch {}
       const _targets = [];

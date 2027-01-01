@@ -379,6 +379,7 @@ struct napi_env__ {
 
     struct napi_threadsafe_function__ *tsfns;
     size_t active_refed_tsfns;
+    bool shutting_down;
 };
 
 static const napi_node_version g_node_version = {
@@ -3193,7 +3194,17 @@ void vael_napi_env_free(uint64_t env_ptr) {
     if (!env || !is_owner_thread(env)) return;
 
     /* Bounded drain: shutdown must not hang forever on stuck async work. */
-    (void)vael_napi_env_drain_deadline(env, vael_now_ms() + VAEL_NAPI_ENV_FREE_DRAIN_TIMEOUT_MS);
+    int32_t drain_rc = vael_napi_env_drain_deadline(env, vael_now_ms() + VAEL_NAPI_ENV_FREE_DRAIN_TIMEOUT_MS);
+    if (drain_rc == -2) {
+        /* Still-live async work threads / TSFNs after the deadline may
+         * still call into addon code and touch env/mutex/cond. Leaking
+         * the env (instead of dlclose/destroy/free) keeps that code
+         * mapped and the synchronisation primitives valid. */
+        vael_mutex_lock(&env->mutex);
+        env->shutting_down = true;
+        vael_mutex_unlock(&env->mutex);
+        return;
+    }
 
     /* Close all remaining handle scopes */
     while (env->top_scope) {
