@@ -149,13 +149,19 @@ static void vael_ensure_exit_hooks(void) {
 static struct sigaction g_prev_sigint_sa;
 static struct sigaction g_prev_sigterm_sa;
 static void vael_perm_signal_handler(int sig) {
-    vael_perm_zero_all_signal();
     struct sigaction *prev = (sig == SIGTERM) ? &g_prev_sigterm_sa : &g_prev_sigint_sa;
     void (*prev_handler)(int) = prev->sa_handler;
     if (prev_handler == SIG_IGN) {
         /* The signal was meant to be ignored: respect that instead of
-           terminating the process. */
+           terminating the process (and never wipe on an ignored signal). */
         return;
+    }
+    /* Only wipe when the previous disposition will terminate the process
+       (SIG_DFL without a SA_SIGINFO handler). A custom handler, plain or
+       SA_SIGINFO, runs instead and the process may continue, so its
+       secrets must survive. */
+    if (prev_handler == SIG_DFL && (prev->sa_flags & SA_SIGINFO) == 0) {
+        vael_perm_zero_all_signal();
     }
     sigaction(sig, prev, NULL);
     raise(sig);
@@ -166,12 +172,23 @@ static void vael_perm_signal_handler(int sig) {
 static pthread_once_t g_exit_hooks_once = PTHREAD_ONCE_INIT;
 static void vael_install_exit_hooks(void) {
     struct sigaction sa;
+    struct sigaction old_act;
     memset(&sa, 0, sizeof(sa));
     sa.sa_handler = vael_perm_signal_handler;
     sigemptyset(&sa.sa_mask);
     sa.sa_flags = 0;
-    sigaction(SIGINT, &sa, &g_prev_sigint_sa);
-    sigaction(SIGTERM, &sa, &g_prev_sigterm_sa);
+    /* Never override an explicit SIG_IGN disposition: record it as the
+       previous action and leave the signal ignored. */
+    if (sigaction(SIGINT, NULL, &old_act) == 0 && old_act.sa_handler == SIG_IGN) {
+        g_prev_sigint_sa = old_act;
+    } else {
+        sigaction(SIGINT, &sa, &g_prev_sigint_sa);
+    }
+    if (sigaction(SIGTERM, NULL, &old_act) == 0 && old_act.sa_handler == SIG_IGN) {
+        g_prev_sigterm_sa = old_act;
+    } else {
+        sigaction(SIGTERM, &sa, &g_prev_sigterm_sa);
+    }
     atexit(vael_perm_store_zero_all_on_exit);
 }
 static void vael_ensure_exit_hooks(void) {
@@ -1138,10 +1155,12 @@ void vael_lite_perm_store_remove(uint64_t slot_id) {
             break;
         }
     }
-    unlock_store();
+    /* Zeroize + free strictly inside the lock with g_in_mutation still
+       set, so a signal can never observe the freed buffer. */
     vael_secure_zero(to_free, to_free_len);
     free(to_free);
     g_in_mutation = 0;
+    unlock_store();
 }
 
 /* Replaces the payload stored under an existing slot id (used by the
@@ -1173,16 +1192,19 @@ int32_t vael_lite_perm_store_replace(uint64_t slot_id, const uint8_t *json, size
             break;
         }
     }
-    unlock_store();
+    /* Zeroize + free strictly inside the lock with g_in_mutation still
+       set, so a signal can never observe a freed buffer. */
     if (to_free != NULL) {
         vael_secure_zero(to_free, to_free_len);
         free(to_free);
         g_in_mutation = 0;
+        unlock_store();
         return 0;
     }
     vael_secure_zero(copy, len);
     free(copy);
     g_in_mutation = 0;
+    unlock_store();
     return -1;
 }
 
@@ -2442,6 +2464,8 @@ int32_t vael_lite_spawn_sync(
     uint64_t res_id = vael_spawn_result_insert_locked(out_dyn.data, out_dyn.len, err_dyn.data, err_dyn.len);
     unlock_store();
     if (res_id == 0) {
+        vael_secure_zero(out_dyn.data, out_dyn.len);
+        vael_secure_zero(err_dyn.data, err_dyn.len);
         free(out_dyn.data);
         free(err_dyn.data);
         if (out_errno != NULL) *out_errno = ENOMEM;
