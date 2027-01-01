@@ -7,6 +7,26 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.0-alpha.29] - 2027-01-01
+
+> **Alpha Pre-Release Notice:** `v0.0.0-alpha.29` is the first release built from the pure Blood monorepo (`blood 0.0.30`, `neotales/blood@v0.0.7`), replacing the legacy Rust crates (now archived under `archive/pre-blood`).
+
+### Added
+
+- **Pure Blood monorepo & cross-platform targets:** Upgraded the workspace to `blood 0.0.30` and `neotales/blood@v0.0.7`, wired `tls.awslc` for `vjs`, and added fully static `linux-x64-musl` and `linux-arm64-musl` Alpine targets for `vjs-lite`.
+- **Secret-aware environment & sink-scoped encryption (`vael:secrets`):** Added AES-256-GCM `SecretVault` with `# vaelenv:secret` and `# vaelenv:encrypted secret` VaelShell-compatible VSHP `.env` directives, explicit `clear()` / `[Symbol.dispose]()` / `clearAll()` lifecycle controls, process exit/signal zeroization, output scrubbing, and authorized sink decryption across first-class HTTP (`op 58` with `allowedHosts` and cross-origin redirect stripping), crypto (`op 59`), database DSNs, keyring stdin-piping, templates, and telemetry.
+- **`vjs lsp` proxy/fallback & host-app auto-discovery:** Added per-path proxy/fallback mode (`--fallback-ts`, `--fallback`, `--enable-path`, `--disable-path`) for mixed repos plus automatic host-app pack discovery (`vjs-host.json` and ambient `.d.ts`) from `.vael/lsp-hosts/` and `~/.local/share/vael/lsp-hosts/`.
+- **Workspaces, tasks, DB migrations, HTTP mux & module loaders:** Added workspace and subpath `exports` resolution, `vjs tasks <name>`, `vjs db migrate <status|plan|up|down>`, `vael:http` `ServeMux`/cookies/middleware, external `github:`/`gh:`/`git:`/`https:`/`file:` module sources, and stdin (`-`) script execution.
+- **API & `.d.ts` parity and editor ecosystem:** Expanded `vael:*` builtin API and TypeScript definition parity (`@vaeljs/types` covering 113 modules), 14 editor integrations, and cross-platform remote install scripts.
+
+### Security
+
+- **Runtime & host-op hardening:** Enforced SQLite `op 18`/`25` permissions, added `--deny-*=` and `--deny-sys` CLI flags, applied `O_CLOEXEC` and 64 MiB read caps, deepest-ancestor write canonicalization, tar symlink rejection, and worker/DoS resource caps.
+
+### Performance
+
+- **Performance & memory wave:** Added permissionless host-op fast paths, lazy worker module loading, leak/thread bounds, and `mod_exec_script` deduplication (−548 KB).
+
 ## [0.0.0-alpha.28] - 2026-12-21
 
 > **Alpha Pre-Release Notice:** `v0.0.0-alpha.28` supersedes `v0.0.0-alpha.27` (which published all 18 crates to crates.io without GitHub Release binaries after release smoke tests caught a timer-wheel microtask-checkpoint regression), delivering the full `v0.0.0-alpha.26`/`v0.0.0-alpha.27` feature set and breaking changes together with the `node:timers` fix below. `latest.txt` remains at `v0.0.0-alpha.25` until the `v0.0.0-alpha.28` GitHub Release assets are live.

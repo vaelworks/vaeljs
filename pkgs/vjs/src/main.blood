@@ -781,7 +781,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     }
     if first == "-V" || first == "--version" || first == "version" {
         let ver = vaeljs.core.engine_version()
-        write_line("vjs 0.0.0-blood (V8 $ver)")
+        write_line("vjs 0.0.0-alpha.29 (V8 $ver)")
         return 0u8
     }
 
