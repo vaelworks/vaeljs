@@ -1317,6 +1317,20 @@ priv fn push_completion(mut items: Vec<CompletionItem>, mut seen: Vec<str>, labe
     items.push(CompletionItem { label: label.clone(), kind })
 }
 
+/// Appends host-pack virtual-module specifiers that match the typed
+/// module-specifier `prefix`: with a `vael:`/`node:` prefix only matching
+/// host specifiers are offered, and in general specifier context a partial
+/// prefix (e.g. `vaelget/s`) likewise filters host modules cleanly.
+priv fn push_host_module_completions(mut items: Vec<CompletionItem>, mut seen_specs: Vec<str>, packs: Vec<HostPack>, prefix: str) {
+    for pack in packs.view_of() {
+        for vm in pack.virtual_modules.view_of() {
+            if vm.specifier.starts_with(prefix) {
+                push_completion(mut items, mut seen_specs, vm.specifier, 9u32)
+            }
+        }
+    }
+}
+
 priv fn completions_at(doc: str, line: u64, character: u64, packs: Vec<HostPack>) -> Vec<CompletionItem> {
     let items = Vec.new<CompletionItem>()
     let lines = split_doc_lines(doc)
@@ -1329,11 +1343,7 @@ priv fn completions_at(doc: str, line: u64, character: u64, packs: Vec<HostPack>
                 for i in 0..specs.len() {
                     push_completion(mut items, mut seen_specs, specs[i].clone(), 9u32)
                 }
-                for pack in packs.view_of() {
-                    for vm in pack.virtual_modules.view_of() {
-                        push_completion(mut items, mut seen_specs, vm.specifier, 9u32)
-                    }
-                }
+                push_host_module_completions(mut items, mut seen_specs, packs, prefix)
                 return items
             }
             if prefix.starts_with("node:") {
@@ -1342,15 +1352,11 @@ priv fn completions_at(doc: str, line: u64, character: u64, packs: Vec<HostPack>
                 for i in 0..specs.len() {
                     push_completion(mut items, mut seen_specs, specs[i].clone(), 9u32)
                 }
-                for pack in packs.view_of() {
-                    for vm in pack.virtual_modules.view_of() {
-                        push_completion(mut items, mut seen_specs, vm.specifier, 9u32)
-                    }
-                }
+                push_host_module_completions(mut items, mut seen_specs, packs, prefix)
                 return items
             }
             // General module-specifier context (including `import … from "…"`):
-            // built-ins alongside every active host-pack virtual module.
+            // built-ins alongside the prefix-matching host-pack virtual modules.
             let seen_specs = Vec.new<str>()
             for spec in vael_module_specifiers().view_of() {
                 push_completion(mut items, mut seen_specs, spec, 9u32)
@@ -1358,11 +1364,7 @@ priv fn completions_at(doc: str, line: u64, character: u64, packs: Vec<HostPack>
             for spec in node_module_specifiers().view_of() {
                 push_completion(mut items, mut seen_specs, spec, 9u32)
             }
-            for pack in packs.view_of() {
-                for vm in pack.virtual_modules.view_of() {
-                    push_completion(mut items, mut seen_specs, vm.specifier, 9u32)
-                }
-            }
+            push_host_module_completions(mut items, mut seen_specs, packs, prefix)
             return items
         }
         // Member access on a host-pack global (or namespace/default import):

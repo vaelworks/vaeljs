@@ -410,3 +410,162 @@ test "proxy discovers packs on initialize, routes vpkg.ts to Vael, and reloads l
         LspProxySession.close_fallback(move sess)
     }
 }
+
+/// Creates a symlink `link` -> `target` via `ln -s`; `false` when unavailable.
+priv fn hp_try_symlink(target: str, link: str) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("ln")
+    cmd.args = ["-s", target.clone(), link.clone()]
+    try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+        std.sys.Nonzero { .. } => false,
+    }
+}
+
+test "host relative paths reject dot segments and the bare dot" {
+    assert(is_safe_host_relative_path("good.d.ts"))
+    assert(is_safe_host_relative_path("./good.d.ts"))
+    assert(!is_safe_host_relative_path("."))
+    assert(!is_safe_host_relative_path("types/./sdk.d.ts"))
+    assert(!is_safe_host_relative_path("./types/./sdk.d.ts"))
+    assert(!is_safe_host_relative_path("types/../sdk.d.ts"))
+    provide { std.sys.MemFs } {
+        assert(host_path_is_contained("/ws/pack/app", "types/a.d.ts"))
+        assert(!host_path_is_contained("/ws/pack/app", "."))
+        assert(!host_path_is_contained("/ws/pack/app", "types/./a.d.ts"))
+        assert(resolve_contained_host_path("/ws/pack/app", "types/a.d.ts") == .Some("/ws/pack/app/types/a.d.ts"))
+        assert(resolve_contained_host_path("/ws/pack/app", ".").is_none())
+    }
+}
+
+test "repeated ** glob segments and deep brace nesting complete fast" {
+    // Six `**` segments must not backtrack exponentially (DP matcher).
+    assert(matches_host_glob("**/**/**/**/**/**/x", "a/b/c/d/e/f/x"))
+    assert(matches_host_glob("**/**/**/**/**/**/x", "x"))
+    assert(!matches_host_glob("**/**/**/**/**/**/x", "a/b/c/d/e/f/g"))
+    assert(!matches_host_glob("**/**/**/**/**/**/x", "a/b/c/d/e/f/g/h/i/j/k"))
+    assert(matches_host_glob("src/**/**/test?.ts", "src/a/b/test1.ts"))
+    // Brace nesting beyond MAX_BRACE_DEPTH expands to nothing, quickly.
+    let deep = expand_braces("{{{{{{{{{{a}}}}}}}}}}")
+    assert(deep.is_empty())
+    assert(!matches_host_glob("{{{{{{{{{{a}}}}}}}}}}", "a"))
+    assert(MAX_BRACE_DEPTH == 8)
+    assert(expand_braces("{a,{b,c}}").len() == 3)
+}
+
+test "multi-line JSDoc closing line does not leak a slash into the doc" {
+    let text = "/** First line.\n * Second line.\n */\nexport const widget: string;\n"
+    let symbols = extract_dts_pack_info("/pack/widget.d.ts", text)
+    let .Some(widget) = hp_find_symbol(symbols, "widget") else {
+        assert(false)
+        return
+    }
+    assert(widget.doc == "First line. Second line.")
+    assert(!widget.doc.contains("/"))
+}
+
+test "declare module shorthand does not hijack the next declaration" {
+    let text = "declare module \"foo\";\ndeclare namespace Wrap {\n  export interface Inner {\n    x: string;\n  }\n}\ninterface Solo {\n  z: string;\n}\ndeclare module \"bar\";\ninterface After {\n  w: string;\n}\n"
+    let symbols = extract_dts_pack_info("/pack/shorthand.d.ts", text)
+    // The shorthand `declare module "foo";` must not turn the following
+    // namespace block into module "foo" (which would tag `Inner` with it).
+    assert(hp_find_symbol(symbols, "Inner").is_none())
+    let .Some(solo) = hp_find_symbol(symbols, "Solo") else {
+        assert(false)
+        return
+    }
+    assert(solo.module_specifier.is_empty())
+    assert(solo.fields.len() == 1 && solo.fields[0].name == "z")
+    let .Some(after) = hp_find_symbol(symbols, "After") else {
+        assert(false)
+        return
+    }
+    assert(after.module_specifier.is_empty())
+    assert(after.fields.len() == 1 && after.fields[0].name == "w")
+}
+
+test "over-cap manifest is rejected before loading" {
+    provide { std.sys.MemFs } {
+        let pad = std.bytes.Bytes.new()
+        pad.push_str("{\"name\":\"big\",\"pad\":\"")
+        for i in 0..(1024 * 1024) {
+            pad.push_byte('x')
+        }
+        pad.push_str("\"}")
+        let big = pad.to_str() ?? ""
+        assert(big.len() > MAX_HOST_MANIFEST_BYTES)
+        assert(parse_host_pack_manifest(big.clone(), "/ws/pack/big", "/ws/pack/big/vjs-host.json").is_none())
+        hp_write_file("/ws/pack/big/vjs-host.json", big.clone())?
+        hp_write_file("/ws/pack/big/big.d.ts", "declare const BIG: string;\n")?
+        assert(load_host_pack_at("/ws/pack/big").is_none())
+    }
+}
+
+test "symlinked app directory and symlinked manifest are rejected" {
+    provide { std.sys.Host } {
+        match std.sys.which("ln", .BinaryOnly) {
+            .Some(_) => {
+                let tmp = std.test.TempDir.with_prefix("v92symapp")?
+                defer { std.test.TempDir.close_quiet(move tmp) }
+                let base = std.test.TempDir.path(tmp)
+                let ws = "$base/ws"
+                let hosts_root = "$ws/.vael/lsp-hosts"
+
+                // A symlinked `<app>` dir escaping the discovery root.
+                let outside_app = "$base/outside-app"
+                hp_write_file("$outside_app/vjs-host.json", "{\"name\":\"evilapp\",\"types\":[\"evil.d.ts\"]}\n")?
+                hp_write_file("$outside_app/evil.d.ts", "declare const EVIL: string;\n")?
+                std.sys.Fs.make_dir_all(hosts_root)?
+                assert(hp_try_symlink(outside_app, "$hosts_root/evilapp"))
+                let srv = LspServer.new()
+                srv.set_workspace_root(.Some(ws.clone()))
+                srv.load_host_packs()
+                assert(srv.host_pack_count() == 0)
+
+                // A `vjs-host.json` symlink escaping its `<app>` directory.
+                let real_app = "$base/realhosts/realapp"
+                hp_write_file("$real_app/good.d.ts", "declare const GOOD: string;\n")?
+                hp_write_file("$base/outside-manifest.json", "{\"name\":\"realapp\",\"types\":[\"good.d.ts\"]}\n")?
+                assert(hp_try_symlink("$base/outside-manifest.json", "$real_app/vjs-host.json"))
+                assert(load_host_pack_at(real_app).is_none())
+            }
+            .None => {
+                assert(true)
+            }
+        }
+    }
+}
+
+test "host virtual-module completions are filtered by typed prefix" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        hp_write_vaelget_pack("/ws/.vael/lsp-hosts", "1.2.3")?
+        let srv = LspServer.new()
+        srv.set_workspace_root(.Some("/ws"))
+        srv.load_host_packs()
+        assert(srv.host_pack_count() == 1)
+
+        let uri = "file:///ws/vpkg.vts"
+        let doc = "import \"vael:h\";\nimport \"node:f\";\nimport \"vaelget/s\";\n"
+        let _opened = srv.handle_message(hp_did_open(uri, doc))
+
+        // `vael:` prefix: matching host module offered, non-matching hidden.
+        let comp_vael = srv.handle_message(hp_position_request(1, "textDocument/completion", uri, 0, 14)) ?? ""
+        assert(comp_vael.contains("\"label\":\"vael:hearth\",\"kind\":9"))
+        assert(!comp_vael.contains("\"label\":\"vaelget/sdk\""))
+
+        // `node:` prefix: no host `vael:`/`vaelget` specifiers leak in.
+        let comp_node = srv.handle_message(hp_position_request(2, "textDocument/completion", uri, 1, 14)) ?? ""
+        assert(comp_node.contains("\"label\":\"node:fs\",\"kind\":9"))
+        assert(!comp_node.contains("\"label\":\"vaelget/sdk\""))
+        assert(!comp_node.contains("\"label\":\"vael:hearth\""))
+
+        // General specifier context: partial prefix filters host modules,
+        // built-ins are still offered.
+        let comp_general = srv.handle_message(hp_position_request(3, "textDocument/completion", uri, 2, 17)) ?? ""
+        assert(comp_general.contains("\"label\":\"vaelget/sdk\",\"kind\":9"))
+        assert(!comp_general.contains("\"label\":\"vael:hearth\""))
+        assert(comp_general.contains("\"label\":\"vael:assert\",\"kind\":9"))
+    }
+}

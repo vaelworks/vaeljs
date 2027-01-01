@@ -791,6 +791,11 @@ pub fn LspProxySession.handle_message(mut sess: LspProxySession, body: str) -> V
         if watched_files_relevant(params) {
             reload_host_packs(mut sess)
         }
+        if has_fallback_child(sess) {
+            if child_write_frame(mut sess, encode_frame(body)) {
+                drain_child_brief(mut sess, mut outs)
+            }
+        }
         return outs
     }
 

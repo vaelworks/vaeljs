@@ -24,6 +24,10 @@ pub const MAX_HOST_DTS_BYTES: u64 = 4 * 1024 * 1024
 /// Maximum brace expansions produced for one glob pattern (brace-bomb cap).
 pub const MAX_HOST_GLOB_EXPANSIONS: u64 = 64
 
+/// Maximum brace-group nesting depth expanded for one glob pattern
+/// (deeply nested groups such as `{{{{{{{{{{a}}}}}}}}}}` are rejected).
+pub const MAX_BRACE_DEPTH: u64 = 8
+
 /// One field/member of a host-pack global or `.d.ts` interface.
 @derive(Eq, Show)
 pub struct HostGlobalField {
@@ -166,8 +170,9 @@ priv fn has_nul_byte(s: str) -> bool {
 
 /// Lexical safety check for a manifest-relative path: rejects empty paths,
 /// absolute paths (POSIX `/…` and Windows `C:…`/`C:/…`), backslashes, NUL,
-/// and any `..` segment. Callers loading from disk must additionally pass
-/// [`host_path_is_contained`], which follows symlinks via `std.path.resolve`.
+/// and any `.` or `..` segment. Callers loading from disk must additionally
+/// pass [`resolve_contained_host_path`], which follows symlinks via
+/// `std.path.resolve` and fails closed on resolution errors.
 pub fn is_safe_host_relative_path(rel: str) -> bool {
     if rel.is_empty() || has_nul_byte(rel) {
         return false
@@ -187,54 +192,60 @@ pub fn is_safe_host_relative_path(rel: str) -> bool {
         }
     }
     let normed = std.path.normalize(rel)
-    if normed == ".." || normed.starts_with("../") || normed.starts_with("/") {
+    if normed == "." || normed == ".." || normed.starts_with("../") || normed.starts_with("/") {
         return false
     }
     for seg in slash_segments(rel).view_of() {
-        if seg == ".." {
+        if seg == "." || seg == ".." {
             return false
         }
     }
     true
 }
 
-/// Returns `true` when `rel` is a safe relative path whose resolved location
-/// (following symlinks with `std.path.resolve`) stays strictly inside
-/// `app_dir`. When resolution fails (e.g. an in-memory filesystem without
-/// symlink support) the lexical containment of the normalized join is used.
-pub fn host_path_is_contained(app_dir: str, rel: str) -> bool needs { std.sys.Fs } {
+/// Resolves `rel` inside `base_dir` following symlinks (`std.path.resolve`)
+/// and returns the canonical candidate path when it stays strictly inside
+/// the canonical `base_dir` (`"$base_r/"` child prefix; the filesystem root
+/// `/` holds every non-root path). Returns `.None` when
+/// `rel` is not a safe relative path (see [`is_safe_host_relative_path`]) or
+/// when either resolution fails — resolution failures fail closed, never
+/// falling back to a lexical guess.
+pub fn resolve_contained_host_path(base_dir: str, rel: str) -> Option<str> needs { std.sys.Fs } {
     if !is_safe_host_relative_path(rel) {
-        return false
+        return .None
     }
-    let app_norm = normalize_route_path(app_dir)
-    let joined_norm = normalize_route_path(std.path.join(app_dir, rel))
-    let lexical_ok = if app_norm == "/" {
-        joined_norm.starts_with("/")
-    } else if app_norm.is_empty() {
-        !joined_norm.is_empty() && !joined_norm.starts_with("../")
-    } else {
-        joined_norm == app_norm || joined_norm.starts_with("$app_norm/")
-    }
-    let app_res: Option<str> = try {
-        .Some(std.path.resolve(app_dir)?)
+    let base_res: Option<str> = try {
+        .Some(std.path.resolve(base_dir)?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
-    let .Some(app_r) = app_res else {
-        return lexical_ok
+    let .Some(base_r) = base_res else {
+        return .None
     }
     let cand_res: Option<str> = try {
-        .Some(std.path.resolve(std.path.join(app_dir, rel))?)
+        .Some(std.path.resolve(std.path.join(base_dir, rel))?)
     } catch {
         std.sys.IoError { .. } => .None,
     }
     let .Some(cand_r) = cand_res else {
-        return lexical_ok
+        return .None
     }
-    if app_r == "/" {
-        return cand_r.starts_with("/")
+    if base_r == "/" {
+        if cand_r == "/" {
+            return .None
+        }
+        return .Some(cand_r)
     }
-    cand_r == app_r || cand_r.starts_with("$app_r/")
+    if cand_r.starts_with("$base_r/") {
+        return .Some(cand_r)
+    }
+    .None
+}
+
+/// Returns `true` when `rel` resolves (following symlinks) strictly inside
+/// `app_dir` — equivalently, when [`resolve_contained_host_path`] succeeds.
+pub fn host_path_is_contained(app_dir: str, rel: str) -> bool needs { std.sys.Fs } {
+    resolve_contained_host_path(app_dir, rel).is_some()
 }
 
 // ---------------------------------------------------------------------------
@@ -242,8 +253,12 @@ pub fn host_path_is_contained(app_dir: str, rel: str) -> bool needs { std.sys.Fs
 // ---------------------------------------------------------------------------
 
 /// Recursive worker for [`expand_braces`]; appends at most
-/// `MAX_HOST_GLOB_EXPANSIONS` expansions to `out`.
-priv fn expand_braces_into(pattern: str, mut out: Vec<str>) {
+/// `MAX_HOST_GLOB_EXPANSIONS` expansions to `out` and returns early (without
+/// emitting the pattern) once brace nesting exceeds `MAX_BRACE_DEPTH`.
+priv fn expand_braces_into(pattern: str, mut out: Vec<str>, nesting: u64) {
+    if nesting > MAX_BRACE_DEPTH {
+        return
+    }
     if out.len() >= MAX_HOST_GLOB_EXPANSIONS {
         return
     }
@@ -299,16 +314,17 @@ priv fn expand_braces_into(pattern: str, mut out: Vec<str>) {
             return
         }
         let combined = "$prefix$alt$suffix"
-        expand_braces_into(combined, mut out)
+        expand_braces_into(combined, mut out, nesting + 1u64)
     }
 }
 
 /// Expands every `{a,b,c}` brace group in `pattern`, bounded to
-/// `MAX_HOST_GLOB_EXPANSIONS` results so a hostile pattern cannot
-/// brace-bomb the server. Nested groups are expanded recursively.
+/// `MAX_HOST_GLOB_EXPANSIONS` results and `MAX_BRACE_DEPTH` nesting so a
+/// hostile pattern cannot brace-bomb the server. Nested groups are expanded
+/// recursively; patterns nested deeper than the cap expand to nothing.
 pub fn expand_braces(pattern: str) -> Vec<str> {
     let out = Vec.new<str>()
-    expand_braces_into(pattern, mut out)
+    expand_braces_into(pattern, mut out, 0)
     out
 }
 
@@ -346,28 +362,47 @@ priv fn segment_wildcard_match(pat: str, text: str) -> bool {
     p == pat.len()
 }
 
-/// Recursive segment matcher: `**` consumes zero or more whole segments.
-priv fn match_glob_segments(pat_segs: Vec<str>, path_segs: Vec<str>, pi: u64, si: u64) -> bool {
-    if pi >= pat_segs.len() {
-        return si >= path_segs.len()
+/// Collapses runs of consecutive `**` pattern segments into one: `**/**`
+/// matches exactly what a single `**` matches, without the extra states.
+priv fn collapse_star_segments(pat_segs: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for seg in pat_segs.view_of() {
+        if seg == "**" && !out.is_empty() && (out.get_cloned(out.len() - 1) ?? "") == "**" {
+            continue
+        }
+        out.push(seg.clone())
     }
-    let seg = pat_segs.get_cloned(pi) ?? ""
-    if seg == "**" {
-        for k in si..(path_segs.len() + 1) {
-            if match_glob_segments(pat_segs, path_segs, pi + 1, k) {
-                return true
+    out
+}
+
+/// Iterative DP segment matcher: `**` consumes zero or more whole segments.
+/// Runs in `O(P*S)` time with no exponential backtracking, so patterns like
+/// `**/**/**/**/**/**/x` against long non-matching paths stay fast. `prev`
+/// holds, per path prefix length, whether the pattern prefix consumed so
+/// far matches it; each pattern segment folds one row into the next.
+priv fn match_glob_segments(pat_segs: Vec<str>, path_segs: Vec<str>) -> bool {
+    let pats = collapse_star_segments(pat_segs)
+    let prev = Vec.new<bool>()
+    for si in 0..(path_segs.len() + 1) {
+        prev.push(si == 0)
+    }
+    for pi in 0..pats.len() {
+        let seg = pats.get_cloned(pi) ?? ""
+        let cur = Vec.new<bool>()
+        for si in 0..(path_segs.len() + 1) {
+            if seg == "**" {
+                let hit = (prev.get_cloned(si) ?? false) || (si > 0 && (cur.get_cloned(si - 1) ?? false))
+                cur.push(hit)
+            } else if si == 0 {
+                cur.push(false)
+            } else {
+                let text_seg = path_segs.get_cloned(si - 1) ?? ""
+                cur.push((prev.get_cloned(si - 1) ?? false) && segment_wildcard_match(seg, text_seg))
             }
         }
-        return false
+        prev = cur
     }
-    if si >= path_segs.len() {
-        return false
-    }
-    let text_seg = path_segs.get_cloned(si) ?? ""
-    if !segment_wildcard_match(seg, text_seg) {
-        return false
-    }
-    match_glob_segments(pat_segs, path_segs, pi + 1, si + 1)
+    prev.get_cloned(path_segs.len()) ?? false
 }
 
 /// Matches `pattern` against one already-brace-expanded candidate path.
@@ -377,7 +412,7 @@ priv fn glob_expansion_matches(expanded: str, rel_path: str) -> bool {
         return false
     }
     let path_segs = slash_segments(rel_path)
-    if match_glob_segments(pat_segs, path_segs, 0, 0) {
+    if match_glob_segments(pat_segs, path_segs) {
         return true
     }
     if !expanded.contains("/") && !path_segs.is_empty() {
@@ -838,7 +873,9 @@ priv struct DtsBlockCtx {
     base_depth: i64,
 }
 
-/// Cleans one JSDoc comment line: strips `/**`, `/*`, leading `*`, `*/`, `//`.
+/// Cleans one JSDoc comment line: strips `/**`, `/*`, `//`, a trailing
+/// `*/`, and a leading `*`. The trailing `*/` is stripped first so a
+/// standalone closing line (` */`) cleans to `""`, not `"/"`.
 priv fn clean_dts_doc_line(line: str) -> str {
     let rest = line.trim()
     if rest.starts_with("/**") {
@@ -848,11 +885,11 @@ priv fn clean_dts_doc_line(line: str) -> str {
     } else if rest.starts_with("//") {
         rest = slice_str(rest, 2, rest.len())
     }
-    if rest.starts_with("*") {
-        rest = slice_str(rest, 1, rest.len())
-    }
     if rest.ends_with("*/") {
         rest = slice_str(rest, 0, rest.len() - 2)
+    }
+    if rest.starts_with("*") {
+        rest = slice_str(rest, 1, rest.len())
     }
     rest.trim().clone()
 }
@@ -1288,13 +1325,27 @@ priv fn extract_dts_pack_info_in(text: str, source_path: str, default_module: st
 
         depth += dts_brace_delta(raw)
 
-        if pending_module is .Some(spec) && depth > depth_before {
-            module_stack.push(DtsBlockCtx { spec: spec.clone(), base_depth: depth_before })
-            pending_module = .None
+        // A pending `declare module`/`declare global` only becomes a block
+        // when this line actually opens one (`{` with positive net delta).
+        // Shorthand declarations ending in `;`, or a same-line balanced
+        // block (zero net delta after `{`), clear the pending context so it
+        // cannot hijack the next block that happens to open.
+        let shorthand_or_closed = trimmed.ends_with(";") || (depth == depth_before && raw.contains("{"))
+        if pending_module is .Some(spec) {
+            if depth > depth_before {
+                module_stack.push(DtsBlockCtx { spec: spec.clone(), base_depth: depth_before })
+                pending_module = .None
+            } else if shorthand_or_closed {
+                pending_module = .None
+            }
         }
-        if pending_global && depth > depth_before {
-            global_stack.push(DtsBlockCtx { spec: "", base_depth: depth_before })
-            pending_global = false
+        if pending_global {
+            if depth > depth_before {
+                global_stack.push(DtsBlockCtx { spec: "", base_depth: depth_before })
+                pending_global = false
+            } else if shorthand_or_closed {
+                pending_global = false
+            }
         }
         loop {
             if !pop_closed_dts_block(mut module_stack, depth) {
@@ -1327,16 +1378,22 @@ pub fn extract_dts_pack_info(source_path: str, text: str) -> Vec<HostDtsSymbol> 
 // Loading + discovery.
 // ---------------------------------------------------------------------------
 
-/// Reads a contained `.d.ts` file (size-capped) and extracts its symbols,
-/// tagging otherwise-ambient symbols with `default_module`.
+/// Reads a contained `.d.ts` file and extracts its symbols, tagging
+/// otherwise-ambient symbols with `default_module`. The relative path is
+/// first resolved (symlinks followed, strictly inside `app_dir`, failing
+/// closed — see [`resolve_contained_host_path`]); the canonical path is
+/// then read with a pre-read size cap via
+/// `std.sys.Fs.read_regular_bounded_nofollow` (never following a final
+/// symlink) and UTF-8 decoded. Unresolvable, escaping, over-cap, or
+/// non-UTF-8 files yield no symbols.
 priv fn load_dts_symbols(app_dir: str, rel: str, default_module: str) -> Vec<HostDtsSymbol> needs { std.sys.Fs } {
     let out = Vec.new<HostDtsSymbol>()
-    if !host_path_is_contained(app_dir, rel) {
+    let .Some(canon_path) = resolve_contained_host_path(app_dir, rel) else {
         return out
     }
-    let path = std.path.join(app_dir, rel)
     let text_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(path.clone())?)
+        let data = std.sys.Fs.read_regular_bounded_nofollow(canon_path, MAX_HOST_DTS_BYTES)?
+        .Some(data.to_str()?)
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
@@ -1344,10 +1401,7 @@ priv fn load_dts_symbols(app_dir: str, rel: str, default_module: str) -> Vec<Hos
     let .Some(text) = text_opt else {
         return out
     }
-    if text.len() > MAX_HOST_DTS_BYTES {
-        return out
-    }
-    for sym in extract_dts_pack_info_in(text, path.clone(), default_module).view_of() {
+    for sym in extract_dts_pack_info_in(text, canon_path, default_module).view_of() {
         out.push(sym.clone())
     }
     out
@@ -1370,13 +1424,16 @@ priv fn merge_dts_symbols(mut target: Vec<HostDtsSymbol>, candidates: Vec<HostDt
 /// every referenced `.d.ts`. Returns `.None` when no usable manifest
 /// exists there. Purely static: nothing named by the manifest is executed.
 pub fn load_host_pack_at(app_dir: str) -> Option<HostPack> needs { std.sys.Fs } {
-    let manifest_path = std.path.join(app_dir, "vjs-host.json")
-    let exists = std.sys.Fs.exists(manifest_path.clone()) catch { std.sys.IoError { .. } => false }
-    if !exists {
+    // The manifest itself must resolve strictly inside `app_dir`: a
+    // symlinked `vjs-host.json` escaping the pack directory is rejected,
+    // and the canonical path is read with a pre-read size cap (never
+    // following a final symlink) instead of an unbounded `read_text`.
+    let .Some(canon_manifest) = resolve_contained_host_path(app_dir, "vjs-host.json") else {
         return .None
     }
     let text_opt: Option<str> = try {
-        .Some(std.sys.Fs.read_text(manifest_path.clone())?)
+        let data = std.sys.Fs.read_regular_bounded_nofollow(canon_manifest, MAX_HOST_MANIFEST_BYTES)?
+        .Some(data.to_str()?)
     } catch {
         std.sys.IoError { .. } => .None,
         std.Malformed { .. } => .None,
@@ -1384,7 +1441,7 @@ pub fn load_host_pack_at(app_dir: str) -> Option<HostPack> needs { std.sys.Fs } 
     let .Some(text) = text_opt else {
         return .None
     }
-    let .Some(pack) = parse_host_pack_manifest(text, app_dir, manifest_path.clone()) else {
+    let .Some(pack) = parse_host_pack_manifest(text, app_dir, canon_manifest) else {
         return .None
     }
 
@@ -1500,14 +1557,19 @@ pub fn discover_host_packs(workspace_root: Option<str>) -> Vec<HostPack> needs {
             if seen_apps.contains(app.clone()) {
                 continue
             }
-            let app_dir = std.path.join(root, app)
-            let manifest_path = std.path.join(app_dir.clone(), "vjs-host.json")
+            // The `<app>` entry itself must resolve strictly inside the
+            // discovery root: a symlinked app directory escaping the root
+            // is skipped before anything is loaded from it.
+            let .Some(app_canon) = resolve_contained_host_path(root, app) else {
+                continue
+            }
+            let manifest_path = std.path.join(app_canon, "vjs-host.json")
             let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
             if !has_manifest {
                 continue
             }
             seen_apps.push(app.clone())
-            match load_host_pack_at(app_dir) {
+            match load_host_pack_at(app_canon) {
                 .Some(pack) => packs.push(pack),
                 .None => {},
             }
