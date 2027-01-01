@@ -4872,6 +4872,9 @@ export class ZlibHandle {
     this._pendingLen = 0;
     this._totalOut = 0;
     this._lastFailAvailIn = undefined;
+    this._carryChunks = [];
+    this._carryHead = 0;
+    this._carryLen = 0;
     this._carry = new Uint8Array(0);
     this._started = false;
     this._finished = false;
@@ -5069,15 +5072,77 @@ export class ZlibHandle {
     }
     return _runDecompressOp(33, hostCarry);
   }
-  _processDecompress(input, flush) {
-    if (input.length > 0) {
-      this._carry = this._carry.length > 0 ? Buffer.concat([this._carry, input]) : _toPlainU8(input);
+  _resetCarry() {
+    this._carryChunks = [];
+    this._carryHead = 0;
+    this._carryLen = 0;
+    this._carry = new Uint8Array(0);
+  }
+  _carryAppend(input) {
+    if (!input || input.length === 0) return;
+    const copy = new Uint8Array(input.length);
+    copy.set(input);
+    this._carryChunks.push(copy);
+    this._carryLen += copy.length;
+  }
+  _carryByte(index) {
+    let i = index;
+    for (let c = this._carryHead; c < this._carryChunks.length; c++) {
+      const chunk = this._carryChunks[c];
+      if (i < chunk.length) return chunk[i];
+      i -= chunk.length;
     }
+    return undefined;
+  }
+  _carryConsume(count) {
+    let n = count;
+    while (n > 0 && this._carryHead < this._carryChunks.length) {
+      const chunk = this._carryChunks[this._carryHead];
+      if (n >= chunk.length) {
+        n -= chunk.length;
+        this._carryLen -= chunk.length;
+        this._carryHead++;
+      } else {
+        this._carryChunks[this._carryHead] = chunk.subarray(n);
+        this._carryLen -= n;
+        n = 0;
+      }
+    }
+    if (this._carryHead > 1024 && this._carryHead * 2 >= this._carryChunks.length) {
+      this._carryChunks = this._carryChunks.slice(this._carryHead);
+      this._carryHead = 0;
+    }
+    if (this._carryLen === 0) this._resetCarry();
+  }
+  _carryMaterialize() {
+    if (this._carryLen === 0) {
+      this._resetCarry();
+      return this._carry;
+    }
+    const live = this._carryChunks.length - this._carryHead;
+    let buf;
+    if (live === 1) {
+      buf = this._carryChunks[this._carryHead];
+    } else {
+      const parts = [];
+      for (let c = this._carryHead; c < this._carryChunks.length; c++) parts.push(this._carryChunks[c]);
+      buf = Buffer.concat(parts);
+    }
+    this._carryChunks = [buf];
+    this._carryHead = 0;
+    this._carry = buf;
+    return buf;
+  }
+  _carrySlice(startPos, endPos) {
+    return this._carryMaterialize().subarray(startPos, endPos);
+  }
+  _processDecompress(input, flush) {
+    if (input.length > 0) this._carryAppend(input);
     if (this._finished && input.length === 0 && !this._awaitAdler) return true;
     if (this._mode === 2 || this._mode === 6) {
       if (this._awaitAdler) {
-        if (this._carry.length >= 4) {
-          this._carry = this._carry.subarray(4);
+        if (this._carryLen >= 4) {
+          this._carryConsume(4);
           this._awaitAdler = false;
           this._finished = true;
         }
@@ -5085,10 +5150,10 @@ export class ZlibHandle {
       }
       if (!this._storedDecided) {
         if (this._mode === 2) {
-          if (this._carry.length >= 3 && this._carry[0] === 0x78 && this._carry[2] === 0x00) {
+          if (this._carryLen >= 3 && this._carryByte(0) === 0x78 && this._carryByte(2) === 0x00) {
             this._storedDecided = true;
             this._storedStream = true;
-            this._carry = this._carry.subarray(2);
+            this._carryConsume(2);
           } else if (flush === 4) {
             this._storedDecided = true;
             this._storedStream = false;
@@ -5096,14 +5161,14 @@ export class ZlibHandle {
             return true;
           }
         } else {
-          if (this._carry.length === 0) return true;
-          const first = this._carry[0];
+          if (this._carryLen === 0) return true;
+          const first = this._carryByte(0);
           if (first !== 0 && first !== 1) {
             if (flush === 4) { this._storedDecided = true; this._storedStream = false; }
             else return true;
-          } else if (this._carry.length >= 5) {
-            const len = this._carry[1] | (this._carry[2] << 8);
-            const nlen = this._carry[3] | (this._carry[4] << 8);
+          } else if (this._carryLen >= 5) {
+            const len = this._carryByte(1) | (this._carryByte(2) << 8);
+            const nlen = this._carryByte(3) | (this._carryByte(4) << 8);
             if (((len ^ nlen) & 0xffff) === 0xffff) { this._storedDecided = true; this._storedStream = true; }
             else if (flush === 4) { this._storedDecided = true; this._storedStream = false; }
             else return true;
@@ -5115,18 +5180,18 @@ export class ZlibHandle {
       }
       if (this._storedStream) {
         const outParts = [];
-        while (this._carry.length >= 5) {
-          const b0 = this._carry[0];
+        while (this._carryLen >= 5) {
+          const b0 = this._carryByte(0);
           if (b0 !== 0 && b0 !== 1) break;
-          const len = this._carry[1] | (this._carry[2] << 8);
-          const nlen = this._carry[3] | (this._carry[4] << 8);
+          const len = this._carryByte(1) | (this._carryByte(2) << 8);
+          const nlen = this._carryByte(3) | (this._carryByte(4) << 8);
           if (((len ^ nlen) & 0xffff) !== 0xffff) break;
-          if (this._carry.length < 5 + len) break;
-          if (len > 0) outParts.push(this._carry.subarray(5, 5 + len));
-          this._carry = this._carry.subarray(5 + len);
+          if (this._carryLen < 5 + len) break;
+          if (len > 0) outParts.push(this._carrySlice(5, 5 + len));
+          this._carryConsume(5 + len);
           if (b0 === 1) {
             if (this._mode === 2) {
-              if (this._carry.length >= 4) { this._carry = this._carry.subarray(4); this._finished = true; }
+              if (this._carryLen >= 4) { this._carryConsume(4); this._finished = true; }
               else this._awaitAdler = true;
             } else this._finished = true;
             break;
@@ -5140,15 +5205,15 @@ export class ZlibHandle {
     }
     if (flush !== 4) {
       try {
-        const out = this._decodeWholeCarry(this._mode, this._carry);
-        this._carry = new Uint8Array(0);
+        const out = this._decodeWholeCarry(this._mode, this._carryMaterialize());
+        this._resetCarry();
         if (out && out.length > 0 && !this._appendPending(out)) return false;
-      } catch { /* retain carry for more input */ }
+      } catch { /* retain chunks for more input */ }
       return true;
     }
     let out = null;
-    try { out = this._decodeWholeCarry(this._mode, this._carry); } catch (err) { return this._failFrom(err, 0, 0); }
-    this._carry = new Uint8Array(0);
+    try { out = this._decodeWholeCarry(this._mode, this._carryMaterialize()); } catch (err) { return this._failFrom(err, 0, 0); }
+    this._resetCarry();
     this._finished = true;
     if (out && out.length > 0 && !this._appendPending(out)) return false;
     return true;
@@ -5218,6 +5283,7 @@ function _initZlibStream(self, mode, options = {}) {
   self._isCompress = mode === "gzip" || mode === "deflate" || mode === "deflateRaw" || mode === "brotliCompress" || mode === "zstdCompress";
   self._opts = opts;
   self._inChunks = [];
+  self._inScanAt = 0;
   self._bufferedLen = 0;
   self._bytesWritten = 0;
   self._started = false;
@@ -5321,6 +5387,7 @@ class _ZlibBase extends Transform {
   }
   reset() {
     this._inChunks = [];
+    this._inScanAt = 0;
     this._bufferedLen = 0;
     this._started = false;
     this._adler = 1;
@@ -5400,9 +5467,14 @@ class _ZlibBase extends Transform {
   }
   _tryIncrementalDecompress() {
     if (this._isCompress || this._bufferedLen < 4096) return;
+    // Amortized-linear rescans: each failed scan concats every buffered
+    // chunk, so only re-scan once the buffered size has doubled since
+    // the last failed scan (total concat+scan work stays O(n)).
+    if (this._inScanAt > 0 && this._bufferedLen < this._inScanAt * 2) return;
     if (this._mode === "brotliDecompress") {
       // If stream consists of uncompressed meta-blocks (from brotliCompress), we can emit complete blocks incrementally.
       const buf = Buffer.concat(this._inChunks);
+      this._inChunks = [buf];
       if (!this._started) {
         // Check WBITS=16 (bit 0 == 0), ISLAST=0 (bit 1 == 0), MNIBBLES=00 (bits 2..3 == 0)
         if (buf.length >= 3 && (buf[0] & 0x0f) === 0x00) {
@@ -5416,6 +5488,7 @@ class _ZlibBase extends Transform {
             this._inChunks = rest.length > 0 ? [rest] : [];
             this._bufferedLen = rest.length;
             this._emittedBeforeEnd = true;
+            this._inScanAt = 0;
             return;
           }
         }
@@ -5440,19 +5513,22 @@ class _ZlibBase extends Transform {
           this._bufferedLen = rest.length;
         }
       }
+      this._inScanAt = this._bufferedLen;
       return;
     }
     if (this._mode === "inflateRaw" || this._mode === "inflate") {
       let buf = Buffer.concat(this._inChunks);
+      this._inChunks = [buf];
       let off = 0;
       if (!this._started && this._mode === "inflate") {
-        if (buf.length < 3) return;
+        if (buf.length < 3) { this._inScanAt = this._bufferedLen; return; }
         // Skip 2-byte zlib header if stored block follows
         if (buf[2] === 0x00) {
           this._started = true;
           this._storedStream = true;
           off = 2;
         } else {
+          this._inScanAt = this._bufferedLen;
           return;
         }
       } else if (!this._started && this._mode === "inflateRaw") {
@@ -5460,6 +5536,7 @@ class _ZlibBase extends Transform {
           this._started = true;
           this._storedStream = true;
         } else {
+          this._inScanAt = this._bufferedLen;
           return;
         }
       }
@@ -5479,11 +5556,13 @@ class _ZlibBase extends Transform {
           this._bufferedLen = rest.length;
         }
       }
+      this._inScanAt = off > 0 ? 0 : this._bufferedLen;
       return;
     }
     if (this._mode === "gunzip" || this._mode === "unzip") {
       // Detect second gzip member header (1f 8b 08) to emit completed member incrementally!
       const buf = Buffer.concat(this._inChunks);
+      this._inChunks = [buf];
       if (buf.length > 20 && buf[0] === 0x1f && buf[1] === 0x8b && buf[2] === 0x08) {
         for (let i = 18; i + 3 < buf.length; i++) {
           if (buf[i] === 0x1f && buf[i + 1] === 0x8b && buf[i + 2] === 0x08) {
@@ -5494,6 +5573,7 @@ class _ZlibBase extends Transform {
               this._inChunks = [rest];
               this._bufferedLen = rest.length;
               this._emittedBeforeEnd = true;
+              this._inScanAt = 0;
               return;
             } catch {
               // Not a real member boundary, keep scanning
@@ -5501,6 +5581,7 @@ class _ZlibBase extends Transform {
           }
         }
       }
+      this._inScanAt = this._bufferedLen;
     }
   }
   write(chunk, enc = "utf8", cb = () => {}) {

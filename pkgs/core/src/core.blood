@@ -2431,7 +2431,14 @@ priv struct RemoteInstallJob {
     name: str,
     version_req: str,
     parent_dir: str,
+    depth: u32,
 }
+
+/// Hard bounds for `ensure_remote_npm_packages`: at most this many queued
+/// install jobs and this much transitive nesting, so circular or
+/// pathological dependency graphs terminate instead of looping unboundedly.
+priv const MAX_REMOTE_INSTALL_JOBS: u64 = 512u64
+priv const MAX_REMOTE_INSTALL_DEPTH: u32 = 32u32
 
 /// Percent-encodes `/` in a package name for use in a registry URL.
 priv fn url_encode_pkg_name(name: str) -> str {
@@ -2485,13 +2492,19 @@ priv fn deps_from_package_json_text(text: str) -> Vec<(str, str)> {
 }
 
 /// Enqueues a remote-install job unless an identical job is already queued.
-priv fn enqueue_remote_job(mut queue: Vec<RemoteInstallJob>, mut queued: Set<str>, move job: RemoteInstallJob) {
+/// Returns `false` when the job was rejected by the depth/job-count caps
+/// (`true` when enqueued or already queued).
+priv fn enqueue_remote_job(mut queue: Vec<RemoteInstallJob>, mut queued: Set<str>, move job: RemoteInstallJob) -> bool {
+    if job.depth > MAX_REMOTE_INSTALL_DEPTH || queue.len() >= MAX_REMOTE_INSTALL_JOBS {
+        return false
+    }
     let key = "${job.name}@${job.version_req}@${job.parent_dir}"
     if queued.contains(key) {
-        return
+        return true
     }
     let _ = queued.insert(key)
     queue.push(move job)
+    true
 }
 
 /// Returns `true` when the package at `dir` has a `package.json` `"version"`
@@ -2643,7 +2656,7 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
                             .Some(v) => v.clone(),
                             .None => "*",
                         }
-                        enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: parsed.name.clone(), version_req: req, parent_dir: project_dir.clone() })
+                        let _seed_enq = enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: parsed.name.clone(), version_req: req, parent_dir: project_dir.clone(), depth: 0u32 })
                     }
                 }
             }
@@ -2666,7 +2679,7 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
             }
             if pj_opt is .Some(pj_text) {
                 for dep in deps_from_package_json_text(pj_text).view_of() {
-                    enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: dep.0.clone(), version_req: dep.1.clone(), parent_dir: project_dir.clone() })
+                    let _seed_enq = enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: dep.0.clone(), version_req: dep.1.clone(), parent_dir: project_dir.clone(), depth: 0u32 })
                 }
             }
         }
@@ -2690,12 +2703,19 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
     let _cas_made = make_dir_all_checked(cas_root)?
     let _meta_made = make_dir_all_checked(meta_root)?
     let root_nm = std.path.normalize(std.path.join(project_dir, "node_modules"))
+    let visited = Set.new<str>()
     let idx: u64 = 0u64
     while idx < queue.len() {
         let job_name = queue[idx].name.clone()
         let job_req = queue[idx].version_req.clone()
         let job_parent = queue[idx].parent_dir.clone()
+        let job_depth = queue[idx].depth
         idx += 1u64
+        let visited_key = "${job_name}@${job_req}@${job_parent}"
+        if visited.contains(visited_key) {
+            continue
+        }
+        let _visited_inserted = visited.insert(visited_key)
         let validated_job = vaeljs.npm.parse_npm_specifier("npm:${job_name}") catch {
             vaeljs.npm.Error.InvalidSpecifier { reason, .. } => fail Error.Engine { detail: "invalid npm package name ${job_name}: $reason" },
         }
@@ -2845,7 +2865,10 @@ pub fn ensure_remote_npm_packages(perms: vaeljs.module_policy.Permissions, entry
         check_registry_package_dependencies(perms, cas_pkg_dir, job_name)?
         let _copied = copy_tree_recursive(cas_pkg_dir, target_dir, 0u32)?
         for dep in pv_deps.view_of() {
-            enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: dep.0.clone(), version_req: dep.1.clone(), parent_dir: target_dir.clone() })
+            let enq_ok = enqueue_remote_job(mut queue, mut queued, move RemoteInstallJob { name: dep.0.clone(), version_req: dep.1.clone(), parent_dir: target_dir.clone(), depth: job_depth + 1u32 })
+            if !enq_ok {
+                fail Error.Engine { detail: "remote npm install limit exceeded (max jobs/depth) at ${dep.0}" }
+            }
         }
     }
 }

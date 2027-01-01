@@ -13,6 +13,7 @@ pub extern service HostOps {
     priv fn perm_store_get(slot_id: u64, mut out: [u8], mut out_len: std.ffi.CSize) -> i32 = "vael_core_perm_store_get"
     priv fn perm_store_remove(slot_id: u64) = "vael_core_perm_store_remove"
     priv fn perm_store_quick_flags(slot_id: u64) -> u32 = "vael_core_perm_store_quick_flags"
+    priv fn perm_store_has_secrets(slot_id: u64) -> i32 = "vael_core_perm_store_has_secrets"
     priv fn perm_store_replace(slot_id: u64, json: [u8]) -> i32 = "vael_core_perm_store_replace"
 
     priv fn udp_insert(owner_slot: u64, fd: i32, port: u16, is_ipv6: u8) -> u64 = "vael_core_udp_insert"
@@ -1683,7 +1684,15 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                 let slot_cfg = default_slot_config()
                 let perms = slot_cfg.perms
                 let peek_sub: str = ""
-                let permissionless = op_id == 15 || op_id == 16 || (op_id >= 30 && op_id <= 35) || (op_id >= 48 && op_id <= 55)
+                let peek44_domain: str = ""
+                let peek44_target: str = ""
+                // Ops whose handlers never consult perms/slot_cfg (pure
+                // computation: uuid/dotenv/hash/random/clock/sleep,
+                // toml/yaml/csv, platform/dbapi/messaging validation,
+                // lz4/brotli/zlib/zstd codecs, ext ops 48-55 which load
+                // their own quick flags) skip load_perm_slot entirely:
+                // zero 4 KiB alloc, zero g_lock, zero JSON parse.
+                let permissionless = op_id == 1 || op_id == 2 || op_id == 3 || op_id == 4 || op_id == 13 || op_id == 14 || op_id == 15 || op_id == 16 || (op_id >= 19 && op_id <= 21) || op_id == 24 || op_id == 26 || op_id == 27 || op_id == 28 || op_id == 29 || (op_id >= 30 && op_id <= 36) || (op_id >= 48 && op_id <= 55)
                 if !permissionless {
                     let need_load = true
                     if op_id == 39 {
@@ -1708,6 +1717,31 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         if (quick56 & 1u32) != 0u32 {
                             need_load = false
                             perms = quick_perms_from_flags(quick56)
+                        }
+                    } else if op_id == 11 || op_id == 12 {
+                        // env get/has hot path (process.env overlay): an
+                        // AllowAll env bit answers check_perm exactly.
+                        let quick11 = HostOps.perm_store_quick_flags(perm_slot)
+                        if (quick11 & 8u32) != 0u32 {
+                            need_load = false
+                            perms = quick_perms_from_flags(quick11)
+                        }
+                    } else if op_id == 44 {
+                        // query_perm fast path: known domain + AllowAll
+                        // bit, or empty target (whose answer is exactly
+                        // the AllowAll bit), needs no slot load. Allowlist
+                        // misses and ffi/unknown domains still load.
+                        let quick44 = HostOps.perm_store_quick_flags(perm_slot)
+                        let peek1 = info.arg(1u32)?
+                        defer peek1.close()
+                        peek44_domain = peek1.as_str()?
+                        let peek2 = info.arg(2u32)?
+                        defer peek2.close()
+                        peek44_target = peek2.as_str()?
+                        let bit44: u32 = if peek44_domain == "read" { 1u32 } else if peek44_domain == "write" { 2u32 } else if peek44_domain == "run" { 4u32 } else if peek44_domain == "env" { 8u32 } else if peek44_domain == "net" { 16u32 } else if peek44_domain == "sys" { 32u32 } else { 0u32 }
+                        if bit44 != 0u32 && ((quick44 & bit44) != 0u32 || peek44_target.is_empty()) {
+                            need_load = false
+                            perms = quick_perms_from_flags(quick44)
                         }
                     }
                     if need_load {
@@ -4018,6 +4052,15 @@ priv fn perm_store_get_string(slot_id: u64) -> Option<str> needs { HostOps } {
     .Some(s)
 }
 
+/// Whether the slot's secret vault blob is non-empty, answered by the
+/// perm store from its cached `secret_vault_slot` id (no 4 KiB alloc,
+/// no JSON parse). An empty blob means nothing was ever sealed, so
+/// scrub/mask checks can return the input untouched; a non-empty blob
+/// falls through to the full vault load, which stays exact.
+priv fn host_has_secrets(perm_slot: u64) -> bool needs { HostOps } {
+    perm_slot != 0u64 && HostOps.perm_store_has_secrets(perm_slot) != 0i32
+}
+
 /// Loads the slot's secret vault from its perm-store blob, or `.None` when
 /// the slot has no vault blob yet (no secrets sealed).
 priv fn load_secret_vault(perm_slot: u64) -> Option<vaeljs.secrets.SecretVault> needs { HostOps } {
@@ -4034,6 +4077,9 @@ priv fn load_secret_vault(perm_slot: u64) -> Option<vaeljs.secrets.SecretVault> 
 /// survive `delete_entry` / `clear_all` / unmarking), so raw host env
 /// ops never return its plaintext OS env value.
 priv fn host_env_key_masked(perm_slot: u64, key: str) -> bool needs { HostOps } {
+    if !host_has_secrets(perm_slot) {
+        return false
+    }
     match load_secret_vault(perm_slot) {
         .Some(v) => v.is_masked_env_key(key),
         .None => false,
@@ -4072,6 +4118,9 @@ priv fn save_secret_vault(perm_slot: u64, v: vaeljs.secrets.SecretVault) -> bool
 /// Scrubs output text through the slot vault (fast path: no vault or no
 /// entries returns the input untouched).
 priv fn vault_scrub_text(perm_slot: u64, text: str) -> str needs { HostOps } {
+    if !host_has_secrets(perm_slot) {
+        return text.clone()
+    }
     match load_secret_vault(perm_slot) {
         .Some(v) => {
             if v.count() == 0u64 {
@@ -4085,6 +4134,9 @@ priv fn vault_scrub_text(perm_slot: u64, text: str) -> str needs { HostOps } {
 
 /// Scrubs raw spawn output bytes through the slot vault.
 priv fn scrub_spawn_bytes(perm_slot: u64, data: [u8]) -> std.bytes.Bytes needs { HostOps } {
+    if !host_has_secrets(perm_slot) {
+        return copy_slice_bytes(data)
+    }
     match load_secret_vault(perm_slot) {
         .Some(v) => {
             if v.count() == 0u64 {

@@ -289,7 +289,17 @@ typedef struct VaelV8Isolate {
     VaelV8ScriptIdEntry *script_id_urls;
     size_t script_id_url_count;
     size_t script_id_url_cap;
+    struct VaelV8CbData *cb_data_head; /* intrusive list of host-callback data */
 } VaelV8Isolate;
+
+typedef int32_t (*VaelV8HostCallback)(uint64_t callback_id, void *call_info);
+
+typedef struct VaelV8CbData {
+    uint64_t callback_id;
+    VaelV8HostCallback cb;
+    VaelV8Isolate *vis;
+    struct VaelV8CbData *next;
+} VaelV8CbData;
 
 static int write_bytes(const char *src, size_t src_len,
                        uint8_t *out, size_t out_cap, size_t *out_len) {
@@ -758,6 +768,17 @@ void vael_v8_isolate_free(void *iso_ptr) {
     }
     if (vis->allocator) {
         v8__ArrayBuffer__Allocator__DELETE(vis->allocator);
+    }
+    /* Host-callback data may be referenced by JS functions (via their
+     * External) until the isolate is disposed; free it only now. */
+    {
+        struct VaelV8CbData *cbd = vis->cb_data_head;
+        while (cbd) {
+            struct VaelV8CbData *next = cbd->next;
+            free(cbd);
+            cbd = next;
+        }
+        vis->cb_data_head = NULL;
     }
     free(vis);
 }
@@ -1241,13 +1262,6 @@ typedef struct VaelV8Val {
     const void *global;
 } VaelV8Val;
 
-typedef int32_t (*VaelV8HostCallback)(uint64_t callback_id, void *call_info);
-
-typedef struct VaelV8CbData {
-    uint64_t callback_id;
-    VaelV8HostCallback cb;
-    VaelV8Isolate *vis;
-} VaelV8CbData;
 
 typedef struct VaelV8CallInfo {
     VaelV8Isolate *vis;
@@ -1768,6 +1782,8 @@ int32_t vael_v8_register_host_fn(void *iso_ptr,
     cbd->callback_id = callback_id;
     cbd->cb = cb;
     cbd->vis = vis;
+    cbd->next = vis->cb_data_head;
+    vis->cb_data_head = cbd;
 
     VaelV8Scope sc;
     v8_scope_enter(&sc, vis);
@@ -1780,6 +1796,17 @@ int32_t vael_v8_register_host_fn(void *iso_ptr,
     if (!fn || v8__TryCatch__HasCaught(tc)) {
         format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
         rc = VAEL_V8_ERR_EXCEPTION;
+        /* Function creation failed: no JS function holds `cbd` yet, so
+         * it is safe to unlink and free it here (before Object__Set). */
+        struct VaelV8CbData **pp = &vis->cb_data_head;
+        while (*pp) {
+            if (*pp == cbd) {
+                *pp = cbd->next;
+                break;
+            }
+            pp = &(*pp)->next;
+        }
+        free(cbd);
     } else {
         const void *global = v8__Context__Global(sc.ctx);
         const void *key = v8_str(vis->isolate, (const char *)name, name_len);
@@ -1788,6 +1815,9 @@ int32_t vael_v8_register_host_fn(void *iso_ptr,
             format_try_catch(vis->isolate, sc.ctx, tc, err_buf, err_cap, err_len);
             rc = VAEL_V8_ERR_EXCEPTION;
         }
+        /* Once `fn` has been passed to Object__Set the JS function may
+         * retain `cbd` (via its External) even on a failed Set, so keep
+         * it linked until isolate teardown frees it. */
     }
 
     v8__TryCatch__DESTRUCT(tc);

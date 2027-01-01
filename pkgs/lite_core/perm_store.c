@@ -66,6 +66,7 @@ typedef struct {
     _Atomic(uint8_t *) data;
     _Atomic(size_t) len;
     uint32_t quick_flags;
+    uint64_t secret_vault_slot;
 } PermSlot;
 
 static PermSlot *g_slots = NULL;
@@ -1046,6 +1047,8 @@ static uint32_t vael_perm_compute_quick_flags(const uint8_t *json, size_t len) {
     return flags;
 }
 
+static uint64_t vael_perm_extract_secret_vault_slot(const uint8_t *json, size_t len);
+
 uint64_t vael_lite_perm_store_insert(const uint8_t *json, size_t len) {
     vael_ensure_exit_hooks();
     uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);
@@ -1089,6 +1092,7 @@ uint64_t vael_lite_perm_store_insert(const uint8_t *json, size_t len) {
     atomic_store_explicit(&g_slots[idx].data, copy, memory_order_release);
     atomic_store_explicit(&g_slots[idx].len, len, memory_order_release);
     g_slots[idx].quick_flags = quick_flags;
+    g_slots[idx].secret_vault_slot = vael_perm_extract_secret_vault_slot(copy, len);
     g_slots[idx].id = id;
     g_in_mutation = 0;
     unlock_store();
@@ -1129,6 +1133,79 @@ int32_t vael_lite_perm_store_get(uint64_t slot_id, uint8_t *out, size_t cap, siz
 }
 
 
+/* Extracts the top-level "secret_vault_slot" id from a serialized slot
+   config with the same shallow, string-aware walk used for quick_flags
+   (no allocation, no JSON DOM). Returns 0 when absent. */
+static uint64_t vael_perm_extract_secret_vault_slot(const uint8_t *json, size_t len) {
+    uint64_t vault = 0;
+    if (json == NULL || len == 0) return 0;
+    size_t i = vael_perm_json_skip_ws(json, len, 0);
+    if (i >= len || json[i] != '{') return 0;
+    i++;
+    while (i < len) {
+        i = vael_perm_json_skip_ws(json, len, i);
+        if (i < len && json[i] == '}') break;
+        if (i >= len || json[i] != '"') break;
+        const uint8_t *kstart = NULL;
+        size_t klen = 0;
+        i = vael_perm_json_skip_string(json, len, i, &kstart, &klen);
+        i = vael_perm_json_skip_ws(json, len, i);
+        if (i < len && json[i] == ':') i++;
+        i = vael_perm_json_skip_ws(json, len, i);
+        int is_vault_key = (klen == 17 && kstart != NULL && memcmp(kstart, "secret_vault_slot", 17) == 0);
+        if (i < len && json[i] == '"') {
+            i = vael_perm_json_skip_string(json, len, i, NULL, NULL);
+        } else if (i < len && (json[i] == '[' || json[i] == '{')) {
+            int depth = 0;
+            while (i < len) {
+                if (json[i] == '"') { i = vael_perm_json_skip_string(json, len, i, NULL, NULL); continue; }
+                if (json[i] == '[' || json[i] == '{') depth++;
+                else if (json[i] == ']' || json[i] == '}') { depth--; i++; if (depth == 0) break; continue; }
+                i++;
+            }
+        } else {
+            uint64_t val = 0;
+            int any = 0;
+            while (i < len && json[i] >= '0' && json[i] <= '9') {
+                val = val * 10 + (uint64_t)(json[i] - '0');
+                i++;
+                any = 1;
+            }
+            if (is_vault_key && any) vault = val;
+            while (i < len && json[i] != ',' && json[i] != '}') i++;
+        }
+        i = vael_perm_json_skip_ws(json, len, i);
+        if (i < len && json[i] == ',') { i++; continue; }
+        if (i < len && json[i] == '}') break;
+    }
+    return vault;
+}
+
+int32_t vael_lite_perm_store_has_secrets(uint64_t slot_id) {
+    if (slot_id == 0) return 0;
+    uint64_t vault_slot = 0;
+    lock_store();
+    for (size_t i = 0; i < g_cap; i++) {
+        if (g_slots[i].id == slot_id) {
+            vault_slot = g_slots[i].secret_vault_slot;
+            break;
+        }
+    }
+    if (vault_slot == 0) {
+        unlock_store();
+        return 0;
+    }
+    int32_t has = 0;
+    for (size_t i = 0; i < g_cap; i++) {
+        if (g_slots[i].id == vault_slot) {
+            has = atomic_load_explicit(&g_slots[i].len, memory_order_acquire) > 0 ? 1 : 0;
+            break;
+        }
+    }
+    unlock_store();
+    return has;
+}
+
 uint32_t vael_lite_perm_store_quick_flags(uint64_t slot_id) {
     if (slot_id == 0) return 0;
     lock_store();
@@ -1159,6 +1236,7 @@ void vael_lite_perm_store_remove(uint64_t slot_id) {
             atomic_store_explicit(&g_slots[i].data, (uint8_t *)NULL, memory_order_release);
             g_slots[i].id = 0;
             g_slots[i].quick_flags = 0;
+            g_slots[i].secret_vault_slot = 0;
             break;
         }
     }
@@ -1196,6 +1274,7 @@ int32_t vael_lite_perm_store_replace(uint64_t slot_id, const uint8_t *json, size
             atomic_store_explicit(&g_slots[i].data, copy, memory_order_release);
             atomic_store_explicit(&g_slots[i].len, len, memory_order_release);
             g_slots[i].quick_flags = vael_perm_compute_quick_flags(copy, len);
+            g_slots[i].secret_vault_slot = vael_perm_extract_secret_vault_slot(copy, len);
             break;
         }
     }
@@ -2798,6 +2877,23 @@ int32_t vael_lite_spawn_close(uint64_t owner_slot, uint64_t id) {
         int st = 0;
         pid_t w;
         do { w = waitpid(pid, &st, WNOHANG); } while (w < 0 && errno == EINTR);
+        if (w == 0) {
+            /* Still running: closing abandons the slot, so terminate the
+               child and reap it (bounded poll, then a blocking wait after
+               SIGKILL) instead of leaking a live child / zombie whose
+               slot can no longer be found. */
+            kill(pid, SIGKILL);
+            for (int attempt = 0; attempt < 100 && w == 0; attempt++) {
+                struct timespec ts;
+                ts.tv_sec = 0;
+                ts.tv_nsec = 1000000L;
+                nanosleep(&ts, NULL);
+                do { w = waitpid(pid, &st, WNOHANG); } while (w < 0 && errno == EINTR);
+            }
+            if (w == 0) {
+                do { w = waitpid(pid, &st, 0); } while (w < 0 && errno == EINTR);
+            }
+        }
         (void)w;
     }
     return 0;
