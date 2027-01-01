@@ -14,6 +14,7 @@
 #include <string.h>
 #ifndef _WIN32
 #include <stdatomic.h>
+#include <time.h>
 #endif
 
 #ifdef _WIN32
@@ -34,6 +35,11 @@ typedef CONDITION_VARIABLE vael_cond_t;
 #define vael_cond_signal(c) WakeConditionVariable(c)
 #define vael_cond_broadcast(c) WakeAllConditionVariable(c)
 #define vael_cond_wait(c, m) SleepConditionVariableCS((c), (m), INFINITE)
+static inline int vael_cond_timedwait_ms(CONDITION_VARIABLE *c, CRITICAL_SECTION *m, int64_t timeout_ms) {
+    BOOL ok = SleepConditionVariableCS(c, m, timeout_ms > 0 ? (DWORD)timeout_ms : 0);
+    return ok ? 0 : 1;
+}
+static inline int64_t vael_now_ms(void) { return (int64_t)GetTickCount64(); }
 #else
 #include <dlfcn.h>
 #include <errno.h>
@@ -58,6 +64,20 @@ typedef pthread_cond_t vael_cond_t;
 #define vael_cond_signal(c) pthread_cond_signal(c)
 #define vael_cond_broadcast(c) pthread_cond_broadcast(c)
 #define vael_cond_wait(c, m) pthread_cond_wait((c), (m))
+static inline int vael_cond_timedwait_ms(pthread_cond_t *c, pthread_mutex_t *m, int64_t timeout_ms) {
+    struct timespec ts;
+    clock_gettime(CLOCK_REALTIME, &ts);
+    ts.tv_sec += (time_t)(timeout_ms / 1000);
+    ts.tv_nsec += (long)((timeout_ms % 1000) * 1000000L);
+    if (ts.tv_nsec >= 1000000000L) { ts.tv_sec += 1; ts.tv_nsec -= 1000000000L; }
+    int rc = pthread_cond_timedwait(c, m, &ts);
+    return rc == ETIMEDOUT ? 1 : rc;
+}
+static inline int64_t vael_now_ms(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
+}
 #endif
 
 #include "quickjs.h"
@@ -67,6 +87,8 @@ typedef pthread_cond_t vael_cond_t;
 /* ========================================================================= */
 
 #define VAEL_NAPI_ABI_VERSION 1u
+#define VAEL_NAPI_MAX_CONCURRENT_ASYNC_THREADS 64u
+#define VAEL_NAPI_ENV_FREE_DRAIN_TIMEOUT_MS 5000
 #define NAPI_AUTO_LENGTH ((size_t)-1)
 
 typedef enum {
@@ -2270,6 +2292,10 @@ VAEL_NAPI_EXPORT napi_status napi_queue_async_work(napi_env env, napi_async_work
         vael_mutex_unlock(&env->mutex);
         return set_last_error(env, napi_generic_failure, "async work is not in idle state");
     }
+    if (env->active_async_works >= VAEL_NAPI_MAX_CONCURRENT_ASYNC_THREADS) {
+        vael_mutex_unlock(&env->mutex);
+        return set_last_error(env, napi_queue_full, "async work thread limit reached");
+    }
     work->state = 1;
     env->active_async_works++;
     vael_mutex_unlock(&env->mutex);
@@ -3111,10 +3137,7 @@ static bool drain_step(napi_env env) {
     return did_work;
 }
 
-int32_t vael_napi_env_drain(uint64_t env_ptr) {
-    napi_env env = (napi_env)(uintptr_t)env_ptr;
-    if (!env || !is_owner_thread(env)) return -1;
-
+static int32_t vael_napi_env_drain_deadline(napi_env env, int64_t deadline_ms) {
     for (;;) {
         if (drain_step(env)) {
             continue;
@@ -3136,11 +3159,27 @@ int32_t vael_napi_env_drain(uint64_t env_ptr) {
             break;
         }
         if (has_pending) {
-            vael_cond_wait(&env->cond, &env->mutex);
+            if (deadline_ms >= 0) {
+                int64_t remaining = deadline_ms - vael_now_ms();
+                if (remaining <= 0) {
+                    vael_mutex_unlock(&env->mutex);
+                    return -2;
+                }
+                int64_t slice = remaining < 250 ? remaining : 250;
+                (void)vael_cond_timedwait_ms(&env->cond, &env->mutex, slice);
+            } else {
+                vael_cond_wait(&env->cond, &env->mutex);
+            }
         }
         vael_mutex_unlock(&env->mutex);
     }
     return 0;
+}
+
+int32_t vael_napi_env_drain(uint64_t env_ptr) {
+    napi_env env = (napi_env)(uintptr_t)env_ptr;
+    if (!env || !is_owner_thread(env)) return -1;
+    return vael_napi_env_drain_deadline(env, -1);
 }
 
 void vael_napi_env_gc(uint64_t env_ptr) {
@@ -3153,7 +3192,8 @@ void vael_napi_env_free(uint64_t env_ptr) {
     napi_env env = (napi_env)(uintptr_t)env_ptr;
     if (!env || !is_owner_thread(env)) return;
 
-    vael_napi_env_drain(env_ptr);
+    /* Bounded drain: shutdown must not hang forever on stuck async work. */
+    (void)vael_napi_env_drain_deadline(env, vael_now_ms() + VAEL_NAPI_ENV_FREE_DRAIN_TIMEOUT_MS);
 
     /* Close all remaining handle scopes */
     while (env->top_scope) {

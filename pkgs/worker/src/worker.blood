@@ -307,6 +307,108 @@ priv fn collect_messages_best_effort(
     }
 }
 
+
+/// Sentinel returned by `scan_worker_specifiers` when a source cannot be
+/// statically scanned (lex failure or non-literal dynamic import/require);
+/// callers fall back to registering every module, preserving eager behavior.
+priv const WORKER_ALL_MODULES_SENTINEL: str = "vael:__all__"
+
+priv fn worker_slice_clone(src: str, start: u64, end: u64) -> str {
+    if start >= end || end > src.len() {
+        return ""
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    out.push_str(src[start..end])
+    out.to_str() ?? ""
+}
+
+priv fn worker_unquote_token(source: str, tok: vaeljs.swc.Token) -> str {
+    let raw = vaeljs.swc.token_text(source, tok)
+    if raw.len() >= 2u64 {
+        return worker_slice_clone(raw, 1u64, raw.len() - 1u64)
+    }
+    raw
+}
+
+priv fn worker_is_spec_token(tok: vaeljs.swc.Token) -> bool {
+    tok.kind == .String || tok.kind == .TemplateNoSub
+}
+
+/// Statically collects module specifiers from `import`/`export ... from`/
+/// `import("...")`/`require("...")` in `source`. Returns the
+/// `WORKER_ALL_MODULES_SENTINEL` specifier when the source cannot be
+/// scanned safely (lex failure or a non-literal dynamic specifier).
+priv fn scan_worker_specifiers(source: str) -> Vec<str> {
+    let specs = Vec.new<str>()
+    let tokens = vaeljs.swc.lex(source) catch {
+        vaeljs.swc.LexError { .. } => {
+            specs.push(WORKER_ALL_MODULES_SENTINEL.clone())
+            return specs
+        }
+    }
+    let n = tokens.len()
+    let i: u64 = 0u64
+    while i < n {
+        let tok = tokens[i]
+        if tok.kind != .Ident {
+            i += 1u64
+            continue
+        }
+        let is_member = i > 0u64 && (tokens[i - 1u64].kind == .Dot || tokens[i - 1u64].kind == .QuestionDot)
+        if is_member {
+            i += 1u64
+            continue
+        }
+        let txt = vaeljs.swc.token_text(source, tok)
+        if txt == "import" {
+            if i + 1u64 < n {
+                let nx = tokens[i + 1u64]
+                if worker_is_spec_token(nx) {
+                    specs.push(worker_unquote_token(source, nx))
+                    i += 2u64
+                    continue
+                }
+                if nx.kind == .LParen {
+                    if i + 2u64 < n && worker_is_spec_token(tokens[i + 2u64]) {
+                        specs.push(worker_unquote_token(source, tokens[i + 2u64]))
+                        i += 3u64
+                        continue
+                    }
+                    specs.push(WORKER_ALL_MODULES_SENTINEL.clone())
+                    return specs
+                }
+            }
+        } else if txt == "from" {
+            if i + 1u64 < n && worker_is_spec_token(tokens[i + 1u64]) {
+                specs.push(worker_unquote_token(source, tokens[i + 1u64]))
+                i += 2u64
+                continue
+            }
+        } else if txt == "require" {
+            if i + 1u64 < n && tokens[i + 1u64].kind == .LParen {
+                if i + 2u64 < n && worker_is_spec_token(tokens[i + 2u64]) {
+                    specs.push(worker_unquote_token(source, tokens[i + 2u64]))
+                    i += 3u64
+                    continue
+                }
+                specs.push(WORKER_ALL_MODULES_SENTINEL.clone())
+                return specs
+            }
+        }
+        i += 1u64
+    }
+    specs
+}
+
+priv fn worker_known_spec(known: Vec<str>, spec: str) -> bool {
+    for k in known.view_of() {
+        if k == spec {
+            return true
+        }
+    }
+    false
+}
+
 /// Executes a single isolated QuickJS-NG worker with its own fresh `Runtime` and `Context`,
 /// `console` & web globals, `globalThis.workerData`, `globalThis.postMessage`, all `vael:*`
 /// and `node:*` built-in modules, and automatic erasable TypeScript stripping for `.ts`/`.mts`/`.vts`.
@@ -364,23 +466,90 @@ pub fn run_worker(cfg: WorkerConfig) -> WorkerResult needs { vaeljs.quickjs.Nati
     }
 
     let builtin_mods = vaeljs.builtins.all_builtin_modules()
-    for m in builtin_mods {
-        rt.register_module(m.specifier, m.source) catch {
-            e => return fail_result(std.text.show(e)),
+    let node_mods = vaeljs.node_core.all_node_modules()
+    // Lazy registration: statically scan the worker script (plus the
+    // console/web-globals bootstraps it runs before user code) for
+    // module specifiers, take the transitive closure over the builtin/
+    // node sources, and register only reachable modules instead of
+    // copying all ~164 sources (~3.33 MiB) into every worker. Any
+    // unscannable source (lex failure, non-literal dynamic import)
+    // falls back to eager registration of every module.
+    let known_specs = Vec.new<str>()
+    for m in builtin_mods.view_of() {
+        known_specs.push(m.specifier.clone())
+    }
+    for nm in node_mods.view_of() {
+        known_specs.push(nm.specifier.clone())
+    }
+    let needed = Set.new<str>()
+    let queue = Vec.new<str>()
+    let register_all = false
+    let seed_groups = [scan_worker_specifiers(source), scan_worker_specifiers(vaeljs.builtins.BOOTSTRAP_CONSOLE_JS), scan_worker_specifiers(vaeljs.builtins.BOOTSTRAP_WEB_GLOBALS_JS)]
+    for seeds in seed_groups {
+        for spec in seeds.view_of() {
+            if spec == WORKER_ALL_MODULES_SENTINEL {
+                register_all = true
+            } else if worker_known_spec(known_specs, spec) {
+                queue.push(spec.clone())
+            }
         }
     }
-    let node_mods = vaeljs.node_core.all_node_modules()
+    let qidx: u64 = 0u64
+    while !register_all && qidx < queue.len() {
+        let spec = queue[qidx].clone()
+        qidx += 1u64
+        if needed.contains(spec) {
+            continue
+        }
+        let _needed_inserted = needed.insert(spec.clone())
+        let src_text: str = ""
+        for m in builtin_mods.view_of() {
+            if m.specifier == spec {
+                src_text = m.source.clone()
+                break
+            }
+        }
+        if src_text.is_empty() {
+            for nm in node_mods.view_of() {
+                if nm.specifier == spec {
+                    src_text = nm.source.clone()
+                    break
+                }
+            }
+        }
+        if src_text.is_empty() {
+            continue
+        }
+        for dep in scan_worker_specifiers(src_text).view_of() {
+            if dep == WORKER_ALL_MODULES_SENTINEL {
+                register_all = true
+                break
+            }
+            if worker_known_spec(known_specs, dep) && !needed.contains(dep) {
+                queue.push(dep.clone())
+            }
+        }
+    }
+    for m in builtin_mods {
+        if register_all || needed.contains(m.specifier.clone()) {
+            rt.register_module(m.specifier, m.source) catch {
+                e => return fail_result(std.text.show(e)),
+            }
+        }
+    }
     for nm in node_mods {
-        if nm.specifier == "node:child_process" {
-            rt.register_module(INTERNAL_NODE_CHILD_PROCESS_SPEC, nm.source) catch {
-                e => return fail_result(std.text.show(e)),
-            }
-            rt.register_module(nm.specifier, WORKER_CHILD_PROCESS_WRAPPER_JS) catch {
-                e => return fail_result(std.text.show(e)),
-            }
-        } else {
-            rt.register_module(nm.specifier, nm.source) catch {
-                e => return fail_result(std.text.show(e)),
+        if register_all || needed.contains(nm.specifier.clone()) {
+            if nm.specifier == "node:child_process" {
+                rt.register_module(INTERNAL_NODE_CHILD_PROCESS_SPEC, nm.source) catch {
+                    e => return fail_result(std.text.show(e)),
+                }
+                rt.register_module(nm.specifier, WORKER_CHILD_PROCESS_WRAPPER_JS) catch {
+                    e => return fail_result(std.text.show(e)),
+                }
+            } else {
+                rt.register_module(nm.specifier, nm.source) catch {
+                    e => return fail_result(std.text.show(e)),
+                }
             }
         }
     }

@@ -1367,6 +1367,18 @@ function __recordPragmaSetup(conn, stmt) {
   conn.setup = kept;
 }
 function __noteStmtEffects(conn, stmt) {
+  // DDL changes the declared column types __pragmaTableInfo caches
+  // per connection, so drop the cache on any CREATE/ALTER/DROP/
+  // ATTACH/DETACH statement (exec and query paths both note here).
+  try {
+    const effVerb = __firstVerb(stmt);
+    if (
+      effVerb === "CREATE" || effVerb === "ALTER" || effVerb === "DROP" ||
+      effVerb === "ATTACH" || effVerb === "DETACH"
+    ) {
+      conn.__vaelTableInfoCache = {};
+    }
+  } catch (ignoredDdlCache) {}
   // Mirrors the replay-guard flag updates __execSql historically performed
   // inline for :memory: logs; shared by the exec and query paths so writes
   // issued through query() arm the same guards.
@@ -3600,7 +3612,13 @@ function __querySql(conn, sql) {
   return __mapDeclaredTypes(conn, sql, rows);
 }
 function __pragmaTableInfo(conn, table) {
+  // Per-connection cache: __mapDeclaredTypes runs this on every
+  // non-empty SELECT, and each uncached call replays the whole
+  // :memory: setup log through op 25. Entries are dropped by
+  // __noteStmtEffects on DDL; failures are not cached.
   try {
+    const cache = conn.__vaelTableInfoCache || (conn.__vaelTableInfoCache = {});
+    if (__hasOwnFn.call(cache, table)) return cache[table];
     const pragmaSql = "PRAGMA table_info(" + __quoteIdent("sqlite", table) + ")";
     const setup = __setupString(conn, [pragmaSql]);
     const raw = __vaelOp(25, conn.path, setup, pragmaSql);
@@ -3612,6 +3630,7 @@ function __pragmaTableInfo(conn, table) {
         map[row.name] = row.type.toUpperCase();
       }
     }
+    cache[table] = map;
     return map;
   } catch (e) {
     return null;

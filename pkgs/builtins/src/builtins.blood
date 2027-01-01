@@ -549,8 +549,25 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     const _pushDefined = (list, value) => {
       _objDefineProperty(list, list.length, { __proto__: null, value, writable: true, enumerable: true, configurable: true });
     };
-    function _withSafeSpecies(fn) {
+    function _withSafeSpecies(fn, thisArg) {
       if (!_speciesSym || typeof _P !== "function") return fn();
+      // O(1) fast path: a plain native Promise (its constructor is the
+      // intrinsic Promise, or it is the Promise constructor itself for
+      // `reject`) whose species is the intrinsic Promise or untouched
+      // needs no neutralization -- the engine derives a plain Promise
+      // either way. Subclasses and custom species keep the full guard.
+      try {
+        let _ctor;
+        if (thisArg === _P) {
+          _ctor = _P;
+        } else if (thisArg !== null && (typeof thisArg === "object" || typeof thisArg === "function")) {
+          _ctor = thisArg.constructor;
+        }
+        if (_ctor === _P) {
+          const _species = _ctor[_speciesSym];
+          if (_species === _P || _species === undefined) return fn();
+        }
+      } catch {}
       const _targets = [];
       const _seen = new _SetCtor();
       const _addTarget = (candidate) => {
@@ -606,8 +623,8 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
         }
       }
     }
-    const _callOrigThen = (thisArg, onFulfilled, onRejected) => _withSafeSpecies(() => _reflectApply(_fnCall, _origThen, [thisArg, onFulfilled, onRejected]));
-    const _callOrigFinally = (thisArg, onFinally) => _withSafeSpecies(() => _reflectApply(_fnCall, _origFinally, [thisArg, onFinally]));
+    const _callOrigThen = (thisArg, onFulfilled, onRejected) => _withSafeSpecies(() => _reflectApply(_fnCall, _origThen, [thisArg, onFulfilled, onRejected]), thisArg);
+    const _callOrigFinally = (thisArg, onFinally) => _withSafeSpecies(() => _reflectApply(_fnCall, _origFinally, [thisArg, onFinally]), thisArg);
     // Wrap a promise derived from an already-tracked rejection. Unlike
     // `_wrap` (whose reason is known synchronously), a derived promise's
     // rejection reason is only known once it settles: a passthrough
@@ -708,7 +725,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     }
     function _makeReject(_prev) {
       return function reject(reason) {
-        const _p = _withSafeSpecies(() => _reflectApply(_fnCall, _prev, [this, reason]));
+        const _p = _withSafeSpecies(() => _reflectApply(_fnCall, _prev, [this, reason]), this);
         if (_state.handler !== null && _isObj(_p)) return _wrap(_p, reason);
         return _p;
       };
