@@ -2550,6 +2550,51 @@ function _mapKeyctlError(res, op) {
   return _krErr("VAEL_KEYRING_SYSTEM", stderr || ("keyctl " + op + " failed"));
 }
 
+function _krSecretCore() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return null; }
+}
+function _krSecretStdin(secret) {
+  const core = _krSecretCore();
+  if (core && typeof core.isSecret === "function" && core.isSecret(secret)) {
+    if (typeof core.assertNotCleared === "function") core.assertNotCleared(secret);
+    const desc = typeof core.descriptor === "function" ? core.descriptor(secret) : null;
+    if (desc) return { __proto__: null, descriptor: desc };
+    return { __proto__: null, bytes: core.plainBytes(core.info(secret)) };
+  }
+  if (core && typeof core.isExpr === "function" && core.isExpr(secret)) {
+    return { __proto__: null, bytes: new TextEncoder().encode(core.plainTextOf(secret)) };
+  }
+  if (secret instanceof Uint8Array) return { __proto__: null, bytes: new Uint8Array(secret) };
+  if (typeof secret === "string") return { __proto__: null, bytes: new TextEncoder().encode(secret) };
+  return { __proto__: null, bytes: new TextEncoder().encode(String(secret)) };
+}
+function _krParsePacket(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
+  const hlen = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  if (hlen < 0 || 4 + hlen > bytes.length) return null;
+  let header;
+  try { header = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + hlen))); } catch { return null; }
+  const outLen = header.outLen || 0;
+  const errLen = header.errLen || 0;
+  return {
+    __proto__: null,
+    code: header.exitCode,
+    spawnErr: header.spawnErr === 1 || header.spawnErr === true,
+    stdout: new TextDecoder().decode(bytes.slice(4 + hlen, 4 + hlen + outLen)),
+    stderr: new TextDecoder().decode(bytes.slice(4 + hlen + outLen, 4 + hlen + outLen + errLen)),
+  };
+}
+function _krRunStdin(program, args, stdin) {
+  if (typeof globalThis.__vael_op !== "function") return null;
+  const stdinArg = stdin.descriptor !== undefined ? stdin.descriptor : stdin.bytes;
+  try {
+    const res = globalThis.__vael_op(54, program, [program].concat(args), null, "", stdinArg, 7, 0, 0);
+    return _krParsePacket(res);
+  } finally {
+    if (stdin.bytes instanceof Uint8Array) stdin.bytes.fill(0);
+  }
+}
+
 function _resolveBackend(opts) {
   if (opts.backend === "linux-kernel") {
     if (!LINUX || !_hasExecutable("keyctl")) {
@@ -2672,20 +2717,17 @@ export function saveSecretSync(service, account, secret, options) {
   }
   const svc = _validateStr(service, "service");
   const acct = _validateStr(account, "account");
-  let secretStr;
-  if (typeof secret === "string") {
-    secretStr = secret;
-  } else if (secret instanceof Uint8Array) {
-    secretStr = new TextDecoder().decode(secret);
-  } else {
+  const _core0 = _krSecretCore();
+  if (!(typeof secret === "string" || secret instanceof Uint8Array || (_core0 && ((typeof _core0.isSecret === "function" && _core0.isSecret(secret)) || (typeof _core0.isExpr === "function" && _core0.isExpr(secret)))))) {
     throw new TypeError("secret must be a string or Uint8Array");
   }
+  const stdin = _krSecretStdin(secret);
   const opts = _parseKeyringOptions(options);
   const backend = _resolveBackend(opts);
   if (backend === "linux-kernel") {
-    const res = execSync("keyctl add user " + _shellQuote(_keyDesc(svc, acct)) + " " + _shellQuote(secretStr) + " @s");
-    if (!res || res.code !== 0) {
-      throw _mapKeyctlError(res, "add");
+    const res = _krRunStdin("keyctl", ["padd", "user", _keyDesc(svc, acct), "@s"], stdin);
+    if (!res || res.spawnErr || res.code !== 0) {
+      throw _mapKeyctlError(res || { stderr: "keyctl failed to start" }, "padd");
     }
     return;
   }

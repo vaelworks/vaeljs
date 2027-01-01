@@ -42,6 +42,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     if (globalThis[_sym]) return;
     const _store = new WeakMap();
     const _exprStore = new WeakMap();
+    const _external = new WeakMap();
     const _cleared = new WeakSet();
     const _clearedInfos = new WeakSet();
     function _clearedError() {
@@ -93,6 +94,9 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     function _plainBytes(info) {
       if (!info) throw new TypeError("not a SecretValue");
       if (_clearedInfos.has(info)) throw _clearedError();
+      if (info.external) {
+        return new TextEncoder().encode(String(info.external.expose()));
+      }
       if (info.envelope && !(Number(info.id) > 0)) {
         const raw = _op57("vshp_unprotect_b64", _stripEnvPrefix(info.envelope), "");
         const parsed = typeof raw === "string" && raw !== "" ? JSON.parse(raw) : raw;
@@ -109,6 +113,113 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
         if (metaEmpty) throw _clearedError();
         throw e;
       }
+    }
+    function _operandText(x) {
+      if (typeof x === "string") return x;
+      if (x && typeof x === "object" && "id" in x && "cap" in x) {
+        const bytes = _plainBytes(x);
+        try { return new TextDecoder().decode(bytes); } finally { bytes.fill(0); }
+      }
+      return String(x);
+    }
+    function _plainTextOfValue(v) {
+      if (_isObj(v) && _store.has(v)) {
+        const bytes = _plainBytes(_store.get(v));
+        try { return new TextDecoder().decode(bytes); } finally { bytes.fill(0); }
+      }
+      if (_isObj(v) && _external.has(v)) {
+        const inst = _external.get(v);
+        return String(inst && typeof inst.expose === "function" ? inst.expose() : inst);
+      }
+      if (_isObj(v) && _exprStore.has(v)) {
+        let out = "";
+        for (const p of _exprStore.get(v)) {
+          if (p.kind === "lit") out += p.text;
+          else if (p.kind === "secret") out += _plainTextOfValue(p.value);
+          else if (p.kind === "b64pair") {
+            const raw = _operandText(p.user) + ":" + _operandText(p.pass);
+            out += (p.prefix || "") + _toB64(new TextEncoder().encode(raw));
+          }
+        }
+        return out;
+      }
+      if (Array.isArray(v)) {
+        let out = "";
+        for (const el of v) {
+          if (el === undefined || el === null) continue;
+          out += _plainTextOfValue(el);
+        }
+        return out;
+      }
+      return String(v);
+    }
+    function _operandParts(x) {
+      if (typeof x === "string") return [{ __proto__: null, t: "lit", v: x }];
+      if (x && typeof x === "object" && "id" in x && "cap" in x) {
+        if (!(Number(x.id) > 0)) return "EXTERNAL";
+        return [{ __proto__: null, t: "sec", id: Number(x.id), cap: String(x.cap) }];
+      }
+      return [{ __proto__: null, t: "lit", v: String(x) }];
+    }
+    function _recipeOf(v) {
+      if (_isObj(v) && _store.has(v)) {
+        const i = _store.get(v);
+        if (_cleared.has(v) || _clearedInfos.has(i)) throw _clearedError();
+        if (i.envelope && !(Number(i.id) > 0)) return { __proto__: null, external: true };
+        if (!(Number(i.id) > 0)) return { __proto__: null, external: true };
+        return { __proto__: null, parts: [{ __proto__: null, t: "sec", id: i.id, cap: i.cap }] };
+      }
+      if (_isObj(v) && _external.has(v)) return { __proto__: null, external: true };
+      if (_isObj(v) && _exprStore.has(v)) {
+        const parts = [];
+        for (const p of _exprStore.get(v)) {
+          if (p.kind === "lit") {
+            parts.push({ __proto__: null, t: "lit", v: p.text });
+          } else if (p.kind === "secret") {
+            const r = _recipeOf(p.value);
+            if (!r) continue;
+            if (r.external) return r;
+            for (const q of r.parts) parts.push(q);
+          } else if (p.kind === "b64pair") {
+            const up = _operandParts(p.user);
+            const pp = _operandParts(p.pass);
+            if (up === "EXTERNAL" || pp === "EXTERNAL") return { __proto__: null, external: true };
+            if (p.prefix) parts.push({ __proto__: null, t: "lit", v: p.prefix });
+            parts.push({ __proto__: null, t: "b64", parts: [...up, { __proto__: null, t: "lit", v: ":" }, ...pp] });
+          }
+        }
+        return { __proto__: null, parts };
+      }
+      if (Array.isArray(v)) {
+        const parts = [];
+        let found = false;
+        for (const el of v) {
+          if (el === undefined || el === null) continue;
+          const r = _recipeOf(el);
+          if (!r) {
+            parts.push({ __proto__: null, t: "lit", v: String(el) });
+            continue;
+          }
+          if (r.external) return r;
+          found = true;
+          for (const q of r.parts) parts.push(q);
+        }
+        return found ? { __proto__: null, parts } : null;
+      }
+      return null;
+    }
+    function _plainTextOfRecipe(parts) {
+      let out = "";
+      for (const p of (parts || [])) {
+        if (p.t === "lit") out += p.v;
+        else if (p.t === "sec") {
+          const bytes = _plainBytes({ __proto__: null, id: p.id, cap: p.cap });
+          try { out += new TextDecoder().decode(bytes); } finally { bytes.fill(0); }
+        } else if (p.t === "b64") {
+          out += _toB64(new TextEncoder().encode(_plainTextOfRecipe(p.parts)));
+        }
+      }
+      return out;
     }
     function _renderExpr(parts) {
       if (!parts) return _MASK;
@@ -231,13 +342,35 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       MASK: _MASK,
       makeSecret: _makeSecret,
       makeExpr: _makeExpr,
-      isSecret: (v) => _isObj(v) && _store.has(v),
+      isSecret: (v) => _isObj(v) && (_store.has(v) || _external.has(v)),
       isExpr: (v) => _isObj(v) && _exprStore.has(v),
-      info: (v) => (_isObj(v) ? _store.get(v) : undefined),
+      isSecretOrExpr: (v) => _isObj(v) && (_store.has(v) || _external.has(v) || _exprStore.has(v)),
+      info: (v) => {
+        if (!_isObj(v)) return undefined;
+        const i = _store.get(v);
+        if (i) return i;
+        if (_external.has(v)) {
+          return Object.freeze({
+            __proto__: null,
+            id: 0,
+            cap: "",
+            label: "",
+            envKey: null,
+            allowedHosts: Object.freeze([]),
+            envelope: null,
+            external: _external.get(v),
+          });
+        }
+        return undefined;
+      },
       exprParts: (v) => (_isObj(v) ? _exprStore.get(v) : undefined),
+      adoptExternal: (v) => { if (_isObj(v)) _external.set(v, v); },
+      recipeOf: _recipeOf,
+      plainTextOf: _plainTextOfValue,
+      plainTextOfRecipe: _plainTextOfRecipe,
       render: (v) => {
         if (!_isObj(v)) return undefined;
-        if (_store.has(v)) return _MASK;
+        if (_store.has(v) || _external.has(v)) return _MASK;
         if (_exprStore.has(v)) return _renderExpr(_exprStore.get(v));
         return undefined;
       },
@@ -274,6 +407,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       },
       isClearedOf: (v) => {
         const i = _isObj(v) ? _store.get(v) : undefined;
+        if (i && i.external) return false;
         if (!i) return true;
         if (_cleared.has(v) || _clearedInfos.has(i)) return true;
         if (i.envelope && !(Number(i.id) > 0)) return false;
@@ -2843,7 +2977,167 @@ async function _writeDownloadBytes(destPath, bytes) {
   if (!wrote) globalThis.__vael_op(8, destPath, _decodeLatin1(bytes));
 }
 
+function _secretCoreF2() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return null; }
+}
+function _b64ToBytesF2(b64) {
+  const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const clean = _StringCtor(b64).replace(/[^A-Za-z0-9+/=]/g, "");
+  const bytes = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = alpha.indexOf(clean.charAt(i));
+    const b = alpha.indexOf(clean.charAt(i + 1));
+    const cch = clean.charAt(i + 2);
+    const dch = clean.charAt(i + 3);
+    const c = cch === "=" ? 0 : alpha.indexOf(cch);
+    const d = dch === "=" ? 0 : alpha.indexOf(dch);
+    if (a < 0 || b < 0) continue;
+    bytes.push(((a << 2) | (b >> 4)) & 255);
+    if (cch !== "=" && c >= 0 && i + 2 < clean.length) bytes.push((((b & 15) << 4) | (c >> 2)) & 255);
+    if (dch !== "=" && d >= 0 && i + 3 < clean.length) bytes.push((((c & 3) << 6) | d) & 255);
+  }
+  return new _Uint8Array(bytes);
+}
+function _trySecretFetch2(options) {
+  const core = _secretCoreF2();
+  if (!core || typeof core.recipeOf !== "function" || typeof globalThis.__vael_op !== "function") return null;
+  if (!options || typeof options !== "object") return null;
+  try {
+    if (!_hasOwn(options, "headers") || options.headers === undefined) return null;
+    const raw = options.headers;
+    const list = [];
+    let found = false;
+    let external = false;
+    const push = (name, value) => {
+      const r = core.recipeOf(value);
+      if (!r) { list.push({ __proto__: null, name: _StringCtor(name), value: _StringCtor(value) }); return; }
+      found = true;
+      if (r.external) {
+        external = true;
+        list.push({ __proto__: null, name: _StringCtor(name), _externalValue: value });
+      } else {
+        list.push({ __proto__: null, name: _StringCtor(name), expr: r.parts });
+      }
+    };
+    if (_isArray(raw)) {
+      for (let i = 0; i < raw.length; i++) {
+        const pair = raw[i];
+        if (!_isArray(pair) || pair.length !== 2) return null;
+        push(pair[0], pair[1]);
+      }
+    } else if (raw && typeof raw === "object" && typeof raw.entries === "function" && typeof raw.get === "function") {
+      const recipes = raw[Symbol.for("vael.internal.headerRecipes")];
+      for (const entry of raw.entries()) {
+        const name = _StringCtor(entry[0]);
+        const rec = recipes && typeof recipes.get === "function" ? recipes.get(name.toLowerCase()) : undefined;
+        if (rec && rec.externalValue !== undefined) {
+          found = true; external = true;
+          list.push({ __proto__: null, name, _externalValue: rec.externalValue });
+        } else if (_isArray(rec)) {
+          found = true;
+          list.push({ __proto__: null, name, expr: rec });
+        } else {
+          list.push({ __proto__: null, name, value: _StringCtor(entry[1]) });
+        }
+      }
+    } else if (raw && typeof raw === "object") {
+      const keys = Object.keys(raw);
+      for (let i = 0; i < keys.length; i++) push(keys[i], raw[keys[i]]);
+    } else {
+      return null;
+    }
+    if (!found) return null;
+    if (external) {
+      const plainHeaders = [];
+      for (let i = 0; i < list.length; i++) {
+        const e = list[i];
+        plainHeaders.push([e.name, e.expr ? core.plainTextOfRecipe(e.expr) : (e._externalValue !== undefined ? core.plainTextOf(e._externalValue) : e.value)]);
+      }
+      const opts2 = { __proto__: null };
+      const names = _getOwnPropertyNames(options);
+      for (let i = 0; i < names.length; i++) { try { opts2[names[i]] = options[names[i]]; } catch {} }
+      opts2.headers = plainHeaders;
+      return { __proto__: null, _fallbackOptions: opts2 };
+    }
+    return { __proto__: null, _list: list };
+  } catch (e) {
+    const msg = _StringCtor(e && e.message ? e.message : e);
+    if (msg.indexOf("VAEL_SECRET_") !== -1) throw e;
+    return null;
+  }
+}
+function _secretFetchResponse2(url, options, sec) {
+  const core = _secretCoreF2();
+  const allowPrivateIps = options.allowPrivateIps === true;
+  const parsed = _validateUrl(_StringCtor(url), true);
+  let method = "GET";
+  if (options.method !== undefined) method = _strToUpperCase(_StringCtor(options.method));
+  let bodyStr = "";
+  const headers = [];
+  for (let i = 0; i < sec._list.length; i++) {
+    const e = sec._list[i];
+    headers.push(e.expr ? { __proto__: null, name: e.name, expr: e.expr } : { __proto__: null, name: e.name, value: e.value });
+  }
+  if (options.json !== undefined) {
+    const serialized = _jsonStringify(options.json);
+    bodyStr = typeof serialized === "string" ? serialized : "";
+    let hasCt = false;
+    for (let i = 0; i < headers.length; i++) { if (_strToLowerCase(headers[i].name) === "content-type") hasCt = true; }
+    if (!hasCt) headers.push({ __proto__: null, name: "content-type", value: "application/json; charset=utf-8" });
+  } else if (options.body !== undefined && options.body !== null) {
+    const b = options.body;
+    if (typeof b === "string") bodyStr = b;
+    else if (core && typeof core.isSecretOrExpr === "function" && core.isSecretOrExpr(b)) bodyStr = core.plainTextOf(b);
+    else if (_isView(b)) bodyStr = _tdDecode(_decoder, _copyBytes(b));
+    else if (b instanceof _ArrayBuffer) bodyStr = _tdDecode(_decoder, _copyBytes(new _Uint8Array(b)));
+    else throw new FetchError("VAEL_FETCH_INVALID_OPTION", "Unsupported body type");
+  }
+  const bodyBytes = _encodeText(bodyStr);
+  let bodyB64 = "";
+  const alpha = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  for (let i = 0; i < bodyBytes.length; i += 3) {
+    const a = bodyBytes[i];
+    const hasB = i + 1 < bodyBytes.length;
+    const hasC = i + 2 < bodyBytes.length;
+    const b = hasB ? bodyBytes[i + 1] : 0;
+    const c = hasC ? bodyBytes[i + 2] : 0;
+    bodyB64 += alpha.charAt(a >> 2);
+    bodyB64 += alpha.charAt(((a & 3) << 4) | (b >> 4));
+    bodyB64 += hasB ? alpha.charAt(((b & 15) << 2) | (c >> 6)) : "=";
+    bodyB64 += hasC ? alpha.charAt(c & 63) : "=";
+  }
+  const reqJson = {
+    __proto__: null,
+    method,
+    url: parsed.href,
+    headers,
+    bodyB64,
+    allowInsecureHttp: options.allowInsecureHttp === true,
+    allowPrivateIps,
+    timeoutMs: typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) ? Math.floor(options.timeoutMs) : 0,
+    redirect: typeof options.redirect === "string" ? options.redirect : "follow",
+  };
+  let rawRes;
+  try {
+    rawRes = globalThis.__vael_op(58, _jsonStringify(reqJson));
+  } catch (e) {
+    const msg = _StringCtor(e && e.message ? e.message : e);
+    if (msg.indexOf("VAEL_SECRET_") !== -1) throw e;
+    throw _networkError(e, "Network request failed");
+  }
+  const res = _jsonParse(rawRes);
+  const pairs = [];
+  const respHeaders = res.headers || [];
+  for (let i = 0; i < respHeaders.length; i++) pairs.push([_StringCtor(respHeaders[i][0]), _StringCtor(respHeaders[i][1])]);
+  return _makeResponse(parsed.href, Number(res.status || 200), pairs, _b64ToBytesF2(res.bodyB64 || ""));
+}
+
 async function _fetchImpl(url, options) {
+  const _sec0 = _trySecretFetch2(options);
+  if (_sec0) {
+    if (_sec0._fallbackOptions) options = _sec0._fallbackOptions;
+    else return _secretFetchResponse2(url, options, _sec0);
+  }
   const cfg = _validateOptions(options, false);
   _throwIfAborted(cfg.signal);
   const parsed = _validateUrl(url, cfg.allowPrivateIps);
@@ -2861,6 +3155,11 @@ async function _fetchImpl(url, options) {
 }
 
 function _fetchSyncImpl(url, options) {
+  const _sec0 = _trySecretFetch2(options);
+  if (_sec0) {
+    if (_sec0._fallbackOptions) options = _sec0._fallbackOptions;
+    else return _secretFetchResponse2(url, options, _sec0);
+  }
   const cfg = _validateOptions(options, false);
   _throwIfAborted(cfg.signal);
   const parsed = _validateUrl(url, cfg.allowPrivateIps);
@@ -3488,7 +3787,7 @@ pub fn builtin_export_names(specifier: str) -> Vec<str> {
         "vael:config/yaml" => ["yamlFile"],
         "vael:console" => ["debug", "error", "info", "log", "warn"],
         "vael:cron" => ["CronError", "activeJobs", "cron", "next"],
-        "vael:crypto" => ["bcryptHash", "bcryptHashAsync", "bcryptVerify", "bcryptVerifyAsync", "blake2b", "blake2s", "blake3", "blake3DeriveKey", "blake3Keyed", "createDecryptor", "createEncryptor", "createHash", "createHmac", "decrypt", "encrypt", "generateEnvelopeKey", "hashAsync", "hmacAsync", "hmacVerify", "hmacVerifyAsync", "pbkdf2", "pbkdf2Async", "randomBytes", "randomInt", "scrypt", "scryptAsync", "shamirCombine", "shamirCombineAsync", "shamirSplit", "shamirSplitAsync", "timingSafeEqual"],
+        "vael:crypto" => ["bcryptHash", "bcryptHashAsync", "bcryptVerify", "bcryptVerifyAsync", "blake2b", "blake2s", "blake3", "blake3DeriveKey", "blake3Keyed", "createDecryptor", "createEncryptor", "createHash", "createHmac", "decrypt", "encrypt", "generateEnvelopeKey", "hashAsync", "hmacAsync", "hmacSha256", "hmacSha512", "hmacVerify", "hmacVerifyAsync", "pbkdf2", "pbkdf2Async", "randomBytes", "randomInt", "scrypt", "scryptAsync", "shamirCombine", "shamirCombineAsync", "shamirSplit", "shamirSplitAsync", "timingSafeEqual"],
         "vael:csv" => ["parse"],
         "vael:darwin/keychain" => ["getSecret", "getSecretString", "getSecretStringSync", "getSecretSync", "isAvailable", "listAccounts", "listAccountsSync", "removeSecret", "removeSecretSync", "saveSecret", "saveSecretSync"],
         "vael:darwin/launchd" => ["bootout", "bootoutSync", "bootstrap", "bootstrapSync", "isAvailable", "kickstart", "kickstartSync", "list", "listSync", "parseLaunchctlList", "parseLaunchctlPrint", "renderPlist", "start", "startSync", "status", "statusSync", "stop", "stopSync"],
@@ -3540,7 +3839,7 @@ pub fn builtin_export_names(specifier: str) -> Vec<str> {
         "vael:os" => ["DARWIN", "DEV_NULL", "DIR_SEP", "EOL", "EXE_EXT", "FREEBSD", "LINUX", "PATH_SEP", "UNIX", "WINDOWS", "arch", "platform"],
         "vael:os/dirs" => ["cacheDir", "configDir", "dataDir", "desktopDir", "documentsDir", "downloadsDir", "homeDir", "localDataDir", "picturesDir", "runtimeDir", "specialFolder", "stateDir", "tempDir", "xdgDirs"],
         "vael:os/env" => ["EnvDiff", "UnpermittedCommandError", "appendPath", "clearAllSecrets", "clearSecret", "delete", "diff", "entries", "expand", "expandAsync", "get", "getPath", "getSecret", "has", "hasPath", "home", "hostname", "isSecret", "joinPath", "markSecret", "merge", "meta", "os", "path", "prependPath", "proxy", "remove", "removePath", "replacePath", "set", "setPath", "setSecret", "shell", "splitPath", "toObject", "toRedactedObject", "union", "user"],
-        "vael:secrets" => ["SecretExpr", "SecretValue", "clearAll", "isSecret", "isSecretExpr", "meta", "protect", "scrub", "seal", "secret", "secretBasicAuth", "secretHeader", "unprotect", "useSecret", "withPlaintext"],
+        "vael:secrets" => ["SecretExpr", "SecretValue", "clearAll", "isSecret", "isSecretExpr", "meta", "protect", "scrub", "seal", "secret", "secretBasicAuth", "secretHeader", "toSecretValue", "unprotect", "useSecret", "withPlaintext"],
         "vael:os/keyring" => ["getSecret", "getSecretString", "getSecretStringSync", "getSecretSync", "isAvailable", "isAvailableAsync", "listAccounts", "listAccountsSync", "listSecrets", "listSecretsSync", "removeSecret", "removeSecretSync", "saveSecret", "saveSecretSync", "wipeSecret"],
         "vael:os/proc" => ["current", "findByName", "get", "isRunning", "list"],
         "vael:os/release" => ["parseOsRelease", "parseSystemVersionPlist", "release"],

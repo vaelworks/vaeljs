@@ -2728,6 +2728,16 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     if rc != 0i32 {
                         return rc
                     }
+                } else if op_id == 58 {
+                    let rc = host_op_http_secret(info, perms, perm_slot)
+                    if rc != 0i32 {
+                        return rc
+                    }
+                } else if op_id == 59 {
+                    let rc = host_op_secret_crypto(info, perm_slot)
+                    if rc != 0i32 {
+                        return rc
+                    }
                 } else if op_id == 48 || op_id == 49 || op_id == 50 || op_id == 51 || op_id == 52 || op_id == 53 || op_id == 54 || op_id == 55 {
                     let rc = dispatch_ext_host_ops(op_id, perm_slot, info)
                     if rc != 0i32 {
@@ -4766,6 +4776,812 @@ priv fn host_op_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_polic
 }
 
 
+/// Lowercases ASCII in `s` (host-policy helper for op 58).
+priv fn secret_ascii_lower(s: str) -> str {
+    vaeljs.module_policy.to_ascii_lower(s.clone())
+}
+
+/// Extracts the lowercase scheme (without `://`) of `url`, or "" when absent.
+priv fn secret_url_scheme(url: str) -> str {
+    let idx = url.find("://") catch { NotFound { .. } => return "" }
+    secret_ascii_lower(slice_copy(url.clone(), 0u64, idx))
+}
+
+/// Index of the last ':' in `s`, or `s.len()` when absent.
+priv fn secret_last_colon(s: str) -> u64 {
+    let last = s.len()
+    for i in 0..s.len() {
+        if s.byte(i) == ':' {
+            last = i
+        }
+    }
+    last
+}
+
+/// Extracts the lowercase host (no port, no brackets) of `url`.
+priv fn secret_url_host(url: str) -> str {
+    let hp = extract_url_host_port(url.clone())
+    if hp.starts_with("[") {
+        let close = hp.find("]") catch { NotFound { .. } => return secret_ascii_lower(hp.clone()) }
+        return secret_ascii_lower(slice_copy(hp.clone(), 1u64, close))
+    }
+    let first = hp.find(":") catch { NotFound { .. } => return secret_ascii_lower(hp.clone()) }
+    if first == secret_last_colon(hp.clone()) {
+        return secret_ascii_lower(slice_copy(hp.clone(), 0u64, first))
+    }
+    secret_ascii_lower(hp.clone())
+}
+
+/// Effective port of `url` for `scheme` (explicit port or scheme default).
+priv fn secret_url_effective_port(url: str, scheme: str) -> u64 {
+    let hp = extract_url_host_port(url.clone())
+    let port_str = ""
+    if hp.starts_with("[") {
+        let close = hp.find("]") catch { NotFound { .. } => 0u64 }
+        let after = slice_copy(hp.clone(), close + 1u64, hp.len())
+        if after.starts_with(":") {
+            port_str = slice_copy(after.clone(), 1u64, after.len())
+        }
+    } else {
+        let first = hp.find(":") catch { NotFound { .. } => hp.len() }
+        if first < hp.len() && first == secret_last_colon(hp.clone()) {
+            port_str = slice_copy(hp.clone(), first + 1u64, hp.len())
+        }
+    }
+    if !port_str.is_empty() {
+        match parse_u64_decimal_str(port_str.clone()) {
+            .Some(p) => return p,
+            .None => {}
+        }
+    }
+    if scheme == "https" { 443u64 } else { 80u64 }
+}
+
+/// Whether `host` (lowercase, unbracketed) is a loopback host.
+priv fn secret_is_loopback_host(host: str) -> bool {
+    host == "127.0.0.1" || host == "localhost" || host == "::1" || host.ends_with(".localhost")
+}
+
+/// Whether `pattern` permits `host`: exact match (optional `:port` suffix
+/// ignored), or a leading-label wildcard such as `*.example.com` (matches
+/// any non-empty prefix ending in `.example.com`, never the bare domain).
+priv fn secret_host_matches(pattern_in: str, host: str) -> bool {
+    let pattern = secret_ascii_lower(pattern_in.trim())
+    if pattern.is_empty() {
+        return false
+    }
+    let pat_host = pattern.clone()
+    if pat_host.starts_with("[") {
+        let close = pat_host.find("]") catch { NotFound { .. } => return false }
+        pat_host = slice_copy(pat_host.clone(), 1u64, close)
+    } else {
+        let first = pat_host.find(":") catch { NotFound { .. } => pat_host.len() }
+        if first < pat_host.len() && first == secret_last_colon(pat_host.clone()) {
+            let suffix = slice_copy(pat_host.clone(), first + 1u64, pat_host.len())
+            let digits = !suffix.is_empty()
+            for i in 0..suffix.len() {
+                let b = suffix.byte(i)
+                if b < '0' || b > '9' {
+                    digits = false
+                }
+            }
+            if digits {
+                pat_host = slice_copy(pat_host.clone(), 0u64, first)
+            }
+        }
+    }
+    if pat_host.starts_with("*.") {
+        let suffix = slice_copy(pat_host.clone(), 1u64, pat_host.len())
+        if !host.ends_with(suffix.clone()) {
+            return false
+        }
+        let prefix_len = host.len() - suffix.len()
+        if prefix_len == 0u64 {
+            return false
+        }
+        let prefix = slice_copy(host.clone(), 0u64, prefix_len)
+        if prefix.starts_with(".") || prefix.ends_with(".") || prefix.contains("..") {
+            return false
+        }
+        return true
+    }
+    pat_host == host
+}
+
+/// Whether any entry of `patterns` permits `host`.
+priv fn secret_host_allowed(patterns: Vec<str>, host: str) -> bool {
+    for i in 0..patterns.len() {
+        if secret_host_matches(patterns[i], host) {
+            return true
+        }
+    }
+    false
+}
+
+/// Reads a JSON object field, or `Null` when absent.
+priv fn secret_json_field(val: std.json.Value, key: str) -> std.json.Value {
+    val.get(key) catch { NotFound { .. } => std.json.Value.Null }
+}
+
+/// Reads a JSON string field, or "" when absent/non-string.
+priv fn secret_json_str(val: std.json.Value, key: str) -> str {
+    secret_json_field(val, key).as_str() ?? ""
+}
+
+/// Reads a JSON boolean field, or false when absent/non-bool.
+priv fn secret_json_bool(val: std.json.Value, key: str) -> bool {
+    secret_json_field(val, key).as_bool() ?? false
+}
+
+/// Reads a JSON unsigned-integer field, or 0 when absent/non-number.
+priv fn secret_json_u64(val: std.json.Value, key: str) -> u64 {
+    secret_json_field(val, key).as_u64() ?? 0u64
+}
+
+/// Whether a recipe part (recursing into `b64` parts) references a secret.
+priv fn secret_part_has_secret(part: std.json.Value) -> bool {
+    let t = secret_json_str(part.clone(), "t")
+    if t == "sec" {
+        return true
+    }
+    if t == "b64" {
+        let parts = secret_json_field(part.clone(), "parts")
+        if parts.is_array() {
+            for i in 0..parts.len() {
+                let item = parts.at(i) catch { NotFound { .. } => continue }
+                if secret_part_has_secret(item.clone()) {
+                    return true
+                }
+            }
+        }
+    }
+    false
+}
+
+/// Whether any part of a recipe part array references a secret.
+priv fn secret_parts_has_secret(parts: std.json.Value) -> bool {
+    if !parts.is_array() {
+        return false
+    }
+    for i in 0..parts.len() {
+        let item = parts.at(i) catch { NotFound { .. } => continue }
+        if secret_part_has_secret(item.clone()) {
+            return true
+        }
+    }
+    false
+}
+
+/// Validates every secret referenced by a recipe part against `host`:
+/// the entry must exist and not be cleared, and a non-empty
+/// `allowed_hosts` list must permit `host`. Returns `.Some(error)` or
+/// `.None`.
+priv fn secret_part_validate(vault: vaeljs.secrets.SecretVault, part: std.json.Value, host: str) -> Option<str> {
+    let t = secret_json_str(part.clone(), "t")
+    if t == "sec" {
+        let id = secret_json_u64(part.clone(), "id")
+        match vault.meta_of(id) {
+            .Some(m) => {
+                if !m.allowed_hosts.is_empty() && !secret_host_allowed(m.allowed_hosts.clone(), host.clone()) {
+                    return .Some("VAEL_SECRET_HOST_DENIED: secret is not permitted for host '${host.clone()}'")
+                }
+                return .None
+            }
+            .None => {
+                if vault.is_cleared_id(id) {
+                    return .Some("VAEL_SECRET_CLEARED: secret has been cleared from memory")
+                }
+                return .Some("secret not found")
+            }
+        }
+    }
+    if t == "b64" {
+        let parts = secret_json_field(part.clone(), "parts")
+        if parts.is_array() {
+            for i in 0..parts.len() {
+                let item = parts.at(i) catch { NotFound { .. } => continue }
+                match secret_part_validate(vault, item, host) {
+                    .Some(err) => return .Some(err.clone()),
+                    .None => {}
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Appends the resolved bytes of one recipe part to `out`, decrypting
+/// secret parts directly from the vault into host scratch buffers (each
+/// opened plaintext copy is zeroized immediately after appending).
+/// Returns `.Some(error)` on failure, `.None` on success.
+priv fn secret_part_append(vault: vaeljs.secrets.SecretVault, part: std.json.Value, mut out: std.bytes.Bytes) -> Option<str> {
+    let t = secret_json_str(part.clone(), "t")
+    if t == "lit" {
+        out.push_str(secret_json_str(part.clone(), "v").clone())
+        return .None
+    }
+    if t == "sec" {
+        let id = secret_json_u64(part.clone(), "id")
+        let cap = secret_json_str(part.clone(), "cap")
+        let opened = match (try vault.open(id, cap.clone())) {
+            .Ok(b) => b,
+            .Err(e) => return .Some(secret_error_text(e).clone()),
+        }
+        out.push_bytes(opened.view_of())
+        zeroize_host_bytes(mut opened)
+        return .None
+    }
+    if t == "b64" {
+        let inner = std.bytes.Bytes.with_capacity(64u64)
+        let parts = secret_json_field(part.clone(), "parts")
+        if parts.is_array() {
+            for i in 0..parts.len() {
+                let item = parts.at(i) catch { NotFound { .. } => continue }
+                match secret_part_append(vault, item.clone(), mut inner) {
+                    .Some(err) => {
+                        zeroize_host_bytes(mut inner)
+                        return .Some(err.clone())
+                    }
+                    .None => {}
+                }
+            }
+        }
+        let enc = encode_b64(inner.view_of())
+        zeroize_host_bytes(mut inner)
+        out.push_str(enc.clone())
+        return .None
+    }
+    .Some("invalid secret header part")
+}
+
+/// Standard reason phrase for an HTTP status code ("" when unknown).
+priv fn secret_status_text(status: u16) -> str {
+    if status == 200u16 { "OK" }
+    else if status == 201u16 { "Created" }
+    else if status == 202u16 { "Accepted" }
+    else if status == 204u16 { "No Content" }
+    else if status == 301u16 { "Moved Permanently" }
+    else if status == 302u16 { "Found" }
+    else if status == 303u16 { "See Other" }
+    else if status == 304u16 { "Not Modified" }
+    else if status == 307u16 { "Temporary Redirect" }
+    else if status == 308u16 { "Permanent Redirect" }
+    else if status == 400u16 { "Bad Request" }
+    else if status == 401u16 { "Unauthorized" }
+    else if status == 403u16 { "Forbidden" }
+    else if status == 404u16 { "Not Found" }
+    else if status == 409u16 { "Conflict" }
+    else if status == 422u16 { "Unprocessable Entity" }
+    else if status == 429u16 { "Too Many Requests" }
+    else if status == 500u16 { "Internal Server Error" }
+    else if status == 502u16 { "Bad Gateway" }
+    else if status == 503u16 { "Service Unavailable" }
+    else { "" }
+}
+
+/// Maps a method string to the typed HTTP method (GET when unknown).
+priv fn secret_http_method(method_in: str) -> http.Method {
+    let m = secret_ascii_lower(method_in.trim())
+    if m == "post" { http.Method.Post }
+    else if m == "put" { http.Method.Put }
+    else if m == "delete" { http.Method.Delete }
+    else if m == "patch" { http.Method.Patch }
+    else if m == "head" { http.Method.Head }
+    else if m == "options" { http.Method.Options }
+    else if m == "trace" { http.Method.Trace }
+    else if m == "query" { http.Method.Query }
+    else if m == "connect" { http.Method.Connect }
+    else { http.Method.Get }
+}
+
+/// Whether two URLs share scheme, host, and effective port.
+priv fn secret_same_origin(url_a: str, url_b: str) -> bool {
+    let sa = secret_url_scheme(url_a.clone())
+    let sb = secret_url_scheme(url_b.clone())
+    sa == sb && secret_url_host(url_a.clone()) == secret_url_host(url_b.clone()) && secret_url_effective_port(url_a.clone(), sa.clone()) == secret_url_effective_port(url_b.clone(), sb.clone())
+}
+
+/// Resolves a redirect `Location` value against `current`.
+priv fn secret_resolve_location(current: str, loc: str) -> str {
+    let t = loc.trim()
+    if t.is_empty() {
+        return current.clone()
+    }
+    if t.contains("://") {
+        return t.clone()
+    }
+    let scheme = secret_url_scheme(current.clone())
+    let hp = extract_url_host_port(current.clone())
+    if t.starts_with("//") {
+        return "${scheme}:${t.clone()}"
+    }
+    if t.starts_with("/") {
+        return "${scheme}://${hp.clone()}${t.clone()}"
+    }
+    let after_scheme = slice_copy(current.clone(), scheme.len() + 3u64, current.len())
+    let path_start = after_scheme.find("/") catch { NotFound { .. } => return "${scheme}://${hp.clone()}/${t.clone()}" }
+    let path = slice_copy(after_scheme.clone(), path_start, after_scheme.len())
+    let q = path.find("?") catch { NotFound { .. } => path.len() }
+    let frag = path.find("#") catch { NotFound { .. } => path.len() }
+    let cut = if q < frag { q } else { frag }
+    path = slice_copy(path.clone(), 0u64, cut)
+    let last_slash = secret_last_colon(path.clone())
+    let _ = last_slash
+    let slash: u64 = 0u64
+    for i in 0..path.len() {
+        if path.byte(i) == '/' {
+            slash = i
+        }
+    }
+    let dir = slice_copy(path.clone(), 0u64, slash + 1u64)
+    "${scheme}://${hp.clone()}${dir.clone()}${t.clone()}"
+}
+
+/// Handles host op 58 (`http_secret_request`): executes an HTTP request
+/// whose secret headers are decrypted host-side into scratch buffers,
+/// never materialized in JS. Enforces the `net` permission, per-secret
+/// `allowed_hosts` pins, and the plaintext-HTTP scheme guard; strips
+/// secret-bearing headers on cross-origin redirects and zeroizes every
+/// decrypted scratch buffer on all paths. Input JSON:
+/// `{ method, url, headers: [{ name, value?, expr? }], bodyB64?,
+/// allowInsecureHttp?, allowPrivateIps?, timeoutMs?, redirect? }` where
+/// an `expr` part is `{t:"lit",v}` / `{t:"sec",id,cap}` /
+/// `{t:"b64",parts}`. Returns `{status, statusText, headers
+/// [[name,value]], bodyB64, url}`.
+priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_policy.Permissions, perm_slot: u64) -> i32 needs { vaeljs.quickjs.Native, HostOps, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    try {
+        let req_json_s = secret_arg_str(info, 1u32)?
+        let parsed = std.json.Value.parse(req_json_s.clone()) catch {
+            std.json.Bad { .. } => {
+                info.set_error("invalid secret http request")
+                return -1i32
+            }
+        }
+        let method_in = secret_json_str(parsed.clone(), "method")
+        let url_in = secret_json_str(parsed.clone(), "url")
+        if url_in.is_empty() {
+            info.set_error("invalid URL")
+            return -1i32
+        }
+        let allow_insecure = secret_json_bool(parsed.clone(), "allowInsecureHttp")
+        let allow_private = secret_json_bool(parsed.clone(), "allowPrivateIps")
+        let timeout_ms = secret_json_u64(parsed.clone(), "timeoutMs")
+        let redirect_mode = secret_json_str(parsed.clone(), "redirect")
+        let headers_val = secret_json_field(parsed.clone(), "headers")
+        let body_b64 = secret_json_str(parsed.clone(), "bodyB64")
+        let cur_body = match decode_b64(body_b64.clone()) {
+            .Some(b) => b,
+            .None => {
+                info.set_error("invalid base64 body")
+                return -1i32
+            }
+        }
+        let vault_opt = load_secret_vault(perm_slot)
+        let cur_url = url_in.clone()
+        let cur_method = if method_in.trim().is_empty() { "GET" } else { method_in.clone() }
+        let strip_secrets = false
+        let hop: u64 = 0u64
+        while hop <= 5u64 {
+            let scheme = secret_url_scheme(cur_url.clone())
+            if scheme != "http" && scheme != "https" {
+                zeroize_host_bytes(mut cur_body)
+                info.set_error("unsupported URL scheme")
+                return -1i32
+            }
+            let host_port = extract_url_host_port(cur_url.clone())
+            let host = secret_url_host(cur_url.clone())
+            let loopback = secret_is_loopback_host(host.clone())
+            if check_perm(perms, "net", host_port.clone()) is .Some(msg) {
+                zeroize_host_bytes(mut cur_body)
+                info.set_error(msg)
+                return -1i32
+            }
+            // Per-hop secret validation (skipped for stripped headers).
+            let hop_has_secret = false
+            if headers_val.is_array() {
+                for i in 0..headers_val.len() {
+                    let h = headers_val.at(i) catch { NotFound { .. } => continue }
+                    let expr = secret_json_field(h.clone(), "expr")
+                    if secret_parts_has_secret(expr.clone()) {
+                        let lower_name = secret_ascii_lower(secret_json_str(h.clone(), "name").clone())
+                        let drop = strip_secrets && (lower_name == "authorization" || lower_name == "cookie" || lower_name == "proxy-authorization")
+                        if !drop && !strip_secrets {
+                            hop_has_secret = true
+                        }
+                    }
+                }
+            }
+            if hop_has_secret {
+                let vault = match vault_opt {
+                    .Some(v) => v,
+                    .None => {
+                        zeroize_host_bytes(mut cur_body)
+                        info.set_error("secret not found")
+                        return -1i32
+                    }
+                }
+                for i in 0..headers_val.len() {
+                    let h = headers_val.at(i) catch { NotFound { .. } => continue }
+                    let expr = secret_json_field(h.clone(), "expr")
+                    if !expr.is_array() {
+                        continue
+                    }
+                    for j in 0..expr.len() {
+                        let part = expr.at(j) catch { NotFound { .. } => continue }
+                        match secret_part_validate(vault, part, host) {
+                            .Some(err) => {
+                                zeroize_host_bytes(mut cur_body)
+                                info.set_error(err.clone())
+                                return -1i32
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                if scheme == "http" && !allow_insecure && !loopback {
+                    zeroize_host_bytes(mut cur_body)
+                    info.set_error("VAEL_SECRET_INSECURE_HTTP: refusing to send secret over plaintext http://")
+                    return -1i32
+                }
+            }
+            // Build the typed request, resolving secret headers into
+            // host scratch buffers that are zeroized right after each
+            // header is handed to the client request.
+            let req = http.ClientRequest.new(secret_http_method(cur_method.clone()), cur_url.clone())
+            if !cur_body.is_empty() {
+                let body_copy = copy_slice_bytes(cur_body.view_of())
+                req = move req.with_bytes_body(std.bytes.Bytes.into_vec(move body_copy))
+            }
+            if headers_val.is_array() {
+                for i in 0..headers_val.len() {
+                    let h = headers_val.at(i) catch { NotFound { .. } => continue }
+                    let name = secret_json_str(h.clone(), "name")
+                    if name.is_empty() {
+                        zeroize_host_bytes(mut cur_body)
+                        info.set_error("invalid header name")
+                        return -1i32
+                    }
+                    let expr = secret_json_field(h.clone(), "expr")
+                    let h_has = secret_parts_has_secret(expr.clone())
+                    let lower_name = secret_ascii_lower(name.clone())
+                    if strip_secrets && (h_has || lower_name == "authorization" || lower_name == "cookie" || lower_name == "proxy-authorization") {
+                        continue
+                    }
+                    let scratch = std.bytes.Bytes.with_capacity(64u64)
+                    if expr.is_array() {
+                        let vault = match vault_opt {
+                            .Some(v) => v,
+                            .None => {
+                                zeroize_host_bytes(mut scratch)
+                                zeroize_host_bytes(mut cur_body)
+                                info.set_error("secret not found")
+                                return -1i32
+                            }
+                        }
+                        for j in 0..expr.len() {
+                            let part = expr.at(j) catch { NotFound { .. } => continue }
+                            match secret_part_append(vault, part.clone(), mut scratch) {
+                                .Some(err) => {
+                                    zeroize_host_bytes(mut scratch)
+                                    zeroize_host_bytes(mut cur_body)
+                                    info.set_error(err.clone())
+                                    return -1i32
+                                }
+                                .None => {}
+                            }
+                        }
+                    } else {
+                        scratch.push_str(secret_json_str(h.clone(), "value").clone())
+                    }
+                    let vtext = scratch.to_str() ?? ""
+                    let req2 = req.with_header(name.clone(), vtext.clone()) catch {
+                        e => {
+                            zeroize_host_bytes(mut scratch)
+                            zeroize_host_bytes(mut cur_body)
+                            info.set_error("invalid header: ${std.text.show(e)}")
+                            return -1i32
+                        }
+                    }
+                    req = move req2
+                    zeroize_host_bytes(mut scratch)
+                }
+            }
+            let cfg = http.ClientFetchConfig {
+                allow_http: scheme == "http" && (loopback || allow_insecure),
+                allow_private_ips: loopback || allow_private,
+            }
+            let timeout = if timeout_ms > 0u64 {
+                http.ClientTimeout { connect_ms: timeout_ms, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: timeout_ms }
+            } else {
+                http.ClientTimeout.default()
+            }
+            let req3 = req.with_timeout(timeout).with_max_response_bytes(16 * 1024 * 1024)
+            let resp = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(cfg) } {
+                http.Client.execute(req3) catch {
+                    e => {
+                        zeroize_host_bytes(mut cur_body)
+                        info.set_error(vault_scrub_text(perm_slot, std.text.show(e)).clone())
+                        return -1i32
+                    }
+                }
+            }
+            let status = resp.status
+            let loc = ""
+            for entry in resp.headers.entries() {
+                if secret_ascii_lower(entry.name.clone()) == "location" {
+                    let vb = copy_slice_bytes(entry.value.view_of())
+                    loc = vb.to_str() ?? ""
+                    zeroize_host_bytes(mut vb)
+                }
+            }
+            let is_redirect = (status == 301u16 || status == 302u16 || status == 303u16 || status == 307u16 || status == 308u16) && !loc.is_empty()
+            if is_redirect && redirect_mode != "manual" && redirect_mode != "error" && hop < 5u64 {
+                let next_url = secret_resolve_location(cur_url.clone(), loc.clone())
+                if !secret_same_origin(cur_url.clone(), next_url.clone()) {
+                    strip_secrets = true
+                }
+                let lower_method = secret_ascii_lower(cur_method.clone())
+                let rewrite_get = status == 303u16 && lower_method != "head" || ((status == 301u16 || status == 302u16) && lower_method == "post")
+                if rewrite_get {
+                    if lower_method != "head" {
+                        cur_method = "GET"
+                    }
+                    zeroize_host_bytes(mut cur_body)
+                    cur_body = std.bytes.Bytes.with_capacity(0u64)
+                }
+                cur_url = next_url.clone()
+                hop += 1u64
+                continue
+            }
+            if is_redirect && redirect_mode == "error" {
+                zeroize_host_bytes(mut cur_body)
+                info.set_error("redirect mode is error")
+                return -1i32
+            }
+            let pairs = std.bytes.Bytes.with_capacity(128u64)
+            pairs.push_byte('[')
+            let first = true
+            for entry in resp.headers.entries() {
+                if !first {
+                    pairs.push_byte(',')
+                }
+                first = false
+                let vtext = entry.value.clone()
+                let vbytes = std.bytes.Bytes.from_vec(move vtext)
+                let vstr = vbytes.to_str() ?? ""
+                let clean = vault_scrub_text(perm_slot, vstr.clone())
+                pairs.push_byte('[')
+                pairs.push_str(vaeljs.swc.js_string_literal(entry.name.clone()))
+                pairs.push_byte(',')
+                pairs.push_str(vaeljs.swc.js_string_literal(clean.clone()))
+                pairs.push_byte(']')
+                zeroize_host_bytes(mut vbytes)
+            }
+            pairs.push_byte(']')
+            let pairs_json = pairs.to_str() ?? "[]"
+            let status_text = secret_status_text(status)
+            let body_out = encode_b64(resp.body.view_of())
+            let json = "{\"status\":${status},\"statusText\":${vaeljs.swc.js_string_literal(status_text.clone())},\"headers\":${pairs_json.clone()},\"bodyB64\":${vaeljs.swc.js_string_literal(body_out.clone())},\"url\":${vaeljs.swc.js_string_literal(cur_url.clone())}}"
+            zeroize_host_bytes(mut cur_body)
+            return secret_return_json(info, json.clone())?
+        }
+        zeroize_host_bytes(mut cur_body)
+        info.set_error("too many redirects")
+        -1i32
+    } catch {
+        e => {
+            info.set_error(vault_scrub_text(perm_slot, std.text.show(e)).clone())
+            -1i32
+        }
+    }
+}
+
+/// Copies a fixed-size digest array into a fresh buffer for encoding.
+priv fn secret_array_to_bytes(data: [u8]) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(data.len())
+    for i in 0..data.len() {
+        out.push_byte(data[i])
+    }
+    out
+}
+
+/// Handles host op 59 (`secret_crypto`): decrypt → execute → zeroize for
+/// HMAC-SHA-256/512, BLAKE3 key derivation, and AES-256-GCM envelope
+/// encrypt/decrypt. Arguments: `(sub, secret_id, secret_cap, data_b64,
+/// extra)` where `extra` is the AAD base64 for AES-GCM sub-ops and the
+/// context string for `blake3_derive_key`. The decrypted key bytes are
+/// zeroized immediately after the primitive runs (and on error paths).
+/// Returns base64 (or a small JSON record for `aes_gcm_encrypt`).
+priv fn host_op_secret_crypto(info: vaeljs.quickjs.CallInfo, perm_slot: u64) -> i32 needs { vaeljs.quickjs.Native, HostOps, std.sys.Random } {
+    try {
+        let sub = secret_arg_str(info, 1u32)?
+        let id = match secret_arg_id(info, 2u32)? {
+            .Some(n) => n,
+            .None => {
+                info.set_error("secret id required")
+                return -1i32
+            }
+        }
+        let cap = secret_arg_str(info, 3u32)?
+        let data_b64 = secret_arg_str(info, 4u32)?
+        let extra = secret_arg_str(info, 5u32)?
+        let vault = match load_secret_vault(perm_slot) {
+            .Some(v) => v,
+            .None => {
+                info.set_error("secret not found")
+                return -1i32
+            }
+        }
+        let key = vault.open(id, cap.clone()) catch {
+            e => {
+                info.set_error(secret_error_text(e))
+                return -1i32
+            }
+        }
+        let data = match decode_b64(data_b64.clone()) {
+            .Some(b) => b,
+            .None => {
+                zeroize_host_bytes(mut key)
+                info.set_error("invalid base64 data")
+                return -1i32
+            }
+        }
+        if sub == "hmac_sha256" {
+            let digest: [u8; 32] = [0u8; 32]
+            std.crypto.hmac_sha256_into(key.view_of(), data.view_of(), mut digest)
+            let db = secret_array_to_bytes(digest)
+            let out = encode_b64(db.view_of())
+            for i in 0..digest.len() {
+                digest[i] = 0u8
+            }
+            zeroize_host_bytes(mut db)
+            zeroize_host_bytes(mut key)
+            zeroize_host_bytes(mut data)
+            return secret_return_json(info, out.clone())?
+        } else if sub == "hmac_sha512" {
+            let digest: [u8; 64] = [0u8; 64]
+            std.crypto.hmac_sha512_into(key.view_of(), data.view_of(), mut digest)
+            let db = secret_array_to_bytes(digest)
+            let out = encode_b64(db.view_of())
+            for i in 0..digest.len() {
+                digest[i] = 0u8
+            }
+            zeroize_host_bytes(mut db)
+            zeroize_host_bytes(mut key)
+            zeroize_host_bytes(mut data)
+            return secret_return_json(info, out.clone())?
+        } else if sub == "blake3_derive_key" {
+            let derived = std.hash.blake3_derive_key(extra.clone(), key.view_of())
+            let db = secret_array_to_bytes(derived)
+            let out = encode_b64(db.view_of())
+            zeroize_host_bytes(mut db)
+            zeroize_host_bytes(mut key)
+            zeroize_host_bytes(mut data)
+            return secret_return_json(info, out.clone())?
+        } else if sub == "aes_gcm_encrypt" {
+            let aad = if extra.is_empty() {
+                std.bytes.Bytes.with_capacity(0u64)
+            } else {
+                match decode_b64(extra.clone()) {
+                    .Some(b) => b,
+                    .None => {
+                        zeroize_host_bytes(mut key)
+                        zeroize_host_bytes(mut data)
+                        info.set_error("invalid base64 aad")
+                        return -1i32
+                    }
+                }
+            }
+            let iv_vec = std.sys.Random.bytes(12u64) catch {
+                e => {
+                    zeroize_host_bytes(mut key)
+                    zeroize_host_bytes(mut data)
+                    zeroize_host_bytes(mut aad)
+                    info.set_error("random unavailable: ${std.text.show(e)}")
+                    return -1i32
+                }
+            }
+            let iv = std.bytes.Bytes.from_vec(move iv_vec)
+            let gkey = std.crypto.AesGcmKey.new(key.view_of()) catch {
+                e => {
+                    zeroize_host_bytes(mut key)
+                    zeroize_host_bytes(mut data)
+                    zeroize_host_bytes(mut aad)
+                    zeroize_host_bytes(mut iv)
+                    info.set_error("invalid key length: ${std.text.show(e)}")
+                    return -1i32
+                }
+            }
+            defer gkey.wipe()
+            zeroize_host_bytes(mut key)
+            let out_ct = std.bytes.Bytes.with_capacity(data.len() + 16u64)
+            gkey.seal(iv.view_of(), aad.view_of(), data.view_of(), mut out_ct) catch {
+                e => {
+                    zeroize_host_bytes(mut data)
+                    zeroize_host_bytes(mut aad)
+                    zeroize_host_bytes(mut iv)
+                    zeroize_host_bytes(mut out_ct)
+                    info.set_error("aes-gcm encrypt failed: ${std.text.show(e)}")
+                    return -1i32
+                }
+            }
+            let json = "{\"ivB64\":${vaeljs.swc.js_string_literal(encode_b64(iv.view_of()).clone())},\"ctB64\":${vaeljs.swc.js_string_literal(encode_b64(out_ct.view_of()).clone())}}"
+            zeroize_host_bytes(mut data)
+            zeroize_host_bytes(mut aad)
+            zeroize_host_bytes(mut iv)
+            zeroize_host_bytes(mut out_ct)
+            return secret_return_json(info, json.clone())?
+        } else if sub == "aes_gcm_decrypt" {
+            let aad = if extra.is_empty() {
+                std.bytes.Bytes.with_capacity(0u64)
+            } else {
+                match decode_b64(extra.clone()) {
+                    .Some(b) => b,
+                    .None => {
+                        zeroize_host_bytes(mut key)
+                        zeroize_host_bytes(mut data)
+                        info.set_error("invalid base64 aad")
+                        return -1i32
+                    }
+                }
+            }
+            let magic_ok = data.len() >= 34u64 && data.byte(0u64) == 0x56u8 && data.byte(1u64) == 0x45u8 && data.byte(2u64) == 0x01u8 && data.byte(3u64) == 0x01u8 && data.byte(4u64) == 0x00u8 && data.byte(5u64) == 0x00u8
+            if !magic_ok {
+                zeroize_host_bytes(mut key)
+                zeroize_host_bytes(mut data)
+                zeroize_host_bytes(mut aad)
+                info.set_error("invalid envelope")
+                return -1i32
+            }
+            let iv = copy_slice_bytes(data.view_of()[6..18])
+            let ct_tag = copy_slice_bytes(data.view_of()[18..data.len()])
+            let gkey = std.crypto.AesGcmKey.new(key.view_of()) catch {
+                e => {
+                    zeroize_host_bytes(mut key)
+                    zeroize_host_bytes(mut data)
+                    zeroize_host_bytes(mut aad)
+                    zeroize_host_bytes(mut iv)
+                    zeroize_host_bytes(mut ct_tag)
+                    info.set_error("invalid key length: ${std.text.show(e)}")
+                    return -1i32
+                }
+            }
+            defer gkey.wipe()
+            zeroize_host_bytes(mut key)
+            let out_plain = std.bytes.Bytes.with_capacity(ct_tag.len())
+            gkey.open(iv.view_of(), aad.view_of(), ct_tag.view_of(), mut out_plain) catch {
+                e => {
+                    zeroize_host_bytes(mut data)
+                    zeroize_host_bytes(mut aad)
+                    zeroize_host_bytes(mut iv)
+                    zeroize_host_bytes(mut ct_tag)
+                    zeroize_host_bytes(mut out_plain)
+                    info.set_error("aes-gcm decrypt failed: ${std.text.show(e)}")
+                    return -1i32
+                }
+            }
+            let out = encode_b64(out_plain.view_of())
+            zeroize_host_bytes(mut out_plain)
+            zeroize_host_bytes(mut data)
+            zeroize_host_bytes(mut aad)
+            zeroize_host_bytes(mut iv)
+            zeroize_host_bytes(mut ct_tag)
+            return secret_return_json(info, out.clone())?
+        } else {
+            zeroize_host_bytes(mut key)
+            zeroize_host_bytes(mut data)
+            info.set_error("unknown secret crypto sub-op")
+            return -1i32
+        }
+        -1i32
+    } catch {
+        e => {
+            info.set_error(std.text.show(e))
+            -1i32
+        }
+    }
+}
+
 /// Routes ext host ops 48..52 (raw read/write, sha256 of joined chunks,
 /// and zstd decompress/compress) out of the `@c_fn` dispatcher.
 /// Blood 0.0.19 refuses a `@c_fn` dispatcher that calls several
@@ -5159,6 +5975,33 @@ priv fn host_op_spawn_sync(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_p
         defer a5.close()
         let stdin_b = if a5.kind() == .Null || a5.kind() == .Undefined {
             std.bytes.Bytes.with_capacity(0u64)
+        } else if a5.kind() == .String {
+            // String stdin: a `{__vael_secret_id, __vael_secret_cap}`
+            // descriptor resolves host-side to the secret bytes (used by
+            // keyring stdin piping so plaintext never travels in argv or
+            // JS-visible bytes); any other string is taken as UTF-8 data.
+            let text = a5.as_str()?
+            if text.starts_with("{\"__vael_secret_id\"") {
+                let resolved: Option<str> = match load_secret_vault(perm_slot) {
+                    .Some(v) => resolve_env_descriptor(v, text.clone()),
+                    .None => .None,
+                }
+                match resolved {
+                    .Some(plain) => {
+                        let nb = std.bytes.Bytes.with_capacity(plain.len())
+                        nb.push_str(plain.clone())
+                        nb
+                    }
+                    .None => {
+                        info.set_error("VAEL_SECRET_CLEARED: secret has been cleared from memory")
+                        return -1i32
+                    }
+                }
+            } else {
+                let nb = std.bytes.Bytes.with_capacity(text.len())
+                nb.push_str(text.clone())
+                nb
+            }
         } else {
             let raw = a5.as_bytes()?
             let nb = std.bytes.Bytes.with_capacity(raw.view_of().len())

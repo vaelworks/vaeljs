@@ -3244,6 +3244,49 @@ function _cryptoError(code, message) {
   return err;
 }
 
+function _secCoreC() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return null; }
+}
+function _op59C(sub, info, dataBytes, extra) {
+  return String(globalThis.__vael_op(59, sub, info.id, info.cap, _toBase64(dataBytes || new Uint8Array(0), false), extra || ""));
+}
+function _fromB64Std(b64) {
+  const clean = String(b64).replace(/[^A-Za-z0-9+/=]/g, "");
+  const bytes = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const a = _B64.indexOf(clean.charAt(i));
+    const b = _B64.indexOf(clean.charAt(i + 1));
+    const cch = clean.charAt(i + 2);
+    const dch = clean.charAt(i + 3);
+    const c = cch === "=" ? 0 : _B64.indexOf(cch);
+    const d = dch === "=" ? 0 : _B64.indexOf(dch);
+    if (a < 0 || b < 0) continue;
+    bytes.push(((a << 2) | (b >> 4)) & 255);
+    if (cch !== "=" && c >= 0 && i + 2 < clean.length) bytes.push((((b & 15) << 4) | (c >> 2)) & 255);
+    if (dch !== "=" && d >= 0 && i + 3 < clean.length) bytes.push((((c & 3) << 6) | d) & 255);
+  }
+  return new Uint8Array(bytes);
+}
+function _vaultSecretInfoC(v) {
+  const core = _secCoreC();
+  if (!core || typeof core.isSecret !== "function" || !core.isSecret(v)) return null;
+  const info = core.info(v);
+  if (!info || !(Number(info.id) > 0)) return null;
+  if (typeof core.assertNotCleared === "function") core.assertNotCleared(v);
+  return info;
+}
+function _isAnySecretC(v) {
+  const core = _secCoreC();
+  return Boolean(core && typeof core.isSecret === "function" && core.isSecret(v));
+}
+function _secretPlainBytesC(v, label) {
+  const core = _secCoreC();
+  if (!core || !core.isSecret(v)) return null;
+  if (typeof core.assertNotCleared === "function") core.assertNotCleared(v);
+  const pb = core.plainBytes(core.info(v));
+  try { return _checkU8(pb, label || "key", null); } finally { pb.fill(0); }
+}
+
 function _isSharedBuffer(buf) {
   return typeof SharedArrayBuffer !== "undefined" && buf instanceof SharedArrayBuffer;
 }
@@ -3589,7 +3632,15 @@ class Hash {
     }
     st.digested = true;
     const msg = _concatU8(st.chunks);
-    const out = st.hmacKey !== null ? _hmacRaw(st.spec, st.hmacKey, msg) : st.spec.fn(msg);
+    let out;
+    if (st.hmacSecret) {
+      const core = _secCoreC();
+      if (core && typeof core.assertNotCleared === "function") core.assertNotCleared(st.hmacSecret.value);
+      const sub = st.spec.digestLen === 64 ? "hmac_sha512" : "hmac_sha256";
+      out = _fromB64Std(_op59C(sub, st.hmacSecret.info, msg, ""));
+    } else {
+      out = st.hmacKey !== null ? _hmacRaw(st.spec, st.hmacKey, msg) : st.spec.fn(msg);
+    }
     return _encodeDigest(out, encoding);
   }
   close() {
@@ -3612,18 +3663,53 @@ export function createHash(algorithm) {
   _allowHashCtor = true;
   let h;
   try { h = new Hash(); } finally { _allowHashCtor = false; }
-  _hashSlots.set(h, { spec, hmacKey: null, chunks: [], digested: false, closed: false });
+  _hashSlots.set(h, { spec, hmacKey: null, hmacSecret: null, chunks: [], digested: false, closed: false });
   return h;
 }
 
 export function createHmac(algorithm, key) {
   const spec = _getHashSpec(algorithm, true);
-  const keyBytes = _toInputBytes(key, "key", null);
+  const info = _vaultSecretInfoC(key);
+  let keyBytes = null;
+  let hmacSecret = null;
+  if (info && (spec.digestLen === 32 || spec.digestLen === 64)) {
+    hmacSecret = { __proto__: null, info, value: key };
+  } else if (info || _isAnySecretC(key)) {
+    keyBytes = _secretPlainBytesC(key, "key");
+  } else {
+    keyBytes = _toInputBytes(key, "key", null);
+  }
   _allowHashCtor = true;
   let h;
   try { h = new Hash(); } finally { _allowHashCtor = false; }
-  _hashSlots.set(h, { spec, hmacKey: keyBytes, chunks: [], digested: false, closed: false });
+  _hashSlots.set(h, { spec, hmacKey: keyBytes, hmacSecret, chunks: [], digested: false, closed: false });
   return h;
+}
+
+export function hmacSha256(key, data, encoding) {
+  const info = _vaultSecretInfoC(key);
+  if (info) {
+    const dataBytes = _toInputBytes(data, "data", null);
+    return _encodeDigest(_fromB64Std(_op59C("hmac_sha256", info, dataBytes, "")), encoding);
+  }
+  if (_isAnySecretC(key)) {
+    const kb = _secretPlainBytesC(key, "key");
+    return _encodeDigest(_hmacRaw(_getHashSpec("sha256", true), kb, _toInputBytes(data, "data", null)), encoding);
+  }
+  return createHmac("sha256", key).update(data).digest(encoding);
+}
+
+export function hmacSha512(key, data, encoding) {
+  const info = _vaultSecretInfoC(key);
+  if (info) {
+    const dataBytes = _toInputBytes(data, "data", null);
+    return _encodeDigest(_fromB64Std(_op59C("hmac_sha512", info, dataBytes, "")), encoding);
+  }
+  if (_isAnySecretC(key)) {
+    const kb = _secretPlainBytesC(key, "key");
+    return _encodeDigest(_hmacRaw(_getHashSpec("sha512", true), kb, _toInputBytes(data, "data", null)), encoding);
+  }
+  return createHmac("sha512", key).update(data).digest(encoding);
 }
 
 export async function hashAsync(algorithm, data, encoding) {
@@ -4008,7 +4094,10 @@ function _createCipher(isEncrypt, algorithm, key, iv, options) {
   if (alg !== "aes-256-cbc" && alg !== "aes-256-gcm") {
     throw _cryptoError("VAEL_CRYPTO_ALGORITHM", "Unsupported cipher algorithm: " + algorithm);
   }
-  const k = _checkU8(key, "key", null);
+  if (_vaultSecretInfoC(key)) {
+    throw new TypeError("SecretValue keys are supported by encrypt()/decrypt(), not streaming ciphers");
+  }
+  const k = _isAnySecretC(key) ? _secretPlainBytesC(key, "key") : _checkU8(key, "key", null);
   if (k.length !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "Key must be 32 bytes");
   const ivBytes = _checkU8(iv, "iv", null);
   const expectedIv = alg === "aes-256-cbc" ? 16 : 12;
@@ -4055,7 +4144,26 @@ const _ENV_MAGIC = [0x56, 0x45, 0x01, 0x01, 0x00, 0x00];
 
 export function encrypt(key, plaintext, aad) {
   if (arguments.length < 2) throw new TypeError("encrypt requires key and plaintext");
-  const k = _checkU8(key, "key", null);
+  const info = _vaultSecretInfoC(key);
+  if (info) {
+    const pt = _checkU8(plaintext, "plaintext", null);
+    const aadBytes = aad !== undefined ? _checkU8(aad, "aad", null) : null;
+    let res;
+    try {
+      res = JSON.parse(_op59C("aes_gcm_encrypt", info, pt, aadBytes ? _toBase64(aadBytes, false) : ""));
+    } catch (e) {
+      if (String(e && e.message || e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+      throw _cryptoError("VAEL_CRYPTO_KEY", "Envelope key must be 32 bytes");
+    }
+    const iv = _fromB64Std(res.ivB64);
+    const ctTag = _fromB64Std(res.ctB64);
+    const out = new Uint8Array(6 + 12 + ctTag.length);
+    for (let i = 0; i < 6; i += 1) out[i] = _ENV_MAGIC[i];
+    out.set(iv, 6);
+    out.set(ctTag, 18);
+    return out;
+  }
+  const k = _isAnySecretC(key) ? _secretPlainBytesC(key, "key") : _checkU8(key, "key", null);
   if (k.length !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "Envelope key must be 32 bytes");
   const pt = _checkU8(plaintext, "plaintext", null);
   const aadBytes = aad !== undefined ? _checkU8(aad, "aad", null) : null;
@@ -4071,7 +4179,22 @@ export function encrypt(key, plaintext, aad) {
 
 export function decrypt(key, envelope, aad) {
   if (arguments.length < 2) throw new TypeError("decrypt requires key and envelope");
-  const k = _checkU8(key, "key", null);
+  const info = _vaultSecretInfoC(key);
+  if (info) {
+    const env = _checkU8(envelope, "envelope", null);
+    const aadBytes = aad !== undefined ? _checkU8(aad, "aad", null) : null;
+    if (env.length < 34) throw _cryptoError("VAEL_CRYPTO_FORMAT", "Envelope is truncated");
+    for (let i = 0; i < 6; i += 1) {
+      if (env[i] !== _ENV_MAGIC[i]) throw _cryptoError("VAEL_CRYPTO_FORMAT", "Invalid envelope header");
+    }
+    try {
+      return _fromB64Std(_op59C("aes_gcm_decrypt", info, env, aadBytes ? _toBase64(aadBytes, false) : ""));
+    } catch (e) {
+      if (String(e && e.message || e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+      throw _cryptoError("VAEL_CRYPTO_AUTH", "Decryption failed");
+    }
+  }
+  const k = _isAnySecretC(key) ? _secretPlainBytesC(key, "key") : _checkU8(key, "key", null);
   if (k.length !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "Envelope key must be 32 bytes");
   const env = _checkU8(envelope, "envelope", null);
   const aadBytes = aad !== undefined ? _checkU8(aad, "aad", null) : null;
@@ -4936,7 +5059,13 @@ export function blake3DeriveKey(context, material, options) {
   if (typeof context !== "string") {
     throw new TypeError("blake3DeriveKey context must be a string");
   }
-  const mat = _toInputBytes(material, "material", "TypeError");
+  const info = _vaultSecretInfoC(material);
+  if (info) {
+    const outLen0 = _parseBlake3OutLen(options);
+    if (outLen0 !== 32) throw _cryptoError("VAEL_CRYPTO_KEY", "blake3DeriveKey with a SecretValue material supports only 32-byte output");
+    return _fromB64Std(_op59C("blake3_derive_key", info, new Uint8Array(0), context));
+  }
+  const mat = _isAnySecretC(material) ? _secretPlainBytesC(material, "material") : _toInputBytes(material, "material", "TypeError");
   const outLen = _parseBlake3OutLen(options);
   const ctxKey = _b3Hash(_utf8Encode(context), _B3_IV, 32, 32);
   const kw = new Uint32Array(8);

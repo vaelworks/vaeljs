@@ -1483,3 +1483,214 @@ test "lite_core runtime sqlite host ops enforce permissions (V86 P0)" {
         assert(ns == "{\"out\":0}")
     }
 }
+
+test "lite_core runtime secret sinks phase 2: http op58, crypto op59, db/keyring/template/telemetry (V87)" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+
+            import { fetch, Request } from "vael:http";
+            import { seal, secret, secretHeader, secretBasicAuth, isSecret, toSecretValue } from "vael:secrets";
+            import { hmacSha256, hmacSha512, createHmac, encrypt, decrypt, blake3DeriveKey, generateEnvelopeKey } from "vael:crypto";
+            import { render } from "vael:template";
+            import { MemoryProvider, createLogger, SecretRedactor } from "vael:log";
+            import { SecretValue as ConfigSecretValue } from "vael:config";
+            import { open as dbOpen } from "vael:db";
+            import * as linuxKr from "vael:linux/keyring";
+            import { spawn } from "node:child_process";
+            import { mkdtempSync } from "vael:fs";
+            import { readFileSync as nodeReadFileSync, existsSync as nodeExistsSync } from "node:fs";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function msgOf(e) { return String(e && e.message ? e.message : e); }
+            const TOKEN = "tok-live-v87-abcdef123456";
+            const tok = seal(TOKEN);
+
+            // --- Crypto op 59 ---
+            const rawKey = generateEnvelopeKey();
+            const sealedKey = seal(rawKey);
+            check(hmacSha256(sealedKey, "hello", "hex") === hmacSha256(rawKey, "hello", "hex"));
+            check(hmacSha512(sealedKey, "hello", "hex") === hmacSha512(rawKey, "hello", "hex"));
+            check(createHmac("sha256", sealedKey).update("hello").digest("hex") === hmacSha256(rawKey, "hello", "hex"));
+            check(createHmac("sha512", sealedKey).update("hello").digest("hex") === hmacSha512(rawKey, "hello", "hex"));
+            const pt = new TextEncoder().encode("hello-secret-world-87");
+            const env1 = encrypt(sealedKey, pt);
+            check(new TextDecoder().decode(decrypt(rawKey, env1)) === "hello-secret-world-87");
+            const env2 = encrypt(rawKey, pt);
+            check(new TextDecoder().decode(decrypt(sealedKey, env2)) === "hello-secret-world-87");
+            const b64enc = (s) => { let bin = ""; for (let i = 0; i < s.length; i++) bin += String.fromCharCode(s.charCodeAt(i)); return btoa(bin); };
+            check(blake3DeriveKey("ctx-87", sealedKey).length === 32);
+            check(Array.from(blake3DeriveKey("ctx-87", sealedKey)).join(",") === Array.from(blake3DeriveKey("ctx-87", rawKey)).join(","));
+            const clearedKey = seal(rawKey);
+            clearedKey.clear();
+            let cryptoClearedThrew = false;
+            try { hmacSha256(clearedKey, "x"); } catch (e) { cryptoClearedThrew = msgOf(e).indexOf("VAEL_SECRET_CLEARED") !== -1; }
+            check(cryptoClearedThrew);
+
+            // --- Template & telemetry redaction ---
+            check(render("{{.token}}", { token: tok }) === "********");
+            const tplExpr = render("{{.auth}}", { auth: secretHeader("Bearer ", tok) });
+            check(tplExpr.indexOf("********") !== -1 && tplExpr.indexOf(TOKEN) === -1);
+            const mp = new MemoryProvider();
+            const log = createLogger({ name: "v87test", provider: mp });
+            log.info("hello", { authRef: tok, authExpr: secretHeader("Bearer ", tok), plain: "x" });
+            const recs = mp.records;
+            check(recs.length >= 1);
+            const recJson = JSON.stringify(recs);
+            check(recJson.indexOf(TOKEN) === -1);
+            check(recs[0].fields.authRef === "********");
+            check(String(recs[0].fields.authExpr).indexOf("********") !== -1);
+            const red = new SecretRedactor();
+            check(red.redact("leak " + TOKEN + " end") === "leak ******** end");
+
+            // --- vael:config interop (mask stays "[REDACTED]") ---
+            const cfgSecret = new ConfigSecretValue("cfg-token-87-xyz");
+            check(String(cfgSecret) === "[REDACTED]");
+            check(isSecret(cfgSecret) === true);
+            check(typeof cfgSecret.toSecretValue === "function");
+            const converted = toSecretValue(cfgSecret);
+            check(isSecret(converted) === true);
+            let convertedPlain = "";
+            converted.withPlaintext((b) => { convertedPlain = new TextDecoder().decode(b); });
+            check(convertedPlain === "cfg-token-87-xyz");
+            check(String(cfgSecret.toSecretValue()) === "********");
+
+            // --- DB secret config fields ---
+            const db = await dbOpen({ driver: "sqlite", database: ":memory:", password: tok });
+            await db.execute("CREATE TABLE t87 (v TEXT)");
+            await db.execute("INSERT INTO t87 VALUES ('ok')");
+            const row = await db.queryOne("SELECT v FROM t87");
+            check(row && Object.values(row)[0] === "ok");
+            await db.close();
+            const clearedDbPw = seal("db-pass-cleared-87");
+            clearedDbPw.clear();
+            let dbClearedThrew = false;
+            try { await dbOpen({ driver: "sqlite", database: ":memory:", password: clearedDbPw }); } catch (e) { dbClearedThrew = msgOf(e).indexOf("VAEL_SECRET_CLEARED") !== -1; }
+            check(dbClearedThrew);
+
+            // --- Keyring stdin piping (no argv secret) ---
+            try {
+              if (linuxKr.isAvailable()) {
+                // Unsealed round-trip is exact.
+                linuxKr.saveSecretSync("session", "vaeljs-v87", "acct1", "plain-kernel-token-87");
+                check(linuxKr.getSecretStringSync("session", "vaeljs-v87", "acct1") === "plain-kernel-token-87");
+                linuxKr.removeSecretSync("session", "vaeljs-v87", "acct1");
+                // Sealed save goes through the stdin descriptor; retrieval
+                // via child stdout is vault-scrubbed, so the masked form
+                // proves the stored payload matched the sealed secret.
+                linuxKr.saveSecretSync("session", "vaeljs-v87", "acct1", tok);
+                check(linuxKr.getSecretStringSync("session", "vaeljs-v87", "acct1") === "********");
+                linuxKr.removeSecretSync("session", "vaeljs-v87", "acct1");
+              }
+            } catch (e) { check(false); }
+            try {
+              linuxKr.saveSecretSync("process", "vaeljs-v87", "acct2", tok);
+              check(linuxKr.getSecretStringSync("process", "vaeljs-v87", "acct2") === TOKEN);
+              linuxKr.removeSecretSync("process", "vaeljs-v87", "acct2");
+            } catch (e) { check(false); }
+
+            // --- HTTP secret requests (op 58) over loopback ---
+            // The echo server runs in a separate python3 process: op 58 is
+            // a synchronous host call, so an in-isolate server could never
+            // accept the connection while fetch is blocked in the host.
+            const dir87 = mkdtempSync();
+            const portFile = dir87 + "/port.txt";
+            const obsFile = dir87 + "/obs.json";
+            const NL = String.fromCharCode(10);
+            const pyLines = [
+              "import json, sys",
+              "from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer",
+              "port_file, obs_file = sys.argv[1], sys.argv[2]",
+              "class H(BaseHTTPRequestHandler):",
+              "    def do_GET(self):",
+              "        data = {'authorization': self.headers.get('Authorization'), 'xApiKey': self.headers.get('X-API-Key'), 'xBasic': self.headers.get('X-Basic')}",
+              "        with open(obs_file, 'w') as f: f.write(json.dumps(data))",
+              "        body = b'ok'",
+              "        self.send_response(200)",
+              "        self.send_header('content-type', 'application/json')",
+              "        self.send_header('content-length', str(len(body)))",
+              "        self.end_headers()",
+              "        self.wfile.write(body)",
+              "    def log_message(self, *a): pass",
+              "srv = ThreadingHTTPServer(('127.0.0.1', 0), H)",
+              "with open(port_file, 'w') as f: f.write(str(srv.server_address[1]))",
+              "srv.serve_forever()",
+            ];
+            const pyChild = spawn("python3", ["-c", pyLines.join(NL), portFile, obsFile], { stdio: "ignore" });
+            function seenObs() {
+              try { return JSON.parse(nodeReadFileSync(obsFile, "utf8")); } catch (e) { return {}; }
+            }
+            try {
+              const deadline = Date.now() + 15000;
+              while (!nodeExistsSync(portFile) && Date.now() < deadline) {
+                await new Promise((r) => setTimeout(r, 20));
+              }
+              check(nodeExistsSync(portFile));
+              const port87 = nodeReadFileSync(portFile, "utf8").trim();
+              const base = "http://127.0.0.1:" + port87 + "/check";
+              const TO = 10000;
+
+              let resp = await fetch(base, { timeoutMs: TO, headers: { Authorization: secretHeader("Bearer ", tok) } });
+              check(resp.status === 200);
+              check(seenObs().authorization === "Bearer " + TOKEN);
+              check((await resp.text()).indexOf(TOKEN) === -1);
+
+              resp = await fetch(base, { timeoutMs: TO, headers: { Authorization: secret(["Bearer ", ""], tok) } });
+              check(resp.status === 200 && seenObs().authorization === "Bearer " + TOKEN);
+
+              resp = await fetch(base, { timeoutMs: TO, headers: { Authorization: ["Bearer ", tok] } });
+              check(resp.status === 200 && seenObs().authorization === "Bearer " + TOKEN);
+
+              resp = await fetch(base, { timeoutMs: TO, headers: { "X-API-Key": tok } });
+              check(resp.status === 200 && seenObs().xApiKey === TOKEN);
+
+              resp = await fetch(base, { timeoutMs: TO, headers: { "X-Basic": secretBasicAuth("svc", tok) } });
+              check(resp.status === 200 && seenObs().xBasic === "Basic " + b64enc("svc:" + TOKEN));
+
+              // Request headers stay redacted; fetch(Request) still works.
+              const reqObj = new Request(base, { headers: { Authorization: secretHeader("Bearer ", tok) } });
+              check(reqObj.headers.get("authorization") === "Bearer ********");
+              resp = await fetch(reqObj);
+              check(resp.status === 200 && seenObs().authorization === "Bearer " + TOKEN);
+
+              // vael:fetch secret path (sync host op on both variants).
+              const vaelFetch = await import("vael:fetch");
+              const vfResp = await vaelFetch.fetch(base, { timeoutMs: TO, allowPrivateIps: true, headers: { Authorization: secretHeader("Bearer ", tok) } });
+              check(vfResp.status === 200 && seenObs().authorization === "Bearer " + TOKEN);
+
+              // Wildcard allowedHosts permits loopback.
+              const wildTok = seal(TOKEN, { allowedHosts: ["*.0.0.1"] });
+              resp = await fetch(base, { timeoutMs: TO, headers: { Authorization: secretHeader("Bearer ", wildTok) } });
+              check(resp.status === 200 && seenObs().authorization === "Bearer " + TOKEN);
+
+              // Host pinning denies other hosts before any network call.
+              const pinnedTok = seal(TOKEN, { allowedHosts: ["api.example.com"] });
+              let hostDenied = false;
+              try { await fetch(base, { timeoutMs: TO, headers: { Authorization: secretHeader("Bearer ", pinnedTok) } }); } catch (e) { hostDenied = msgOf(e).indexOf("VAEL_SECRET_HOST_DENIED") !== -1; }
+              check(hostDenied);
+
+              // Plaintext http to a non-loopback host is refused.
+              let insecureDenied = false;
+              try { await fetch("http://example.com/", { timeoutMs: TO, headers: { Authorization: tok } }); } catch (e) { insecureDenied = msgOf(e).indexOf("VAEL_SECRET_INSECURE_HTTP") !== -1; }
+              check(insecureDenied);
+
+              // Cleared secrets fail closed.
+              const clearedTok = seal("cleared-tok-87-xyz");
+              clearedTok.clear();
+              let clearedDenied = false;
+              try { await fetch(base, { timeoutMs: TO, headers: { Authorization: secretHeader("Bearer ", clearedTok) } }); } catch (e) { clearedDenied = msgOf(e).indexOf("VAEL_SECRET_CLEARED") !== -1; }
+              check(clearedDenied);
+            } finally {
+              try { pyChild.kill("SIGKILL"); } catch (e) {}
+            }
+
+            export const out = failures;
+            """,
+            "secret_sinks_v87.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}

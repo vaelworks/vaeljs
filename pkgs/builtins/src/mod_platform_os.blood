@@ -1244,6 +1244,51 @@ function _runCmd(args) {
   return JSON.parse(globalThis.__vael_op(17, line));
 }
 
+function _krSecretCore() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return null; }
+}
+function _krSecretStdin(secret) {
+  const core = _krSecretCore();
+  if (core && typeof core.isSecret === "function" && core.isSecret(secret)) {
+    if (typeof core.assertNotCleared === "function") core.assertNotCleared(secret);
+    const desc = typeof core.descriptor === "function" ? core.descriptor(secret) : null;
+    if (desc) return { __proto__: null, descriptor: desc };
+    return { __proto__: null, bytes: core.plainBytes(core.info(secret)) };
+  }
+  if (core && typeof core.isExpr === "function" && core.isExpr(secret)) {
+    return { __proto__: null, bytes: new TextEncoder().encode(core.plainTextOf(secret)) };
+  }
+  if (secret instanceof Uint8Array) return { __proto__: null, bytes: new Uint8Array(secret) };
+  if (typeof secret === "string") return { __proto__: null, bytes: new TextEncoder().encode(secret) };
+  return { __proto__: null, bytes: new TextEncoder().encode(String(secret)) };
+}
+function _krParsePacket(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
+  const hlen = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  if (hlen < 0 || 4 + hlen > bytes.length) return null;
+  let header;
+  try { header = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + hlen))); } catch { return null; }
+  const outLen = header.outLen || 0;
+  const errLen = header.errLen || 0;
+  return {
+    __proto__: null,
+    code: header.exitCode,
+    spawnErr: header.spawnErr === 1 || header.spawnErr === true,
+    stdout: new TextDecoder().decode(bytes.slice(4 + hlen, 4 + hlen + outLen)),
+    stderr: new TextDecoder().decode(bytes.slice(4 + hlen + outLen, 4 + hlen + outLen + errLen)),
+  };
+}
+function _krRunStdin(program, args, stdin) {
+  if (typeof globalThis.__vael_op !== "function") return null;
+  const stdinArg = stdin.descriptor !== undefined ? stdin.descriptor : stdin.bytes;
+  try {
+    const res = globalThis.__vael_op(54, program, [program].concat(args), null, "", stdinArg, 7, 0, 0);
+    return _krParsePacket(res);
+  } finally {
+    if (stdin.bytes instanceof Uint8Array) stdin.bytes.fill(0);
+  }
+}
+
 function _hasSecretTool() {
   if (!_LINUX) return false;
   try {
@@ -1328,19 +1373,20 @@ export function saveSecretSync(service, account, secret, options) {
     throw new TypeError("service and account must be strings");
   }
   const label = typeof opts.label === "string" ? opts.label : (service + ":" + account);
-  const text = secret instanceof Uint8Array ? new TextDecoder().decode(secret) : String(secret);
+  const stdin = _krSecretStdin(secret);
   const py = _runCmd(["which", "python3"]);
   if (py.code !== 0) {
     throw _makeErr("VAEL_LINUX_UNAVAILABLE", "python3 unavailable for secret-tool stdin pipe");
   }
   const script =
     "import subprocess, sys\\n" +
-    "p = subprocess.run(['secret-tool', 'store', '--label=' + sys.argv[1], 'service', sys.argv[2], 'account', sys.argv[3]], input=sys.argv[4].encode('utf-8'), capture_output=True)\\n" +
+    "data = sys.stdin.buffer.read()\\n" +
+    "p = subprocess.run(['secret-tool', 'store', '--label=' + sys.argv[1], 'service', sys.argv[2], 'account', sys.argv[3]], input=data, capture_output=True)\\n" +
     "sys.stderr.write(p.stderr.decode('utf-8', 'replace'))\\n" +
     "sys.exit(p.returncode)\\n";
-  const r = _runCmd([String(py.stdout).trim(), "-c", script, label, service, account, text]);
-  if (r.code !== 0) {
-    throw _makeErr("VAEL_LINUX_COMMAND_FAILED", String(r.stderr || "").trim() || "secret-tool store failed");
+  const r = _krRunStdin(String(py.stdout).trim() || "python3", ["-c", script, label, service, account], stdin);
+  if (!r || r.spawnErr || r.code !== 0) {
+    throw _makeErr("VAEL_LINUX_COMMAND_FAILED", String((r && r.stderr) || "").trim() || "secret-tool store failed");
   }
 }
 
@@ -1417,6 +1463,51 @@ function _runCmd(args) {
   return JSON.parse(globalThis.__vael_op(17, line));
 }
 
+function _krSecretCore() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return null; }
+}
+function _krSecretStdin(secret) {
+  const core = _krSecretCore();
+  if (core && typeof core.isSecret === "function" && core.isSecret(secret)) {
+    if (typeof core.assertNotCleared === "function") core.assertNotCleared(secret);
+    const desc = typeof core.descriptor === "function" ? core.descriptor(secret) : null;
+    if (desc) return { __proto__: null, descriptor: desc };
+    return { __proto__: null, bytes: core.plainBytes(core.info(secret)) };
+  }
+  if (core && typeof core.isExpr === "function" && core.isExpr(secret)) {
+    return { __proto__: null, bytes: new TextEncoder().encode(core.plainTextOf(secret)) };
+  }
+  if (secret instanceof Uint8Array) return { __proto__: null, bytes: new Uint8Array(secret) };
+  if (typeof secret === "string") return { __proto__: null, bytes: new TextEncoder().encode(secret) };
+  return { __proto__: null, bytes: new TextEncoder().encode(String(secret)) };
+}
+function _krParsePacket(bytes) {
+  if (!(bytes instanceof Uint8Array) || bytes.length < 4) return null;
+  const hlen = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  if (hlen < 0 || 4 + hlen > bytes.length) return null;
+  let header;
+  try { header = JSON.parse(new TextDecoder().decode(bytes.subarray(4, 4 + hlen))); } catch { return null; }
+  const outLen = header.outLen || 0;
+  const errLen = header.errLen || 0;
+  return {
+    __proto__: null,
+    code: header.exitCode,
+    spawnErr: header.spawnErr === 1 || header.spawnErr === true,
+    stdout: new TextDecoder().decode(bytes.slice(4 + hlen, 4 + hlen + outLen)),
+    stderr: new TextDecoder().decode(bytes.slice(4 + hlen + outLen, 4 + hlen + outLen + errLen)),
+  };
+}
+function _krRunStdin(program, args, stdin) {
+  if (typeof globalThis.__vael_op !== "function") return null;
+  const stdinArg = stdin.descriptor !== undefined ? stdin.descriptor : stdin.bytes;
+  try {
+    const res = globalThis.__vael_op(54, program, [program].concat(args), null, "", stdinArg, 7, 0, 0);
+    return _krParsePacket(res);
+  } finally {
+    if (stdin.bytes instanceof Uint8Array) stdin.bytes.fill(0);
+  }
+}
+
 function _hasKeyctl() {
   if (!_LINUX) return false;
   try {
@@ -1490,6 +1581,14 @@ function _shieldBytes(bytes) {
 }
 
 function _secretBytes(secret) {
+  const core = _krSecretCore();
+  if (core && typeof core.isSecret === "function" && core.isSecret(secret)) {
+    if (typeof core.assertNotCleared === "function") core.assertNotCleared(secret);
+    return new Uint8Array(core.plainBytes(core.info(secret)));
+  }
+  if (core && typeof core.isExpr === "function" && core.isExpr(secret)) {
+    return new TextEncoder().encode(core.plainTextOf(secret));
+  }
   if (secret instanceof Uint8Array) return new Uint8Array(secret);
   if (typeof secret === "string") return new TextEncoder().encode(secret);
   return new TextEncoder().encode(String(secret));
@@ -1507,18 +1606,19 @@ function _validateSecretBytes(bytes) {
 export function saveSecretSync(keyring, service, account, secret) {
   const kr = _keyringId(keyring);
   const desc = _keyDesc(service, account);
-  const bytes = _secretBytes(secret);
-  _validateSecretBytes(bytes);
   _requireAvailable();
   if (_isLocalScope(kr)) {
+    const bytes = _secretBytes(secret);
+    _validateSecretBytes(bytes);
     _localKeyCounter += 1;
     _localKeyStore.set(kr + "\\0" + desc, { id: _localKeyCounter, bytes: new Uint8Array(bytes) });
     return;
   }
-  const payload = new TextDecoder().decode(bytes);
-  const r = _runCmd(["keyctl", "add", "user", desc, payload, kr]);
-  if (r.code !== 0) {
-    throw _mapKeyctlError(r.stderr);
+  const stdin = _krSecretStdin(secret);
+  if (stdin.bytes instanceof Uint8Array) _validateSecretBytes(stdin.bytes);
+  const r = _krRunStdin("keyctl", ["padd", "user", desc, kr], stdin);
+  if (!r || r.spawnErr || r.code !== 0) {
+    throw _mapKeyctlError(r ? r.stderr : "keyctl failed to start");
   }
 }
 
