@@ -179,6 +179,173 @@ function _formatValue(val) {
   return s;
 }
 
+const _nodeMeta = new WeakMap();
+function _metaOf(node) {
+  let m = _nodeMeta.get(node);
+  if (!m) { m = { handle: null, envelope: null, envelopeOnly: false, forceEncrypted: false }; _nodeMeta.set(node, m); }
+  return m;
+}
+function _secretCoreOf() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return undefined; }
+}
+function _op57d(sub, a, b, c, d, e) { return globalThis.__vael_op(57, sub, a, b, c, d, e); }
+const _B64CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+const _B64REV = new Int16Array(128).fill(-1);
+for (let _bi = 0; _bi < _B64CHARS.length; _bi += 1) _B64REV[_B64CHARS.charCodeAt(_bi)] = _bi;
+function _bytesToB64(bytes) {
+  let out = "";
+  for (let i = 0; i < bytes.length; i += 3) {
+    const a = bytes[i];
+    const hasB = i + 1 < bytes.length;
+    const hasC = i + 2 < bytes.length;
+    const b = hasB ? bytes[i + 1] : 0;
+    const c = hasC ? bytes[i + 2] : 0;
+    out += _B64CHARS.charAt(a >> 2);
+    out += _B64CHARS.charAt(((a & 3) << 4) | (b >> 4));
+    out += hasB ? _B64CHARS.charAt(((b & 15) << 2) | (c >> 6)) : "=";
+    out += hasC ? _B64CHARS.charAt(c & 63) : "=";
+  }
+  return out;
+}
+function _b64ToBytes(text) {
+  let clean = "";
+  const _rawText = String(text);
+  for (let _ci = 0; _ci < _rawText.length; _ci += 1) {
+    const _cc = _rawText.charCodeAt(_ci);
+    if (_cc !== 32 && _cc !== 9 && _cc !== 13 && _cc !== 10) clean += _rawText.charAt(_ci);
+  }
+  if (clean.length === 0 || clean.length % 4 === 1) return null;
+  const bytes = [];
+  for (let i = 0; i < clean.length; i += 4) {
+    const c0 = clean.charCodeAt(i);
+    const c1 = clean.charCodeAt(i + 1);
+    const c2 = clean.charCodeAt(i + 2);
+    const c3 = clean.charCodeAt(i + 3);
+    if (c0 >= 128 || c1 >= 128) return null;
+    const a = _B64REV[c0];
+    const b = _B64REV[c1];
+    if (a < 0 || b < 0) return null;
+    bytes.push((a << 2) | (b >> 4));
+    if (c2 === 61) {
+      if (c3 !== 61 || i + 4 !== clean.length) return null;
+    } else {
+      if (c2 >= 128) return null;
+      const c = _B64REV[c2];
+      if (c < 0) return null;
+      bytes.push(((b & 15) << 4) | (c >> 2));
+      if (c3 === 61) {
+        if (i + 4 !== clean.length) return null;
+      } else {
+        if (c3 >= 128) return null;
+        const d = _B64REV[c3];
+        if (d < 0) return null;
+        bytes.push(((c & 3) << 6) | d);
+      }
+    }
+  }
+  return Uint8Array.from(bytes);
+}
+function _isValidVshpBytes(bytes) {
+  if (!bytes || bytes.length < 60) return false;
+  if (bytes[0] !== 0x56 || bytes[1] !== 0x53 || bytes[2] !== 0x48 || bytes[3] !== 0x50) return false;
+  if (bytes[4] !== 1) return false;
+  if (bytes[5] !== 1 && bytes[5] !== 2) return false;
+  if (bytes[6] !== 1 && bytes[6] !== 2) return false;
+  return bytes[7] === 1 || bytes[7] === 2;
+}
+function _stripEncPrefix(text) {
+  const t = String(text).trim();
+  if (t.startsWith("vsh:enc:v1:")) return t.slice(11);
+  if (t.startsWith("vshp1:")) return t.slice(6);
+  return t;
+}
+function _normalizeEncryptedSecret(value) {
+  const text = String(value).trim();
+  if (typeof globalThis.__vael_op === "function") {
+    try {
+      const raw = String(_op57d("vshp_validate", text));
+      return raw === "" ? null : raw;
+    } catch { return null; }
+  }
+  const bytes = _b64ToBytes(_stripEncPrefix(text));
+  if (!bytes || !_isValidVshpBytes(bytes)) return null;
+  return "vsh:enc:v1:" + _bytesToB64(bytes);
+}
+function _directiveOfComment(text) {
+  let body = String(text).trim().toLowerCase().replace(/\\s+/g, " ");
+  if (body.startsWith("#")) body = body.slice(1).trim();
+  function _word(w) { return body === w || body.startsWith(w + " ") || body.startsWith(w + String.fromCharCode(9)); }
+  if (_word("vsh:encrypted secret") || _word("vsh:encrypted-secret")) return "encrypted";
+  if (_word("vsh:secret")) return "secret";
+  return null;
+}
+function _keyToB64(keyOpt) {
+  if (keyOpt === undefined || keyOpt === null || keyOpt === "") return "";
+  if (typeof keyOpt === "string") return _bytesToB64(new TextEncoder().encode(keyOpt));
+  if (keyOpt instanceof Uint8Array) return _bytesToB64(keyOpt);
+  if (keyOpt instanceof ArrayBuffer) return _bytesToB64(new Uint8Array(keyOpt));
+  return _bytesToB64(new TextEncoder().encode(String(keyOpt)));
+}
+function _resolveKeyOpt(explicit) {
+  if (explicit !== undefined && explicit !== null && explicit !== "") return explicit;
+  try {
+    const envKey = _env.get("VAEL_SECRET_KEY");
+    if (typeof envKey === "string" && envKey !== "") return envKey;
+  } catch {}
+  return undefined;
+}
+function _envelopeError(key) {
+  return _dotenvError("VAEL_DOTENV_INVALID_ENCRYPTED_SECRET", "dotenv: invalid encrypted secret for '" + key + "' (expected base64 VSHP envelope)");
+}
+function _envelopeForHandle(handle) {
+  const core = _secretCoreOf();
+  if (!core || !core.isSecret(handle)) return null;
+  const env = core.envelopeOf(handle);
+  if (env) return env;
+  const info = core.info(handle);
+  const bytes = core.plainBytes(info);
+  try {
+    const b64 = core.vshpProtectB64(core.toB64(bytes), 1, "", 1, 0, 0);
+    return "vsh:enc:v1:" + b64;
+  } finally { bytes.fill(0); }
+}
+function _handleForNode(node, opts) {
+  const core = _secretCoreOf();
+  if (!core) return node.value;
+  const meta = _metaOf(node);
+  const keyOpt = opts ? opts.keyOpt : undefined;
+  if (meta.handle && !(keyOpt !== undefined && meta.envelopeOnly)) return meta.handle;
+  if (node.secretDirective === "encrypted") {
+    const normalized = meta.envelope || _normalizeEncryptedSecret(node.value);
+    if (!normalized) throw _envelopeError(node.key);
+    meta.envelope = normalized;
+    if (keyOpt !== undefined) {
+      const res = JSON.parse(String(_op57d("vshp_unprotect_seal", _stripEncPrefix(normalized), _keyToB64(keyOpt), node.key, (opts && opts.envKey) || "", "[]")));
+      meta.handle = core.makeSecret(res.id, res.cap, node.key, node.key, [], normalized);
+      meta.envelopeOnly = false;
+      return meta.handle;
+    }
+    meta.handle = core.makeSecret(0, "", node.key, node.key, [], normalized);
+    meta.envelopeOnly = true;
+    return meta.handle;
+  }
+  const bytes = new TextEncoder().encode(String(node.value === undefined || node.value === null ? "" : node.value));
+  const res = core.sealBytes(bytes, node.key, node.key, []);
+  bytes.fill(0);
+  meta.handle = core.makeSecret(res.id, res.cap, node.key, node.key, []);
+  meta.envelopeOnly = false;
+  return meta.handle;
+}
+function _renderSecretLines(node, forceExport) {
+  const meta = _nodeMeta.get(node);
+  let envelope = meta && meta.envelope ? meta.envelope : null;
+  if (!envelope && node.secretDirective === "encrypted") envelope = _normalizeEncryptedSecret(node.value);
+  if (!envelope && meta && meta.handle) envelope = _envelopeForHandle(meta.handle);
+  if (!envelope) return [node.raw];
+  const prefix = (forceExport || node.exported) ? "export " : "";
+  return ["# vsh:encrypted secret", prefix + node.key + '="' + _stripEncPrefix(envelope) + '"'];
+}
+
 function _renderVarLine(node, forceExport) {
   const prefix = (forceExport || node.exported) ? "export " : "";
   const valPart = node.rawValue !== undefined ? node.rawValue : _formatValue(node.value);
@@ -362,6 +529,33 @@ function _parseNodes(source) {
     line += 1;
   }
 
+  // VaelShell secret directives: a directive comment applies to the next
+  // assignment; ordinary comments keep it pending, a blank line clears
+  // it, and applying it consumes it. Encrypted directives validate the
+  // VSHP envelope here so parse/load fail with the exact dotenv message.
+  let _pendingDirective = null;
+  for (let _di = 0; _di < nodes.length; _di += 1) {
+    const _dn = nodes[_di];
+    if (_dn.kind === "comment") {
+      const _directive = _directiveOfComment(_dn.text);
+      if (_directive) _pendingDirective = _directive;
+    } else if (_dn.kind === "blank") {
+      _pendingDirective = null;
+    } else if (_dn.kind === "invalid") {
+      _pendingDirective = null;
+    } else if (_dn.kind === "variable") {
+      if (_pendingDirective) {
+        _dn.secretDirective = _pendingDirective;
+        if (_pendingDirective === "encrypted") {
+          const _norm = _normalizeEncryptedSecret(_dn.value);
+          if (!_norm) throw _envelopeError(_dn.key);
+          _metaOf(_dn).envelope = _norm;
+        }
+      }
+      _pendingDirective = null;
+    }
+  }
+
   return { nodes, trailingNewline: src.endsWith("\\n") };
 }
 
@@ -369,7 +563,8 @@ let _liveDotenvDocs = 0;
 const _MAX_LIVE_DOTENV_DOCS = 4096;
 
 export class DotenvDocument {
-  constructor(source = "") {
+  constructor(source = "", options) {
+    this._secretKeyOpt = options && typeof options === "object" && options.key !== undefined ? options.key : (options && typeof options === "object" ? options.secretKey : undefined);
     if (_liveDotenvDocs >= _MAX_LIVE_DOTENV_DOCS) {
       throw new RangeError("DotenvDocument handle limit exceeded");
     }
@@ -459,23 +654,55 @@ export class DotenvDocument {
   get(key) {
     this._assertOpen();
     const k = String(key);
-    let found = undefined;
+    let foundNode = null;
     for (let i = 0; i < this._nodes.length; i += 1) {
       if (this._nodes[i].kind === "variable" && this._nodes[i].key === k) {
-        found = this._nodes[i].value;
+        foundNode = this._nodes[i];
       }
     }
-    return found;
+    if (!foundNode) return undefined;
+    const meta = _nodeMeta.get(foundNode);
+    if (meta && meta.handle) return _handleForNode(foundNode, { keyOpt: this._secretKeyOpt });
+    if (foundNode.secretDirective) return _handleForNode(foundNode, { keyOpt: this._secretKeyOpt });
+    return foundNode.value;
   }
 
   set(key, value) {
     this._assertOpen();
     const k = _validateDotenvKey(key);
+    const _core = _secretCoreOf();
+    if (_core && _core.isSecret(value)) {
+      for (let i = this._nodes.length - 1; i >= 0; i -= 1) {
+        const n = this._nodes[i];
+        if (n.kind === "variable" && n.key === k) {
+          const m = _metaOf(n);
+          m.handle = value;
+          m.envelopeOnly = false;
+          m.forceEncrypted = true;
+          if (_core.envelopeOf(value)) { m.envelope = _core.envelopeOf(value); n.secretDirective = "encrypted"; }
+          else n.secretDirective = "secret";
+          n.raw = _renderVarLine(n, false);
+          return this;
+        }
+      }
+      this.addVariable(k, "");
+      const n2 = this._nodes[this._nodes.length - 1];
+      const m2 = _metaOf(n2);
+      m2.handle = value;
+      m2.forceEncrypted = true;
+      if (_core.envelopeOf(value)) { m2.envelope = _core.envelopeOf(value); n2.secretDirective = "encrypted"; }
+      else n2.secretDirective = "secret";
+      n2.raw = _renderVarLine(n2, false);
+      return this;
+    }
     const v = _fixSurrogates(String(value));
     for (let i = this._nodes.length - 1; i >= 0; i -= 1) {
       const n = this._nodes[i];
       if (n.kind === "variable" && n.key === k) {
         n.value = v;
+        const m = _nodeMeta.get(n);
+        if (m) { m.handle = null; m.envelope = null; m.forceEncrypted = false; }
+        n.secretDirective = null;
         n.rawValue = _formatValue(v);
         n.raw = _renderVarLine(n, false);
         return this;
@@ -521,6 +748,29 @@ export class DotenvDocument {
   addVariable(key, value) {
     this._assertOpen();
     const k = _validateDotenvKey(key);
+    const _coreV = _secretCoreOf();
+    if (_coreV && _coreV.isSecret(value)) {
+      const _node = {
+        kind: "variable",
+        key: k,
+        value: "",
+        exported: false,
+        quote: null,
+        inlineComment: null,
+        rawValue: "",
+        raw: "",
+        span: { line: this._nodes.length + 1, column: 1, endLine: this._nodes.length + 1, endColumn: 1 },
+      };
+      const _m = _metaOf(_node);
+      _m.handle = value;
+      _m.forceEncrypted = true;
+      if (_coreV.envelopeOf(value)) { _m.envelope = _coreV.envelopeOf(value); _node.secretDirective = "encrypted"; }
+      else _node.secretDirective = "secret";
+      _node.raw = _renderVarLine(_node, false);
+      _node.span.endColumn = _node.raw.length + 1;
+      this._nodes.push(_node);
+      return this;
+    }
     const v = _fixSurrogates(String(value));
     const node = {
       kind: "variable",
@@ -542,6 +792,29 @@ export class DotenvDocument {
   addExportedVariable(key, value) {
     this._assertOpen();
     const k = _validateDotenvKey(key);
+    const _coreE = _secretCoreOf();
+    if (_coreE && _coreE.isSecret(value)) {
+      const _node = {
+        kind: "variable",
+        key: k,
+        value: "",
+        exported: true,
+        quote: null,
+        inlineComment: null,
+        rawValue: "",
+        raw: "",
+        span: { line: this._nodes.length + 1, column: 1, endLine: this._nodes.length + 1, endColumn: 1 },
+      };
+      const _m = _metaOf(_node);
+      _m.handle = value;
+      _m.forceEncrypted = true;
+      if (_coreE.envelopeOf(value)) { _m.envelope = _coreE.envelopeOf(value); _node.secretDirective = "encrypted"; }
+      else _node.secretDirective = "secret";
+      _node.raw = _renderVarLine(_node, false);
+      _node.span.endColumn = _node.raw.length + 1;
+      this._nodes.push(_node);
+      return this;
+    }
     const v = _fixSurrogates(String(value));
     const node = {
       kind: "variable",
@@ -579,9 +852,10 @@ export class DotenvDocument {
     const entries = other instanceof DotenvDocument
       ? Object.entries(other.toObject())
       : Object.entries(other || {});
+    const _coreM = _secretCoreOf();
     for (let i = 0; i < entries.length; i += 1) {
       const [k, v] = entries[i];
-      if (v !== undefined) this.set(k, String(v));
+      if (v !== undefined) this.set(k, _coreM && _coreM.isSecret(v) ? v : String(v));
     }
     return this;
   }
@@ -591,7 +865,11 @@ export class DotenvDocument {
     const out = {};
     for (let i = 0; i < this._nodes.length; i += 1) {
       const n = this._nodes[i];
-      if (n.kind === "variable") out[n.key] = n.value;
+      if (n.kind === "variable") {
+        const meta = _nodeMeta.get(n);
+        if ((meta && meta.handle) || n.secretDirective) out[n.key] = _handleForNode(n, { keyOpt: this._secretKeyOpt });
+        else out[n.key] = n.value;
+      }
     }
     return out;
   }
@@ -602,9 +880,30 @@ export class DotenvDocument {
     for (let i = 0; i < this._nodes.length; i += 1) {
       const n = this._nodes[i];
       if (n.kind === "variable") {
-        lines.push(forceExport ? _renderVarLine(n, true) : n.raw);
+        const meta = _nodeMeta.get(n);
+        if (n.secretDirective === "encrypted" || (meta && meta.forceEncrypted && meta.handle)) {
+          const secretLines = _renderSecretLines(n, forceExport);
+          for (let si = 0; si < secretLines.length; si += 1) lines.push(secretLines[si]);
+        } else if (forceExport) {
+          lines.push(_renderVarLine(n, true));
+        } else {
+          lines.push(n.raw);
+        }
       } else if (n.kind === "comment") {
-        lines.push(n.raw);
+        let _skipDirective = false;
+        if (_directiveOfComment(n.text) === "encrypted") {
+          for (let j = i + 1; j < this._nodes.length; j += 1) {
+            const m = this._nodes[j];
+            if (m.kind === "comment") continue;
+            if (m.kind === "blank") break;
+            if (m.kind === "variable") {
+              const mm = _nodeMeta.get(m);
+              if (m.secretDirective === "encrypted" || (mm && mm.forceEncrypted && mm.handle)) _skipDirective = true;
+            }
+            break;
+          }
+        }
+        if (!_skipDirective) lines.push(n.raw);
       } else if (n.kind === "blank") {
         lines.push(n.raw);
       } else if (n.kind === "invalid") {
@@ -634,12 +933,12 @@ if (typeof Symbol.dispose === "symbol") {
   DotenvDocument.prototype[Symbol.dispose] = function () { this.close(); };
 }
 
-export function parseDocument(source) {
-  return new DotenvDocument(source);
+export function parseDocument(source, options) {
+  return new DotenvDocument(source, options);
 }
 
-export function parse(source) {
-  const doc = parseDocument(source);
+export function parse(source, options) {
+  const doc = parseDocument(source, options);
   try {
     return doc.toObject();
   } finally {
@@ -670,6 +969,14 @@ export function stringify(input) {
     _validateDotenvKey(k);
     const v = input[k];
     if (v === undefined) continue;
+    const _coreS = _secretCoreOf();
+    if (_coreS && _coreS.isSecret(v)) {
+      _coreS.assertNotCleared(v);
+      const _envS = _envelopeForHandle(v);
+      lines.push("# vsh:encrypted secret");
+      lines.push(k + '="' + _stripEncPrefix(_envS) + '"');
+      continue;
+    }
     lines.push(k + "=" + _formatValue(v));
   }
   return lines.join("\\n");
@@ -824,21 +1131,25 @@ export function load(source, options = {}) {
     const parsed = _parseNodes(source);
     for (let i = 0; i < parsed.nodes.length; i += 1) {
       const n = parsed.nodes[i];
-      if (n.kind === "variable") entries.push({ key: n.key, value: n.value, quote: n.quote });
+      if (n.kind === "variable") entries.push({ key: n.key, value: n.value, quote: n.quote, node: n, secretDirective: n.secretDirective || null });
       else if (n.kind === "invalid") invalids.push(n);
     }
   } else if (source instanceof DotenvDocument) {
     const nodes = source.nodes();
     for (let i = 0; i < nodes.length; i += 1) {
       const n = nodes[i];
-      if (n.kind === "variable") entries.push({ key: n.key, value: n.value, quote: n.quote });
+      if (n.kind === "variable") entries.push({ key: n.key, value: n.value, quote: n.quote, node: n, secretDirective: n.secretDirective || null });
       else if (n.kind === "invalid") invalids.push(n);
     }
   } else if (source !== null && typeof source === "object") {
     const keys = Object.keys(source);
     for (let i = 0; i < keys.length; i += 1) {
       const k = keys[i];
-      if (source[k] !== undefined) entries.push({ key: k, value: String(source[k]), quote: null });
+      if (source[k] !== undefined) {
+        const _coreO = _secretCoreOf();
+        if (_coreO && _coreO.isSecret(source[k])) entries.push({ key: k, value: "", quote: null, node: null, secretDirective: _coreO.envelopeOf(source[k]) ? "encrypted" : "secret", secretHandle: source[k] });
+        else entries.push({ key: k, value: String(source[k]), quote: null, node: null, secretDirective: null });
+      }
     }
   } else {
     throw new TypeError("load requires a string, DotenvDocument, or object");
@@ -878,13 +1189,15 @@ export function load(source, options = {}) {
   }
   const expandable = {};
   for (let i = 0; i < entries.length; i += 1) {
-    if (entries[i].quote !== "'") expandable[entries[i].key] = entries[i].value;
+    if (entries[i].quote !== "'" && !entries[i].secretDirective) expandable[entries[i].key] = entries[i].value;
   }
   const expanded = shouldExpand ? expand(expandable) : expandable;
   const finalData = {};
+  const lastEntryByKey = {};
   for (let i = 0; i < entries.length; i += 1) {
     const e = entries[i];
-    finalData[e.key] = shouldExpand && e.quote !== "'" ? expanded[e.key] : e.value;
+    lastEntryByKey[e.key] = e;
+    finalData[e.key] = e.secretDirective ? e.value : (shouldExpand && e.quote !== "'" ? expanded[e.key] : e.value);
   }
   const finalKeys = Object.keys(finalData);
   for (let i = 0; i < finalKeys.length; i += 1) {
@@ -893,8 +1206,44 @@ export function load(source, options = {}) {
       throw _dotenvError("VAEL_ENV_NUL_VALUE", "dotenv value contains NUL");
     }
   }
+  const _loadKeyOpt = _resolveKeyOpt(options && options.key !== undefined ? options.key : (options ? options.secretKey : undefined));
   for (let i = 0; i < finalKeys.length; i += 1) {
     const k = finalKeys[i];
+    const e = lastEntryByKey[k];
+    if (e && e.secretDirective) {
+      if (!shouldOverride && _env.has(k)) {
+        finalData[k] = _env.get(k);
+        continue;
+      }
+      if (e.secretDirective === "secret") {
+        if (e.secretHandle) {
+          _env.set(k, e.secretHandle);
+          finalData[k] = e.secretHandle;
+        } else {
+          finalData[k] = _env.setSecret(k, e.value);
+        }
+      } else {
+        const _meta = e.node ? _nodeMeta.get(e.node) : null;
+        const _norm = (_meta && _meta.envelope) || _normalizeEncryptedSecret(e.value) || (e.secretHandle ? _secretCoreOf().envelopeOf(e.secretHandle) : null);
+        if (!_norm) throw _envelopeError(k);
+        if (e.node) _metaOf(e.node).envelope = _norm;
+        if (_loadKeyOpt !== undefined && e.node) {
+          finalData[k] = _handleForNode(e.node, { keyOpt: _loadKeyOpt, envKey: k });
+          // Sealing as an env secret must clear any stale overlay /
+          // deleted entry for the key in vael:os/env.
+          _env.set(k, finalData[k]);
+        } else if (_loadKeyOpt !== undefined && e.secretHandle) {
+          const _coreL = _secretCoreOf();
+          const _resL = JSON.parse(String(_op57d("vshp_unprotect_seal", _stripEncPrefix(_norm), _keyToB64(_loadKeyOpt), k, k, "[]")));
+          finalData[k] = _coreL.makeSecret(_resL.id, _resL.cap, k, k, [], _norm);
+          _env.set(k, finalData[k]);
+        } else {
+          const _coreL2 = _secretCoreOf();
+          finalData[k] = _coreL2 ? _coreL2.makeSecret(0, "", k, k, [], _norm) : _norm;
+        }
+      }
+      continue;
+    }
     if (shouldOverride || !_env.has(k)) {
       _env.set(k, finalData[k]);
     }
@@ -1581,6 +1930,18 @@ export function writeFileSync(path, data, options) {
   const p = _toPath(path);
   const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
   _rejectSyncSignal(opts);
+  try {
+    _checkWritePreconditions(p, opts);
+    const _secCore = globalThis[Symbol.for("vael.internal.secrets")];
+    if (_secCore && _secCore.isSecret(data)) {
+      const _info = _secCore.info(data);
+      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append), Boolean(opts.createNew));
+      return;
+    }
+  } catch (e) {
+    const _c2 = (() => { try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return undefined; } })();
+    if (_c2 && _c2.isSecret(data)) throw e;
+  }
   if (!(data instanceof Uint8Array)) {
     throw new TypeError("writeFileSync data must be a Uint8Array");
   }
@@ -1700,6 +2061,18 @@ export function writeTextFileSync(path, data, options) {
   const p = _toPath(path);
   const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
   _rejectSyncSignal(opts);
+  try {
+    _checkWritePreconditions(p, opts);
+    const _secCore = globalThis[Symbol.for("vael.internal.secrets")];
+    if (_secCore && _secCore.isSecret(data)) {
+      const _info = _secCore.info(data);
+      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append), Boolean(opts.createNew));
+      return;
+    }
+  } catch (e) {
+    const _c2 = (() => { try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return undefined; } })();
+    if (_c2 && _c2.isSecret(data)) throw e;
+  }
   const bytes = _enc.encode(String(data));
   writeFileSync(p, bytes, opts);
 }
@@ -5447,6 +5820,16 @@ function _validateMaxOutputBytes(v) {
   return v;
 }
 
+function _secretDescriptorString(v) {
+  try {
+    const core = globalThis[Symbol.for("vael.internal.secrets")];
+    if (core && core.isSecret(v)) return core.descriptor(v);
+  } catch (e) {
+    if (String(e && e.message ? e.message : e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+  }
+  return null;
+}
+
 function _applyEnvEntry(cfg, key, val) {
   const k = _validateNonEmpty(key, "env key");
   if (k.indexOf("=") !== -1) throw _execInvalidArg("env key must not contain '='");
@@ -5454,7 +5837,8 @@ function _applyEnvEntry(cfg, key, val) {
     cfg.envSet.delete(k);
     cfg.envRemove.add(k);
   } else {
-    const v = _validateArgStr(String(val), "env value");
+    const desc = _secretDescriptorString(val);
+    const v = desc !== null ? desc : _validateArgStr(String(val), "env value");
     cfg.envRemove.delete(k);
     cfg.envSet.set(k, v);
   }
@@ -5658,11 +6042,120 @@ function _execPermDeniedError(file) {
   return new CommandError("VAEL_PERMISSION_DENIED: Permission denied: run " + file, "VAEL_PERMISSION_DENIED");
 }
 
+function _cfgHasSecretEnv(cfg) {
+  if (!cfg || !cfg.envSet) return false;
+  let found = false;
+  cfg.envSet.forEach((v) => {
+    if (typeof v === "string" && v.startsWith("{\\"__vael_secret_id\\"")) found = true;
+  });
+  return found;
+}
+
+function _vaultSecretEnvKeys() {
+  if (!_op) return [];
+  try {
+    const arr = JSON.parse(String(_op(57, "list_env_secrets")));
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+
+function _scrubBytes(bytes) {
+  if (!_op || !(bytes instanceof Uint8Array) || bytes.length === 0) return bytes;
+  try {
+    const text = _decDecode(bytes);
+    const scrubbed = _op(57, "scrub", text);
+    if (typeof scrubbed === "string" && scrubbed !== text) return _enc.encode(scrubbed);
+  } catch {}
+  return bytes;
+}
+
+function _parseNativePacket(bytes) {
+  if (bytes.length < 4) return null;
+  const hlen = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  if (hlen < 0 || 4 + hlen > bytes.length) return null;
+  let header;
+  try { header = JSON.parse(_decDecode(bytes.subarray(4, 4 + hlen))); } catch { return null; }
+  const outLen = header.outLen || 0;
+  const errLen = header.errLen || 0;
+  return {
+    header: header,
+    out: bytes.slice(4 + hlen, 4 + hlen + outLen),
+    err: bytes.slice(4 + hlen + outLen, 4 + hlen + outLen + errLen),
+  };
+}
+
+// Runs the command through native op 54 so secret env values are decrypted
+// host-side into the child environment (never through a shell script).
+function _runNativeSecret(file, args, cfg) {
+  if (!_op) return null;
+  const items = [];
+  const seen = new Set();
+  const pushItem = (k, v) => {
+    if (seen.has(k)) return;
+    seen.add(k);
+    items.push(k + "=" + v);
+  };
+  if (!cfg.envClear) {
+    try {
+      const pe = _nodeProcess && _nodeProcess.env;
+      if (pe) {
+        for (const k of Object.keys(pe)) {
+          if (cfg.envRemove && cfg.envRemove.has(k)) continue;
+          const v = pe[k];
+          if (typeof v === "string") pushItem(k, v);
+        }
+      }
+    } catch {}
+    try {
+      const keys = _vaultSecretEnvKeys();
+      for (const k of keys) {
+        if (seen.has(k)) continue;
+        if (cfg.envRemove && cfg.envRemove.has(k)) continue;
+        const raw = _op(57, "get_env_secret", k);
+        if (typeof raw === "string" && raw !== "") {
+          const parsed = JSON.parse(raw);
+          pushItem(k, JSON.stringify({ __vael_secret_id: parsed.id, __vael_secret_cap: parsed.cap }));
+        }
+      }
+    } catch {}
+  }
+  if (cfg.envSet) {
+    cfg.envSet.forEach((v, k) => {
+      if (!cfg.envClear && seen.has(k)) {
+        for (let i = 0; i < items.length; i++) {
+          const eq = items[i].indexOf("=");
+          if (eq > 0 && items[i].slice(0, eq) === k) { items[i] = k + "=" + v; break; }
+        }
+      } else {
+        pushItem(k, v);
+      }
+    });
+  }
+  let stdinBytes = null;
+  if (cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined) {
+    stdinBytes = typeof cfg.stdin.data === "string" ? _enc.encode(cfg.stdin.data) : cfg.stdin.data;
+  }
+  const flags = 6 | (stdinBytes ? 1 : 0);
+  const timeoutMs = typeof cfg.timeout === "number" && cfg.timeout > 0 ? Math.floor(cfg.timeout) : 0;
+  const res = _op(54, file, [file].concat(args), items, cfg.cwd ? String(cfg.cwd) : "", stdinBytes, flags, timeoutMs, 0);
+  if (!(res instanceof Uint8Array)) return null;
+  const pkt = _parseNativePacket(res);
+  if (!pkt || pkt.header.unsupported) return null;
+  if (pkt.header.spawnErr) throw new CommandError("spawn failed", "VAEL_EXEC_FAILED");
+  const timedOut = Boolean(pkt.header.timedOut);
+  const tk = pkt.header.termSig && pkt.header.termSig > 0 ? 128 + pkt.header.termSig : pkt.header.exitCode;
+  return new Output(tk, pkt.out, pkt.err, timedOut ? "SIGKILL" : null, timedOut);
+}
+
 function _runDirectOrWrapped(file, args, cfg) {
   // The wrapped form runs file through /bin/sh via op 17, whose host
   // check only covers sh itself; enforce run permission for file here
   // so the wrapped path can never bypass it.
   if (_vaelPermDenied({ name: "run", command: file })) throw _execPermDeniedError(file);
+  if (_cfgHasSecretEnv(cfg) || (!cfg.envClear && _vaultSecretEnvKeys().length > 0)) {
+    const nativeOut = _runNativeSecret(file, args, cfg);
+    if (nativeOut !== null) return nativeOut;
+  }
   const hasCwd = cfg.cwd !== undefined && cfg.cwd !== null;
   const hasEnvOps = cfg.envClear || (cfg.envSet && cfg.envSet.size > 0) || (cfg.envRemove && cfg.envRemove.size > 0);
   const hasStdin = cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined;
@@ -5791,7 +6284,8 @@ export class Command {
   env(key, value) {
     const k = _validateNonEmpty(key, "env key");
     if (k.indexOf("=") !== -1) throw _execInvalidArg("env key must not contain '='");
-    const v = _validateArgStr(String(value), "env value");
+    const desc = _secretDescriptorString(value);
+    const v = desc !== null ? desc : _validateArgStr(String(value), "env value");
     this._envRemove.delete(k);
     this._envSet.set(k, v);
     return this;
@@ -6043,6 +6537,7 @@ export class ChildProcess {
   }
   _startBackground() {
     if (_isWin || !_op) return false;
+    if (this._cfg && !this._cfg.envClear && (_cfgHasSecretEnv(this._cfg) || _vaultSecretEnvKeys().length > 0)) return false;
     // The supervisor is launched via /bin/sh (op 17), whose host check
     // only covers sh itself; enforce run permission for the program
     // before creating anything or launching the supervisor.
@@ -6186,8 +6681,8 @@ export class ChildProcess {
       const captureErr = this._cfg.stderrMode !== "null" && this._cfg.stderrMode !== "inherit";
       this._result = new Output(
         codeRaw,
-        captureOut ? _bgReadBytes(this._bgOutFile) : new Uint8Array(0),
-        captureErr ? _bgReadBytes(this._bgErrFile) : new Uint8Array(0),
+        captureOut ? _scrubBytes(_bgReadBytes(this._bgOutFile)) : new Uint8Array(0),
+        captureErr ? _scrubBytes(_bgReadBytes(this._bgErrFile)) : new Uint8Array(0),
         timedOut ? "SIGKILL" : null,
         timedOut,
       );

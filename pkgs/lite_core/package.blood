@@ -34,6 +34,7 @@ Package {
         Dep { name: "vaeljs.intl_lite" }
         Dep { name: "vaeljs.node_core" }
         Dep { name: "vaeljs.module_policy" }
+        Dep { name: "vaeljs.secrets", caps: [.Random] }
         Dep { name: "vaeljs.manifest", caps: [.Fs] }
         Dep { name: "vaeljs.swc" }
         Dep { name: "vaeljs.std", caps: [.Clock, .Random] }

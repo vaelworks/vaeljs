@@ -18435,6 +18435,16 @@ declare module "vael:dotenv" {
      * @since 0.0.0-alpha.8
      */
     onInvalid?: (invalid: DotenvInvalid) => void;
+
+    /**
+     * VSHP key used to decrypt `# vsh:encrypted secret` entries into the
+     * secret vault on load (string bytes or raw bytes). When omitted, the
+     * `VAEL_SECRET_KEY` env var is used if set; otherwise encrypted
+     * entries stay envelope-only handles.
+     *
+     * @since 0.0.0-alpha.19
+     */
+    key?: string | Uint8Array;
   }
 
   /**
@@ -18532,7 +18542,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    get(key: string): string | undefined;
+    get(key: string): string | import("vael:secrets").SecretValue | undefined;
 
     /**
      * Check whether `key` is defined in this `DotenvDocument`.
@@ -18568,7 +18578,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    set(key: string, value: string): this;
+    set(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Remove all assignments matching `key` while preserving surrounding comments
@@ -18684,7 +18694,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    addVariable(key: string, value: string): this;
+    addVariable(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Append or update an `export KEY=value` assignment.
@@ -18702,7 +18712,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    addExportedVariable(key: string, value: string): this;
+    addExportedVariable(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Apply every key from `other` into `this` using `set`.
@@ -18751,7 +18761,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    toObject(): Record<string, string>;
+    toObject(): Record<string, string | import("vael:secrets").SecretValue>;
 
     /**
      * Render this `DotenvDocument` back into dotenv text preserving comments and
@@ -18837,7 +18847,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function parse(content: string): Record<string, string>;
+  export function parse(content: string, options?: { key?: string | Uint8Array }): Record<string, string | import("vael:secrets").SecretValue>;
 
   /**
    * Parse dotenv `content` into a source-preserving `DotenvDocument`.
@@ -18855,7 +18865,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function parseDocument(content: string): DotenvDocument;
+  export function parseDocument(content: string, options?: { key?: string | Uint8Array }): DotenvDocument;
 
   /**
    * Serialize a key-value record or `DotenvDocument` into dotenv text.
@@ -18875,7 +18885,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function stringify(data: Record<string, string | undefined> | DotenvDocument): string;
+  export function stringify(data: Record<string, string | import("vael:secrets").SecretValue | undefined> | DotenvDocument): string;
 
   /**
    * Serialize a `DotenvDocument` into dotenv text.
@@ -18949,7 +18959,7 @@ declare module "vael:dotenv" {
   export function load(
     source: string | Record<string, string> | DotenvDocument,
     options?: LoadOptions,
-  ): Record<string, string>;
+  ): Record<string, string | import("vael:secrets").SecretValue>;
 }
 """,
     })
@@ -46927,7 +46937,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function get(key: string): string | undefined;
+  export function get(key: string): string | import("vael:secrets").SecretValue | undefined;
 
   /**
    * Set environment variable `key` to `value`.
@@ -46945,7 +46955,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function set(key: string, value: string): void;
+  export function set(key: string, value: string | import("vael:secrets").SecretValue): void;
 
   /**
    * Check whether environment variable `key` is set (including empty strings).
@@ -46996,7 +47006,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function toObject(): Record<string, string>;
+  export function toObject(): Record<string, string | import("vael:secrets").SecretValue>;
 
   /**
    * Apply multiple environment updates; keys mapped to `undefined` are removed.
@@ -47334,6 +47344,76 @@ declare module "vael:os/env" {
    * @since 0.0.0-alpha.8
    */
   export function expandAsync(template: string, options?: ExpandAsyncOptions): Promise<string>;
+
+  /**
+   * Seal `value` as a secret env var in the host vault. `get(key)` then
+   * returns an opaque `SecretValue` handle (never plaintext), while
+   * authorized sinks (fs writes, child env) receive the real value host-side.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function setSecret(key: string, value: string | Uint8Array | import("vael:secrets").SecretValue, opts?: import("vael:secrets").SealOptions): import("vael:secrets").SecretValue;
+
+  /**
+   * Returns the `SecretValue` handle for a secret-marked env var, or
+   * `undefined` when the key is not secret.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function getSecret(key: string): import("vael:secrets").SecretValue | undefined;
+
+  /**
+   * Explicitly clears the secret env var `key` from memory: its vault
+   * entry is zeroized and removed and the env binding dropped, so the
+   * old handle fails with `VAEL_SECRET_CLEARED`.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function clearSecret(key: string): boolean;
+
+  /**
+   * Clears every secret env var from memory and rotates the vault key.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function clearAllSecrets(): boolean;
+
+  /**
+   * Seals an existing env var value as a secret in place.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function markSecret(key: string, opts?: import("vael:secrets").SealOptions): import("vael:secrets").SecretValue | undefined;
+
+  /**
+   * Whether `key` is currently marked secret.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function isSecret(key: string): boolean;
+
+  /**
+   * Non-secret metadata for an env var (`label`/`allowedHosts` only, never
+   * the value), or `undefined` when unset.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function meta(key: string): { name: string; isSecret: boolean; label: string | null; allowedHosts: string[] } | undefined;
+
+  /**
+   * `[key, value]` pairs for all known env vars; secret values are
+   * `SecretValue` handles.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function entries(): [string, string | import("vael:secrets").SecretValue][];
+
+  /**
+   * Snapshot with every secret value replaced by `"********"`.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function toRedactedObject(): Record<string, string>;
 }
 """,
     })
@@ -57819,6 +57899,146 @@ declare module "vael:slices" {
    * @since 0.0.0-alpha.0
    */
   export function isSlice(value: unknown): boolean;
+}
+""",
+    })
+    list.push(DtsFile {
+        specifier: "vael:secrets",
+        rel_path: "vael/secrets.d.ts",
+        content: """
+/**
+ * Opaque secret handles backed by the host-encrypted vault. Plaintext
+ * never exists on the JS heap: `SecretValue` stringifies, JSON-encodes,
+ * and inspects as `"********"`, while authorized sinks (fs writes,
+ * child-process env, `withPlaintext`) decrypt host-side only.
+ *
+ * @since 0.0.0-alpha.18
+ */
+declare module "vael:secrets" {
+  /** Options accepted by `seal` and env secret creation. */
+  export interface SealOptions {
+    /** Non-secret human-readable label stored with the secret. */
+    label?: string;
+    /** Env var name this secret is bound to, when applicable. */
+    envKey?: string;
+    /** Hosts this secret may be sent to (HTTP sinks). */
+    allowedHosts?: string[];
+    /** Zeroize a `Uint8Array` input after sealing. */
+    wipeInput?: boolean;
+  }
+
+  /** Non-secret metadata for a sealed secret. */
+  export interface SecretMeta {
+    id: number;
+    label: string;
+    envKey: string | null;
+    allowedHosts: string[];
+    revoked: boolean;
+  }
+
+  /**
+   * Frozen handle to a host-vault secret. Every stringification renders
+   * `"********"`; use `withPlaintext` for scoped, zeroized access.
+   */
+  export class SecretValue {
+    toString(): string;
+    valueOf(): string;
+    toJSON(): string;
+    withPlaintext<T>(fn: (text: string) => T, opts: { encoding: "utf8" }): T;
+    withPlaintext<T>(fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
+    expose(): string;
+    reveal(): string;
+    isRevoked(): boolean;
+    revoke(): boolean;
+    /** Explicitly clear this secret from memory (same as `revoke`). */
+    clear(): boolean;
+    /** Alias of `clear()` for `using` declarations. */
+    dispose(): void;
+    /** Whether this handle has been cleared from memory. */
+    readonly isCleared: boolean;
+    [Symbol.dispose](): void;
+  }
+
+  /** Options accepted by `protect` and `unprotect` (VSHP envelopes). */
+  export interface ProtectOptions {
+    /** Key material: string bytes or raw bytes. Defaults to the `VAEL_SECRET_KEY` env var, then the runtime vault key. */
+    key?: string | Uint8Array;
+    /** Base64 form of `key`, when the caller already holds it encoded. */
+    keyBase64?: string;
+    /** Key-derivation function: PBKDF2-HMAC-SHA256 (default) or HKDF-SHA256. */
+    kdf?: "pbkdf2" | "hkdf";
+    /** PBKDF2 iteration count (default: 60000 for PBKDF2). */
+    iterations?: number;
+    /** Chunk size triggering chunked (mode 2) envelopes above it. */
+    chunkSize?: number;
+  }
+
+  /**
+   * Frozen recipe combining literal text with secret handles (for
+   * composite headers such as `Bearer <token>`). Renders with every
+   * secret slot masked.
+   */
+  export class SecretExpr {
+    toString(): string;
+    valueOf(): string;
+    toJSON(): string;
+  }
+
+  /** Seals a string or byte value into the host vault. */
+  export function seal(value: string | Uint8Array | ArrayBuffer | SecretValue, opts?: SealOptions): SecretValue;
+  /** Tagged-template constructor for composite secret values. */
+  export function secret(strings: TemplateStringsArray, ...values: unknown[]): SecretExpr;
+  /** Builds a secret header expression such as `Bearer <token>`. */
+  export function secretHeader(prefix: string, value: unknown, suffix?: string): SecretExpr;
+  /** Builds a `Basic <base64>` secret expression from user/password. */
+  export function secretBasicAuth(user: string | SecretValue, pass: string | SecretValue): SecretExpr;
+  /** Whether a value is a `SecretValue` handle. */
+  export function isSecret(v: unknown): v is SecretValue;
+  /** Whether a value is a `SecretExpr`. */
+  export function isSecretExpr(v: unknown): v is SecretExpr;
+  /** Runs `fn` with the decrypted bytes, zeroizing them afterwards. */
+  export function withPlaintext<T>(secret: SecretValue, fn: (text: string) => T, opts: { encoding: "utf8" }): T;
+  export function withPlaintext<T>(secret: SecretValue, fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
+  /** Alias for `withPlaintext`. */
+  export function useSecret<T>(secret: SecretValue, fn: (text: string) => T, opts: { encoding: "utf8" }): T;
+  export function useSecret<T>(secret: SecretValue, fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
+  /** Redacts every known secret (raw and encoded forms) from `text`. */
+  export function scrub(text: string): string;
+  /** Non-secret metadata for a `SecretValue`. */
+  export function meta(value: SecretValue): SecretMeta | undefined;
+  /**
+   * Encrypts a value into a VaelShell-compatible VSHP envelope: strings
+   * (and secrets) return `"vshp1:<base64>"`, bytes return raw envelope bytes.
+   */
+  export function protect(value: string | SecretValue, opts?: ProtectOptions): string;
+  export function protect(value: Uint8Array | ArrayBuffer, opts?: ProtectOptions): Uint8Array;
+  /**
+   * Decrypts a VSHP envelope (raw base64, `"vshp1:..."`, or
+   * `"vsh:enc:v1:..."`) or unmasks a secret; other strings pass through.
+   */
+  export function unprotect(value: string | SecretValue, opts?: ProtectOptions): string | Uint8Array;
+  export function unprotect(value: Uint8Array | ArrayBuffer, opts?: ProtectOptions): string | Uint8Array;
+  /** Clears every secret from the vault and rotates its key. */
+  export function clearAll(): boolean;
+
+  const _default: {
+    SecretValue: typeof SecretValue;
+    SecretExpr: typeof SecretExpr;
+    seal: typeof seal;
+    secret: typeof secret;
+    secretHeader: typeof secretHeader;
+    secretBasicAuth: typeof secretBasicAuth;
+    isSecret: typeof isSecret;
+    isSecretExpr: typeof isSecretExpr;
+    withPlaintext: typeof withPlaintext;
+    useSecret: typeof useSecret;
+    scrub: typeof scrub;
+    meta: typeof meta;
+    protect: typeof protect;
+    unprotect: typeof unprotect;
+    clearAll: typeof clearAll;
+  };
+  export default _default;
 }
 """,
     })

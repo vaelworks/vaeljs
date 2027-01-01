@@ -2224,6 +2224,34 @@ pub fn Runtime.eval_script(rt: Runtime, code: str, filename: str) -> str needs {
     val.text
 }
 
+/// Seals `value` as the secret for env var `key` directly into this
+/// runtime's host-side secret vault, without any JavaScript evaluation:
+/// the plaintext never reaches the JS heap. Host CLI entry points use
+/// this for `--secret-env` keys at startup so scripts only ever see the
+/// redacted handle. Fails when the vault is unavailable or persistence
+/// fails; callers should refuse to start rather than fall back to
+/// plaintext env exposure.
+pub fn Runtime.seal_env_secret(rt: Runtime, key: str, value: str) -> () needs { HostOps, std.sys.Random } fails { Error } {
+    let v = match load_or_new_secret_vault(rt.perm_slot) {
+        .Some(x) => x,
+        .None => fail Error.Engine { detail: "secret vault unavailable" },
+    }
+    let val = std.bytes.Bytes.with_capacity(value.len())
+    val.push_str(value.clone())
+    let sealed = v.mark_env_secret(key.clone(), val.view_of(), Vec.new<str>()) catch {
+        e => {
+            zeroize_host_bytes(mut val)
+            fail Error.Engine { detail: std.text.show(e) }
+        }
+    }
+    zeroize_host_bytes(mut val)
+    let _ = sealed.0
+    let _ = sealed.1.len()
+    if !save_secret_vault(rt.perm_slot, v) {
+        fail Error.Engine { detail: "failed to persist secret vault" }
+    }
+}
+
 /// Evaluates an ES module (supporting top-level `await`, erasable TypeScript when
 /// `filename` is `.ts`/`.mts`/`.cts`, and `vael:*`/`node:*` imports) and returns
 /// its namespace as JSON.

@@ -4309,6 +4309,37 @@ function _validateKey(key) {
   }
 }
 
+const _secretCore = () => globalThis[Symbol.for("vael.internal.secrets")];
+function _op57(sub, a, b, c) { return globalThis.__vael_op(57, sub, a, b, c); }
+function _isSecretKey(k) {
+  try { return _op57("is_env_secret", k) === "1"; } catch { return false; }
+}
+function _secretEnvKeys() {
+  try {
+    const arr = JSON.parse(String(_op57("list_env_secrets")));
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+function _getSecretValue(k) {
+  const core = _secretCore();
+  if (!core) return undefined;
+  try {
+    const raw = _op57("get_env_secret", k);
+    if (typeof raw !== "string" || raw === "") return undefined;
+    const parsed = JSON.parse(raw);
+    let label = k;
+    let hosts = [];
+    try {
+      const m = JSON.parse(String(_op57("meta", parsed.id)));
+      if (m) { label = typeof m.label === "string" ? m.label : k; hosts = Array.isArray(m.allowed_hosts) ? m.allowed_hosts : []; }
+    } catch {}
+    return core.makeSecret(parsed.id, parsed.cap, label, k, hosts);
+  } catch { return undefined; }
+}
+function _secretOrRaw(k) {
+  return _isSecretKey(k) ? _getSecretValue(k) : undefined;
+}
+
 export class UnpermittedCommandError extends Error {
   constructor(command, message) {
     super(message || "Command is not permitted by allowlist.");
@@ -4321,6 +4352,8 @@ export class UnpermittedCommandError extends Error {
 export function get(key) {
   const k = String(key);
   if (_deleted.has(k)) return undefined;
+  const _secret = _secretOrRaw(k);
+  if (_secret !== undefined) return _secret;
   if (_overlay.has(k)) return _overlay.get(k);
   const present = Boolean(globalThis.__vael_op(12, k));
   return present ? globalThis.__vael_op(11, k) : undefined;
@@ -4328,13 +4361,110 @@ export function get(key) {
 
 export function set(key, value) {
   _validateKey(key);
+  const _core = _secretCore();
+  if (_core && _core.isSecret(value)) {
+    _core.assertNotCleared(value);
+    const _info = _core.info(value);
+    try { _op57("mark_env_ref", _info.id, _info.cap, String(key)); } catch {}
+    _overlay.delete(String(key));
+    _deleted.delete(String(key));
+    return;
+  }
   _deleted.delete(key);
   _overlay.set(key, String(value));
+  try { _op57("unmark_env", String(key)); } catch {}
+}
+
+export function setSecret(key, value, opts) {
+  _validateKey(key);
+  const k = String(key);
+  const core = _secretCore();
+  if (!core) throw _envError("VAEL_ENV_SECRET_UNAVAILABLE", "Secret vault is unavailable in this runtime");
+  if (core.isSecret(value)) {
+    core.assertNotCleared(value);
+    const info = core.info(value);
+    let ok = false;
+    try { ok = _op57("mark_env_ref", info.id, info.cap, k) === "1"; } catch {}
+    if (!ok) throw _envError("VAEL_ENV_SECRET_FAILED", "Failed to mark env var as secret");
+    _overlay.delete(k);
+    _deleted.delete(k);
+    return _getSecretValue(k);
+  }
+  const hosts = opts && Array.isArray(opts.allowedHosts) ? opts.allowedHosts.map(String) : (opts && Array.isArray(opts.allowed_hosts) ? opts.allowed_hosts.map(String) : []);
+  const text = value instanceof Uint8Array ? new TextDecoder().decode(value) : String(value);
+  const parsed = JSON.parse(String(_op57("seal_env", k, text, JSON.stringify(hosts))));
+  _overlay.delete(k);
+  _deleted.delete(k);
+  return core.makeSecret(parsed.id, parsed.cap, k, k, hosts);
+}
+
+export function clearSecret(key) {
+  const k = String(key);
+  // Snapshot into _deleted first so env.get()/process.env can never
+  // fall through to the plaintext OS env value after clearing.
+  _deleted.add(k);
+  let ok = false;
+  const sv = _getSecretValue(k);
+  if (sv !== undefined) {
+    try { ok = sv.clear() !== false; } catch { ok = false; }
+  }
+  try { _op57("unmark_env", k); } catch {}
+  _overlay.delete(k);
+  return ok || sv !== undefined;
+}
+
+export function clearAllSecrets() {
+  // Snapshot every secret env key into _deleted BEFORE clearing the
+  // vault, so lookups return undefined instead of plaintext OS env.
+  for (const k of _secretEnvKeys()) _deleted.add(k);
+  try { return _op57("clear_all") === "1"; } catch { return false; }
+}
+
+export function getSecret(key) {
+  const k = String(key);
+  if (_deleted.has(k)) return undefined;
+  return _getSecretValue(k);
+}
+
+export function markSecret(key, opts) {
+  _validateKey(key);
+  const k = String(key);
+  if (_isSecretKey(k)) return _getSecretValue(k);
+  let raw;
+  if (_overlay.has(k)) raw = _overlay.get(k);
+  else {
+    try { raw = Boolean(globalThis.__vael_op(12, k)) ? globalThis.__vael_op(11, k) : undefined; } catch { raw = undefined; }
+  }
+  if (raw === undefined) return undefined;
+  return setSecret(k, raw, opts);
+}
+
+export function isSecret(key) {
+  return _isSecretKey(String(key));
+}
+
+export function meta(key) {
+  const k = String(key);
+  if (_deleted.has(k)) return undefined;
+  const secret = _isSecretKey(k);
+  if (!secret && !has(k)) return undefined;
+  let label = null;
+  let hosts = [];
+  if (secret) {
+    try {
+      const core = _secretCore();
+      const sv = _getSecretValue(k);
+      const info = core && sv ? core.info(sv) : undefined;
+      if (info) { label = info.label; hosts = info.allowedHosts || []; }
+    } catch {}
+  }
+  return { __proto__: null, name: k, isSecret: secret, label: label, allowedHosts: Array.isArray(hosts) ? hosts.slice() : [] };
 }
 
 export function has(key) {
   const k = String(key);
   if (_deleted.has(k)) return false;
+  if (_isSecretKey(k)) return true;
   if (_overlay.has(k)) return true;
   return Boolean(globalThis.__vael_op(12, k));
 }
@@ -4343,6 +4473,7 @@ export function remove(key) {
   const k = String(key);
   _overlay.delete(k);
   _deleted.add(k);
+  try { _op57("unmark_env", k); } catch {}
 }
 export { remove as delete };
 
@@ -4350,6 +4481,34 @@ export function toObject() {
   const out = _objectCreate(null);
   for (const [k, v] of _overlay.entries()) {
     _defineProperty(out, k, { __proto__: null, value: v, enumerable: true, writable: true, configurable: true });
+  }
+  for (const k of _secretEnvKeys()) {
+    if (_deleted.has(k)) continue;
+    const sv = _getSecretValue(k);
+    if (sv !== undefined) {
+      _defineProperty(out, k, { __proto__: null, value: sv, enumerable: true, writable: true, configurable: true });
+    }
+  }
+  return out;
+}
+
+export function entries() {
+  const obj = toObject();
+  const out = [];
+  for (const k of _objectKeys(obj)) {
+    const d = _getOwnPropertyDescriptor(obj, k);
+    out.push([k, d ? d.value : undefined]);
+  }
+  return out;
+}
+
+export function toRedactedObject() {
+  const obj = toObject();
+  const out = _objectCreate(null);
+  for (const k of _objectKeys(obj)) {
+    const d = _getOwnPropertyDescriptor(obj, k);
+    const v = d ? d.value : undefined;
+    _defineProperty(out, k, { __proto__: null, value: _isSecretKey(k) ? "********" : v, enumerable: true, writable: true, configurable: true });
   }
   return out;
 }

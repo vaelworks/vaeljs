@@ -9,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#include <stdatomic.h>
 #if !defined(_WIN32)
 #include <errno.h>
 #include <fcntl.h>
@@ -42,6 +43,7 @@ static void unlock_store(void) {
 }
 #else
 #include <pthread.h>
+#include <signal.h>
 #include <unistd.h>
 static pthread_mutex_t g_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -56,14 +58,144 @@ static void unlock_store(void) {
 
 typedef struct {
     uint64_t id;
-    uint8_t *data;
-    size_t len;
+    /* Atomic payload pointer/length: the async-signal-safe wipe path
+       reads these without the store lock, so publication order (data
+       first, then len, with release stores under `g_in_mutation`)
+       guarantees a signal can never wipe `old_len` bytes into a
+       smaller replacement buffer. */
+    _Atomic(uint8_t *) data;
+    _Atomic(size_t) len;
     uint32_t quick_flags;
 } PermSlot;
 
 static PermSlot *g_slots = NULL;
 static size_t g_cap = 0;
 static uint64_t g_next_id = 1;
+
+/* Set while a slot mutation (insert publish, replace swap, remove) is
+   in flight under the store lock. The signal handler checks it and
+   skips wiping rather than race a half-published slot. */
+#if !defined(_WIN32)
+static volatile sig_atomic_t g_in_mutation = 0;
+#else
+static volatile int g_in_mutation = 0;
+#endif
+
+/* Secure zeroization (process-stop hardening): every perm-store buffer
+   is wiped with a compiler-/optimizer-proof wipe before it is freed, and
+   all live buffers are wiped on normal exit (`atexit`) and on
+   SIGINT/SIGTERM. The signal path deliberately takes no lock (a signal
+   may interrupt a lock holder) and wipes through the unlocked loop. */
+static void vael_secure_zero(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0) return;
+#if defined(_WIN32)
+    SecureZeroMemory(ptr, len);
+#elif defined(__linux__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__) || defined(__DragonFly__)
+    explicit_bzero(ptr, len);
+#else
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+#endif
+}
+
+#if !defined(_WIN32)
+/* Async-signal-safe wipe: a pure volatile byte loop (unlike
+   `explicit_bzero`, which is not guaranteed async-signal-safe). */
+static void vael_signal_zero(void *ptr, size_t len) {
+    if (ptr == NULL || len == 0) return;
+    volatile unsigned char *p = (volatile unsigned char *)ptr;
+    for (size_t i = 0; i < len; i++) p[i] = 0;
+}
+
+static void vael_perm_zero_all_signal(void) {
+    if (g_in_mutation != 0) return;
+    for (size_t i = 0; i < g_cap; i++) {
+        uint8_t *data = atomic_load_explicit(&g_slots[i].data, memory_order_acquire);
+        size_t len = atomic_load_explicit(&g_slots[i].len, memory_order_acquire);
+        if (g_slots[i].id != 0 && data != NULL) {
+            vael_signal_zero(data, len);
+        }
+    }
+}
+#endif
+
+static void vael_perm_zero_all_unlocked(void) {
+    for (size_t i = 0; i < g_cap; i++) {
+        uint8_t *data = atomic_load_explicit(&g_slots[i].data, memory_order_acquire);
+        size_t len = atomic_load_explicit(&g_slots[i].len, memory_order_acquire);
+        if (g_slots[i].id != 0 && data != NULL) {
+            vael_secure_zero(data, len);
+        }
+    }
+}
+
+void vael_perm_store_zero_all_on_exit(void) {
+    lock_store();
+    vael_perm_zero_all_unlocked();
+    unlock_store();
+}
+
+#if defined(_WIN32)
+static INIT_ONCE g_exit_hooks_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK vael_exit_hooks_init_cb(PINIT_ONCE once, PVOID param, PVOID *ctx) {
+    (void)once; (void)param; (void)ctx;
+    atexit(vael_perm_store_zero_all_on_exit);
+    return TRUE;
+}
+static void vael_ensure_exit_hooks(void) {
+    InitOnceExecuteOnce(&g_exit_hooks_once, vael_exit_hooks_init_cb, NULL, NULL);
+}
+#else
+static struct sigaction g_prev_sigint_sa;
+static struct sigaction g_prev_sigterm_sa;
+static void vael_perm_signal_handler(int sig) {
+    struct sigaction *prev = (sig == SIGTERM) ? &g_prev_sigterm_sa : &g_prev_sigint_sa;
+    void (*prev_handler)(int) = prev->sa_handler;
+    if (prev_handler == SIG_IGN) {
+        /* The signal was meant to be ignored: respect that instead of
+           terminating the process (and never wipe on an ignored signal). */
+        return;
+    }
+    /* Only wipe when the previous disposition will terminate the process
+       (SIG_DFL without a SA_SIGINFO handler). A custom handler, plain or
+       SA_SIGINFO, runs instead and the process may continue, so its
+       secrets must survive. */
+    if (prev_handler == SIG_DFL && (prev->sa_flags & SA_SIGINFO) == 0) {
+        vael_perm_zero_all_signal();
+    }
+    sigaction(sig, prev, NULL);
+    raise(sig);
+    if (prev_handler == SIG_DFL) {
+        _exit(128 + sig);
+    }
+}
+static pthread_once_t g_exit_hooks_once = PTHREAD_ONCE_INIT;
+static void vael_install_exit_hooks(void) {
+    struct sigaction sa;
+    struct sigaction old_act;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = vael_perm_signal_handler;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = 0;
+    /* Never override an explicit SIG_IGN disposition: record it as the
+       previous action and leave the signal ignored. */
+    if (sigaction(SIGINT, NULL, &old_act) == 0 && old_act.sa_handler == SIG_IGN) {
+        g_prev_sigint_sa = old_act;
+    } else {
+        sigaction(SIGINT, &sa, &g_prev_sigint_sa);
+    }
+    if (sigaction(SIGTERM, NULL, &old_act) == 0 && old_act.sa_handler == SIG_IGN) {
+        g_prev_sigterm_sa = old_act;
+    } else {
+        sigaction(SIGTERM, &sa, &g_prev_sigterm_sa);
+    }
+    atexit(vael_perm_store_zero_all_on_exit);
+}
+static void vael_ensure_exit_hooks(void) {
+    pthread_once(&g_exit_hooks_once, vael_install_exit_hooks);
+}
+#endif
+
 
 
 /* Optional runtime-loaded libzstd: the host ops for node:zlib zstd use
@@ -908,6 +1040,7 @@ static uint32_t vael_perm_compute_quick_flags(const uint8_t *json, size_t len) {
 }
 
 uint64_t vael_core_perm_store_insert(const uint8_t *json, size_t len) {
+    vael_ensure_exit_hooks();
     uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);
     if (copy == NULL) {
         return 0;
@@ -918,6 +1051,7 @@ uint64_t vael_core_perm_store_insert(const uint8_t *json, size_t len) {
     uint32_t quick_flags = vael_perm_compute_quick_flags(copy, len);
 
     lock_store();
+    g_in_mutation = 1;
     size_t idx = g_cap;
     for (size_t i = 0; i < g_cap; i++) {
         if (g_slots[i].id == 0) {
@@ -929,7 +1063,9 @@ uint64_t vael_core_perm_store_insert(const uint8_t *json, size_t len) {
         size_t new_cap = g_cap == 0 ? 16 : g_cap * 2;
         PermSlot *grown = (PermSlot *)realloc(g_slots, new_cap * sizeof(PermSlot));
         if (grown == NULL) {
+            g_in_mutation = 0;
             unlock_store();
+            vael_secure_zero(copy, len);
             free(copy);
             return 0;
         }
@@ -942,10 +1078,12 @@ uint64_t vael_core_perm_store_insert(const uint8_t *json, size_t len) {
     if (g_next_id == 0) {
         g_next_id = 1;
     }
-    g_slots[idx].id = id;
-    g_slots[idx].data = copy;
-    g_slots[idx].len = len;
+    atomic_store_explicit(&g_slots[idx].len, (size_t)0, memory_order_release);
+    atomic_store_explicit(&g_slots[idx].data, copy, memory_order_release);
+    atomic_store_explicit(&g_slots[idx].len, len, memory_order_release);
     g_slots[idx].quick_flags = quick_flags;
+    g_slots[idx].id = id;
+    g_in_mutation = 0;
     unlock_store();
     return id;
 }
@@ -1003,19 +1141,71 @@ void vael_core_perm_store_remove(uint64_t slot_id) {
         return;
     }
     uint8_t *to_free = NULL;
+    size_t to_free_len = 0;
     lock_store();
+    g_in_mutation = 1;
     for (size_t i = 0; i < g_cap; i++) {
         if (g_slots[i].id == slot_id) {
             to_free = g_slots[i].data;
+            to_free_len = g_slots[i].len;
+            atomic_store_explicit(&g_slots[i].len, (size_t)0, memory_order_release);
+            atomic_store_explicit(&g_slots[i].data, (uint8_t *)NULL, memory_order_release);
             g_slots[i].id = 0;
-            g_slots[i].data = NULL;
-            g_slots[i].len = 0;
             g_slots[i].quick_flags = 0;
             break;
         }
     }
-    unlock_store();
+    /* Zeroize + free strictly inside the lock with g_in_mutation still
+       set, so a signal can never observe the freed buffer. */
+    vael_secure_zero(to_free, to_free_len);
     free(to_free);
+    g_in_mutation = 0;
+    unlock_store();
+}
+
+/* Replaces the payload stored under an existing slot id (used by the
+   pure-Blood secret vault blob, which must update in place). The old
+   buffer is zeroized before being freed. Returns 0 on success. */
+int32_t vael_core_perm_store_replace(uint64_t slot_id, const uint8_t *json, size_t len) {
+    if (slot_id == 0) {
+        return -1;
+    }
+    uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);
+    if (copy == NULL) {
+        return -1;
+    }
+    if (len > 0 && json != NULL) {
+        memcpy(copy, json, len);
+    }
+    uint8_t *to_free = NULL;
+    size_t to_free_len = 0;
+    lock_store();
+    g_in_mutation = 1;
+    for (size_t i = 0; i < g_cap; i++) {
+        if (g_slots[i].id == slot_id) {
+            to_free = g_slots[i].data;
+            to_free_len = g_slots[i].len;
+            atomic_store_explicit(&g_slots[i].len, (size_t)0, memory_order_release);
+            atomic_store_explicit(&g_slots[i].data, copy, memory_order_release);
+            atomic_store_explicit(&g_slots[i].len, len, memory_order_release);
+            g_slots[i].quick_flags = vael_perm_compute_quick_flags(copy, len);
+            break;
+        }
+    }
+    /* Zeroize + free strictly inside the lock with g_in_mutation still
+       set, so a signal can never observe a freed buffer. */
+    if (to_free != NULL) {
+        vael_secure_zero(to_free, to_free_len);
+        free(to_free);
+        g_in_mutation = 0;
+        unlock_store();
+        return 0;
+    }
+    vael_secure_zero(copy, len);
+    free(copy);
+    g_in_mutation = 0;
+    unlock_store();
+    return -1;
 }
 
 typedef struct {
@@ -1632,7 +1822,12 @@ static char *vael_spawn_copy_bytes(const uint8_t *p, size_t len) {
 
 static void vael_spawn_free_vec(char **vec, int32_t count) {
     if (vec == NULL) return;
-    for (int32_t i = 0; i < count; i++) free(vec[i]);
+    for (int32_t i = 0; i < count; i++) {
+        if (vec[i] != NULL) {
+            vael_secure_zero(vec[i], strlen(vec[i]));
+            free(vec[i]);
+        }
+    }
     free(vec);
 }
 
@@ -2269,6 +2464,8 @@ int32_t vael_core_spawn_sync(
     uint64_t res_id = vael_spawn_result_insert_locked(out_dyn.data, out_dyn.len, err_dyn.data, err_dyn.len);
     unlock_store();
     if (res_id == 0) {
+        vael_secure_zero(out_dyn.data, out_dyn.len);
+        vael_secure_zero(err_dyn.data, err_dyn.len);
         free(out_dyn.data);
         free(err_dyn.data);
         if (out_errno != NULL) *out_errno = ENOMEM;
@@ -2337,6 +2534,8 @@ int32_t vael_core_spawn_result_free(uint64_t res_id) {
     lock_store();
     for (size_t i = 0; i < g_spawn_result_cap; i++) {
         if (g_spawn_results[i].id == res_id) {
+            vael_secure_zero(g_spawn_results[i].out_data, g_spawn_results[i].out_len);
+            vael_secure_zero(g_spawn_results[i].err_data, g_spawn_results[i].err_len);
             free(g_spawn_results[i].out_data);
             free(g_spawn_results[i].err_data);
             g_spawn_results[i].out_data = NULL;

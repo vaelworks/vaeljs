@@ -34,6 +34,8 @@ Options:
   --deny-write        Deny filesystem writes
   --allow-env         Allow environment access
   --deny-env          Deny environment access
+  --secret-env <KEY>  Mark env var KEY as a secret at startup (repeatable;
+                      also --secret-env=<KEY>)
   --allow-net         Allow network access
   --deny-net          Deny network access
   --allow-run         Allow subprocess execution
@@ -608,6 +610,33 @@ priv fn inject_script_argv(rt: vaeljs.core.Runtime, argv: Vec<str>) needs { std.
             ""
         }
     }
+}
+
+/// Seals each `--secret-env` key's host env value into the runtime vault
+/// host-side (no JavaScript evaluation, so the plaintext never reaches
+/// the JS heap) before user code runs, so plain JS env access only sees
+/// the redacted handle. Keys absent from the host env are skipped.
+/// Returns `false` when sealing fails: the caller must refuse to start
+/// rather than run with a plaintext secret env var.
+priv fn inject_secret_env(rt: vaeljs.core.Runtime, keys: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Random, vaeljs.core.HostOps } {
+    let i: u64 = 0u64
+    while i < keys.len() {
+        let key = keys[i].clone()
+        if !key.is_empty() {
+            let val = std.sys.Env.var(key.clone()) ?? ""
+            if !val.is_empty() {
+                match (try rt.seal_env_secret(key.clone(), val.clone())) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("vjs: --secret-env sealing failed for a secret env key: ${std.text.show(e)}")
+                        return false
+                    },
+                }
+            }
+        }
+        i += 1u64
+    }
+    true
 }
 
 /// Reads the whole of stdin as UTF-8 source text for a `-` script run.
@@ -1666,6 +1695,7 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
     let node_globals = false
     let local_cjs_root = ""
     let seen_local_cjs_root = false
+    let secret_env_keys = Vec.new<str>()
     let after_dashdash = false
     let after_target_dashdash = false
     let start_idx: u64 = if is_eval || first == "run" { 1 } else { 0 }
@@ -1738,6 +1768,15 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.env = .AllowList { entries: list }
         } else if a == "--deny-env" {
             perms.env = .DenyAll
+        } else if a == "--secret-env" {
+            if i + 1 >= n {
+                std.sys.Stdio.eprintln("vjs: --secret-env requires an env var name argument")
+                return 2u8
+            }
+            secret_env_keys.push(raw_args.get(i + 1) ?? "")
+            i += 1
+        } else if a.starts_with("--secret-env=") {
+            secret_env_keys.push(str_suffix_from(a, 13u64))
         } else if a == "--allow-net" {
             perms.net = .AllowAll
         } else if a.starts_with("--allow-net=") {
@@ -1848,6 +1887,9 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 
     let is_stdin = !is_eval && target == "-"
     inject_script_argv(rt, build_script_argv("vjs", target, script_args))
+    if !inject_secret_env(rt, secret_env_keys) {
+        return 1u8
+    }
 
     if is_eval {
         if as_module || looks_like_esm(target) {

@@ -1274,3 +1274,358 @@ test "core runtime vael:template define registration is atomic (P2 review fix)" 
     }
 }
 
+test "core runtime secret env vault end-to-end (V85)" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/vael_v85_secret_core__${vaeljs.std.uuid_v4()?}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import * as env from "vael:os/env";
+            import * as proc from "node:process";
+            import { writeTextFileSync, readTextFileSync } from "vael:fs";
+            import { writeFileSync as nodeWriteFileSync, readFileSync as nodeReadFileSync } from "node:fs";
+            import { spawnSync } from "node:child_process";
+            import { cmd } from "vael:exec";
+            import { sprintf } from "vael:fmt";
+            import { seal, isSecret, withPlaintext, scrub, secretHeader } from "vael:secrets";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            const SECRET = "sk-live-supersecret-123456";
+            const handle = env.setSecret("API_KEY", SECRET);
+            check(isSecret(handle));
+            check(String(env.get("API_KEY")) === "********");
+            check(("" + env.get("API_KEY")) === "********");
+            check(JSON.stringify({ k: proc.env.API_KEY }) === '{"k":"********"}');
+            check(sprintf("%s", env.get("API_KEY")) === "********");
+            check(scrub("leak " + SECRET + " end") === "leak ******** end");
+            check(env.isSecret("API_KEY") === true);
+            check(env.meta("API_KEY").isSecret === true);
+            check(env.toRedactedObject().API_KEY === "********");
+            check(String(secretHeader("Bearer ", handle)) === "Bearer ********");
+            console.log(handle);
+            console.log({ k: handle });
+            console.log("raw " + SECRET);
+            let seen = "";
+            let heldBytes = null;
+            withPlaintext(handle, (bytes) => { heldBytes = bytes; seen = new TextDecoder().decode(bytes); });
+            check(seen === SECRET);
+            check(heldBytes !== null && heldBytes.every((b) => b === 0));
+            const loose = seal("tok-abcdef-999");
+            check(isSecret(loose));
+            check(String(loose) === "********");
+            writeTextFileSync("${dir}/fs.txt", env.get("API_KEY"));
+            check(readTextFileSync("${dir}/fs.txt") === SECRET);
+            nodeWriteFileSync("${dir}/nodefs.txt", proc.env.API_KEY);
+            check(nodeReadFileSync("${dir}/nodefs.txt", "utf8") === SECRET);
+            const childScript = 'printf %s "$$API_KEY" > ${dir}/child.txt; printf %s "$$API_KEY"';
+            const childRes = spawnSync("/bin/sh", ["-c", childScript], { encoding: "utf8", env: { API_KEY: env.get("API_KEY"), PATH: "/usr/bin:/bin" } });
+            check(childRes.status === 0);
+            check(nodeReadFileSync("${dir}/child.txt", "utf8") === SECRET);
+            check(childRes.stdout === "********");
+            const inheritRes = spawnSync("/bin/sh", ["-c", 'printf %s "$$API_KEY" > ${dir}/inherit.txt'], { encoding: "utf8" });
+            check(inheritRes.status === 0);
+            check(nodeReadFileSync("${dir}/inherit.txt", "utf8") === SECRET);
+            const execOut = cmd("/bin/sh", ["-c", 'printf %s "$$API_KEY" > ${dir}/exec.txt; printf %s "$$API_KEY"'], { env: { API_KEY: env.get("API_KEY") } }).execSync();
+            check(execOut.success === true);
+            check(nodeReadFileSync("${dir}/exec.txt", "utf8") === SECRET);
+            check(execOut.text() === "********");
+
+            export const out = failures;
+            """,
+            "secret_env.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+        }
+    }
+}
+
+test "core runtime dotenv vsh directives, vshp and secret clearing (V85b)" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/vael_v85b_secret_core__${vaeljs.std.uuid_v4()?}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import * as dotenv from "vael:dotenv";
+            import * as env from "vael:os/env";
+            import { writeTextFileSync } from "vael:fs";
+            import { seal, isSecret, protect, unprotect, clearAll } from "vael:secrets";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function throwsWith(fn, sub) {
+              try { fn(); } catch (e) { return String(e && e.message ? e.message : e).indexOf(sub) !== -1; }
+              return false;
+            }
+            function plainOf(h) { let s = ""; h.withPlaintext((b) => { s = new TextDecoder().decode(b); }); return s; }
+            const NL = String.fromCharCode(10);
+
+            const prot = protect("hello-token-123", { key: "correct horse", kdf: "hkdf" });
+            check(typeof prot === "string" && prot.startsWith("vshp1:"));
+            check(unprotect(prot, { key: "correct horse" }) === "hello-token-123");
+            const protBin = protect(new TextEncoder().encode("bin-data-9"), { key: "k1" });
+            check(protBin instanceof Uint8Array && protBin[0] === 0x56);
+            check(new TextDecoder().decode(unprotect(protBin, { key: "k1" })) === "bin-data-9");
+            check(unprotect("not-an-envelope") === "not-an-envelope");
+
+            const doc = dotenv.parseDocument(["# vsh:secret", 'MY_PW="s3cr3t-value-9"', "PLAIN=hi", ""].join(NL));
+            check(isSecret(doc.get("MY_PW")));
+            check(String(doc.get("MY_PW")) === "********");
+            check(plainOf(doc.get("MY_PW")) === "s3cr3t-value-9");
+            check(doc.get("PLAIN") === "hi");
+
+            const loaded = dotenv.load(["# vsh:secret", 'LD_PW="loaded-secret-1"'].join(NL), { override: true });
+            check(isSecret(loaded.LD_PW));
+            check(env.isSecret("LD_PW") === true);
+            check(String(env.get("LD_PW")) === "********");
+            check(plainOf(env.get("LD_PW")) === "loaded-secret-1");
+
+            const enc = protect("enc-value-77", { key: "k1", kdf: "hkdf" });
+            const rawB64 = enc.slice(6);
+            const forms = [rawB64, enc, "vsh:enc:v1:" + rawB64];
+            for (const form of forms) {
+              const d = dotenv.parseDocument("# vsh:encrypted secret" + NL + 'ENC_K="' + form + '"' + NL);
+              const h = d.get("ENC_K");
+              check(isSecret(h));
+              check(String(h) === "********");
+              check(unprotect(h, { key: "k1" }) === "enc-value-77");
+              const expected = "# vsh:encrypted secret" + NL + 'ENC_K="' + rawB64 + '"' + NL;
+              check(d.toString() === expected);
+              const stringified = dotenv.stringify({ ENC_K: h });
+              check(stringified.indexOf("# vsh:encrypted secret") !== -1 && stringified.indexOf(rawB64) !== -1);
+            }
+            const dHy = dotenv.parseDocument("# vsh:encrypted-secret" + NL + 'HY_K="' + rawB64 + '"' + NL);
+            check(isSecret(dHy.get("HY_K")));
+            const dKeep = dotenv.parseDocument(["# vsh:secret", "# ordinary note", 'KEEP_PW="keepme-123456"'].join(NL));
+            check(isSecret(dKeep.get("KEEP_PW")));
+            check(plainOf(dKeep.get("KEEP_PW")) === "keepme-123456");
+            const dBlank = dotenv.parseDocument(["# vsh:secret", "", 'BLANK_PW="plainval-1"'].join(NL));
+            check(dBlank.get("BLANK_PW") === "plainval-1");
+            check(!isSecret(dBlank.get("BLANK_PW")));
+            check(throwsWith(() => dotenv.parse("# vsh:encrypted secret" + NL + 'BAD_K="not-a-vshp"'), "dotenv: invalid encrypted secret for 'BAD_K' (expected base64 VSHP envelope)"));
+            check(throwsWith(() => dotenv.load("# vsh:encrypted secret" + NL + 'BAD2="AAAA"'), "dotenv: invalid encrypted secret for 'BAD2' (expected base64 VSHP envelope)"));
+
+            const loadedEnc = dotenv.load("# vsh:encrypted secret" + NL + 'ENC_LOAD="vsh:enc:v1:' + rawB64 + '"' + NL, { override: true, key: "k1" });
+            check(isSecret(loadedEnc.ENC_LOAD));
+            check(env.isSecret("ENC_LOAD") === true);
+            check(plainOf(env.get("ENC_LOAD")) === "enc-value-77");
+            const loadedFree = dotenv.load("# vsh:encrypted secret" + NL + 'ENC_FREE="' + rawB64 + '"' + NL, { override: true });
+            check(isSecret(loadedFree.ENC_FREE));
+            check(String(loadedFree.ENC_FREE) === "********");
+            check(unprotect(loadedFree.ENC_FREE, { key: "k1" }) === "enc-value-77");
+
+            const cs = seal("clearme-123456");
+            check(cs.isCleared === false);
+            cs.clear();
+            check(cs.isCleared === true);
+            check(throwsWith(() => cs.withPlaintext(() => {}), "VAEL_SECRET_CLEARED"));
+            check(throwsWith(() => cs.expose(), "VAEL_SECRET_CLEARED"));
+            check(throwsWith(() => writeTextFileSync("${dir}/cleared.txt", cs), "VAEL_SECRET_CLEARED"));
+            const ds = seal("dispose-777777");
+            if (typeof Symbol.dispose === "symbol") {
+              ds[Symbol.dispose]();
+              check(ds.isCleared === true);
+              check(throwsWith(() => ds.expose(), "VAEL_SECRET_CLEARED"));
+            }
+            ds.dispose();
+            check(ds.isCleared === true);
+            const envH = env.setSecret("CLEAR_KEY", "env-clear-777");
+            check(env.clearSecret("CLEAR_KEY") === true);
+            check(env.isSecret("CLEAR_KEY") === false);
+            check(throwsWith(() => envH.withPlaintext(() => {}), "VAEL_SECRET_CLEARED"));
+            const ca = seal("allclear-77777");
+            check(clearAll() === true);
+            check(ca.isCleared === true);
+            check(throwsWith(() => ca.withPlaintext(() => {}), "VAEL_SECRET_CLEARED"));
+            check(env.clearAllSecrets() === true);
+            const after = seal("after-clear-1");
+            check(plainOf(after) === "after-clear-1");
+
+            export const out = failures;
+            """,
+            "dotenv_vshp_clear.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+        }
+    }
+}
+
+test "core runtime secret regressions: keyBase64, corrupt envelopes, masking, bare mask (V85c)" {
+    provide { std.sys.Host } {
+        let dir = "/tmp/vael_v85c_core_regr_${vaeljs.std.uuid_v4()?}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import * as env from "vael:os/env";
+            import * as proc from "node:process";
+            import * as dotenv from "vael:dotenv";
+            import { readFileSync } from "node:fs";
+            import { spawnSync } from "node:child_process";
+            import { cmd } from "vael:exec";
+            import { seal, protect, unprotect, clearAll } from "vael:secrets";
+
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function throws(fn) { try { fn(); } catch { return true; } return false; }
+            function throwsWith(fn, sub) {
+              try { fn(); } catch (e) { return String(e && e.message ? e.message : e).indexOf(sub) !== -1; }
+              return false;
+            }
+            const NL = String.fromCharCode(10);
+
+            // opts.keyBase64 must round-trip identically to raw key bytes.
+            const keyBytes = new TextEncoder().encode("correct horse battery");
+            const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+            let keyB64 = "";
+            for (let i = 0; i < keyBytes.length; i += 3) {
+              const a = keyBytes[i]; const hasB = i + 1 < keyBytes.length; const hasC = i + 2 < keyBytes.length;
+              const b = hasB ? keyBytes[i + 1] : 0; const c = hasC ? keyBytes[i + 2] : 0;
+              keyB64 += B64.charAt(a >> 2) + B64.charAt(((a & 3) << 4) | (b >> 4));
+              keyB64 += hasB ? B64.charAt(((b & 15) << 2) | (c >> 6)) : "=";
+              keyB64 += hasC ? B64.charAt(c & 63) : "=";
+            }
+            const envA = protect("hello-token-123", { key: keyBytes, kdf: "hkdf" });
+            check(unprotect(envA, { keyBase64: keyB64 }) === "hello-token-123");
+            const envB = protect("hello-token-123", { keyBase64: keyB64, kdf: "hkdf" });
+            check(unprotect(envB, { key: keyBytes }) === "hello-token-123");
+            check(unprotect(envB, { keyB64: keyB64 }) === "hello-token-123");
+
+            // Corrupt prefixed envelopes throw instead of passing through.
+            check(throwsWith(() => unprotect("vshp1:bad"), "invalid VSHP envelope"));
+            check(throwsWith(() => unprotect("vsh:enc:v1:bad"), "invalid VSHP envelope"));
+            check(unprotect("not-an-envelope") === "not-an-envelope");
+
+            // opts.key on an envelope handle is honored (wrong key fails).
+            const protW = protect("wrap-token-123", { key: "right-key", kdf: "hkdf" });
+            const docW = dotenv.parseDocument("# vsh:encrypted secret" + NL + 'WRAP_K="' + protW.slice(6) + '"' + NL);
+            const hW = docW.get("WRAP_K");
+            check(throws(() => unprotect(hW, { key: "wrong-key" })));
+            check(unprotect(hW, { key: "right-key" }) === "wrap-token-123");
+
+            // env.has() sees secret keys; dotenv load respects them.
+            env.setSecret("HAS_KEY", "has-secret-123");
+            check(env.has("HAS_KEY") === true);
+            check(("HAS_KEY" in proc.env) === true);
+            check(Object.keys(proc.env).indexOf("HAS_KEY") !== -1);
+            check(Object.getOwnPropertyDescriptor(proc.env, "HAS_KEY") !== undefined);
+            dotenv.load("# vsh:secret" + NL + 'HAS_KEY="other-999"', { override: false });
+            let seenHas = "";
+            env.get("HAS_KEY").withPlaintext((b) => { seenHas = new TextDecoder().decode(b); });
+            check(seenHas === "has-secret-123");
+
+            // clearSecret must never fall through to plaintext OS env.
+            env.setSecret("PATH", "secret-path-value");
+            check(String(env.get("PATH")) === "********");
+            env.clearSecret("PATH");
+            check(env.get("PATH") === undefined);
+            check(proc.env.PATH === undefined);
+            check(globalThis.__vael_op(11, "PATH") === "");
+            check(Boolean(globalThis.__vael_op(12, "PATH")) === false);
+
+            // clearAll must never fall through either.
+            env.setSecret("CLRALL_KEY", "clrall-secret-1");
+            check(clearAll() === true);
+            check(env.get("CLRALL_KEY") === undefined);
+            check(proc.env.CLRALL_KEY === undefined);
+            check(globalThis.__vael_op(11, "CLRALL_KEY") === "");
+
+            // A bare "********" child env value is forwarded literally,
+            // never auto-decrypted into the sealed secret.
+            env.setSecret("MASK_KEY", "real-secret-mask-1");
+            const maskRes = spawnSync("/bin/sh", ["-c", 'printf %s "$$MASK_KEY" > ${dir}/mask.txt'], { encoding: "utf8", env: { MASK_KEY: "********", PATH: "/usr/bin:/bin" } });
+            check(maskRes.status === 0);
+            check(readFileSync("${dir}/mask.txt", "utf8") === "********");
+
+            // Cleared handles throw VAEL_SECRET_CLEARED in vael:exec.
+            const clearedH = seal("exec-clear-123");
+            clearedH.clear();
+            check(throwsWith(() => cmd("/bin/sh", ["-c", "true"], { env: { K: clearedH } }).execSync(), "VAEL_SECRET_CLEARED"));
+
+            export const out = failures;
+            """,
+            "secret_regressions.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+        }
+    }
+}
+
+test "core runtime deny-env blocks secret env ops and VAEL_SECRET_KEY fallback (V85c)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let perms = vaeljs.module_policy.Permissions {
+            read: .AllowAll,
+            write: .AllowAll,
+            env: .DenyAll,
+            net: .DenyAll,
+            run: .AllowAll,
+            ffi: false,
+        }
+        let rt = Runtime.new(perms)?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { protect, unprotect } from "vael:secrets";
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            function denied(fn) {
+              try { fn(); } catch (e) { return String(e && e.message ? e.message : e).indexOf("VAEL_PERMISSION_DENIED") !== -1; }
+              return false;
+            }
+            check(denied(() => globalThis.__vael_op(57, "is_env_secret", "PATH")));
+            check(denied(() => globalThis.__vael_op(57, "get_env_secret", "PATH")));
+            check(denied(() => globalThis.__vael_op(57, "list_env_secrets")));
+            check(denied(() => globalThis.__vael_op(57, "seal_env", "K", "v", "[]")));
+            check(denied(() => globalThis.__vael_op(57, "mark_env_ref", 1, "cap", "K")));
+            check(denied(() => globalThis.__vael_op(57, "unmark_env", "K")));
+            const env = protect("deny-token-123", { key: "env-key-xyz", kdf: "hkdf" });
+            let threw = false;
+            try { unprotect(env, {}); } catch { threw = true; }
+            check(threw);
+            export const out = failures;
+            """,
+            "deny_env_secrets.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
+
+test "core runtime seal_env_secret seals host-side without JS eval (V85c)" {
+    provide { std.sys.Host } {
+        provide { vaeljs.v8.Native, HostOps } {
+            let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+            defer rt.close()
+            rt.seal_env_secret("HOST_API_KEY", "host-sealed-777")?
+            let ns = rt.eval_module(
+                """
+                import * as env from "vael:os/env";
+                import { isSecret } from "vael:secrets";
+                let failures = 0;
+                function check(cond) { if (!cond) failures += 1; }
+                check(isSecret(env.get("HOST_API_KEY")));
+                check(String(env.get("HOST_API_KEY")) === "********");
+                check(env.has("HOST_API_KEY") === true);
+                check(globalThis.__vael_op(11, "HOST_API_KEY") === "");
+                check(Boolean(globalThis.__vael_op(12, "HOST_API_KEY")) === false);
+                let seen = "";
+                env.get("HOST_API_KEY").withPlaintext((b) => { seen = new TextDecoder().decode(b); });
+                check(seen === "host-sealed-777");
+                export const out = failures;
+                """,
+                "host_seal_env.mjs",
+            )?
+            assert(ns == "{\"out\":0}")
+        }
+    }
+}

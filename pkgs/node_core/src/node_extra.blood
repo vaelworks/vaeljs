@@ -3863,6 +3863,30 @@ function _envGetRaw(key) {
   } catch { return undefined; }
 }
 
+function _secretCoreP() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return undefined; }
+}
+function _op57P(sub, a, b, c) { return globalThis.__vael_op(57, sub, a, b, c); }
+function _isProcessSecret(k) {
+  try { return _op57P("is_env_secret", k) === "1"; } catch { return false; }
+}
+function _processSecretValue(k) {
+  const core = _secretCoreP();
+  if (!core) return undefined;
+  try {
+    const raw = _op57P("get_env_secret", k);
+    if (typeof raw !== "string" || raw === "") return undefined;
+    const parsed = JSON.parse(raw);
+    return core.makeSecret(parsed.id, parsed.cap, k, k, []);
+  } catch { return undefined; }
+}
+function _envGetDisplay(k) {
+  if (_isProcessSecret(k)) {
+    const sv = _processSecretValue(k);
+    if (sv !== undefined) return sv;
+  }
+  return _envGetRaw(k);
+}
 function _envHasRaw(key) {
   const viaVe = _veCall(() => _veHas(key));
   if (viaVe) return true;
@@ -3932,27 +3956,48 @@ function _isValidEnvDesc(desc) {
 export const env = new Proxy({}, {
   get(_t, prop) {
     if (typeof prop !== "string") return undefined;
-    return _envGetRaw(prop);
+    return _envGetDisplay(prop);
   },
   set(_t, prop, value) {
     if (typeof prop !== "string") return true;
     if (!_isValidEnvKey(prop)) return true;
+    const _core = _secretCoreP();
+    if (_core && _core.isSecret(value)) {
+      _core.assertNotCleared(value);
+      const _info = _core.info(value);
+      try { _op57P("mark_env_ref", _info.id, _info.cap, String(prop)); } catch {}
+      _SetAdd.call(_trackedKeys, prop);
+      _SetDelete.call(_deletedKeys, prop);
+      return true;
+    }
     const scrubbed = _scrubEnvValue(value);
     if (scrubbed === null) return true;
     _envSetRaw(prop, scrubbed);
+    try { _op57P("unmark_env", prop); } catch {}
     return true;
   },
   deleteProperty(_t, prop) {
     if (typeof prop !== "string") return true;
     _envDeleteRaw(prop);
+    try { _op57P("unmark_env", prop); } catch {}
     return true;
   },
   defineProperty(_t, prop, desc) {
     if (typeof prop !== "string") throw new TypeError("invalid env key");
     if (!_isValidEnvDesc(desc)) throw _codeErr(TypeError, "ERR_INVALID_ARG_TYPE", "invalid process.env property descriptor");
     if (_isValidEnvKey(prop)) {
-      const scrubbed = _scrubEnvValue(desc.value);
-      if (scrubbed !== null) _envSetRaw(prop, scrubbed);
+      const _core = _secretCoreP();
+      if (_core && _core.isSecret(desc.value)) {
+        _core.assertNotCleared(desc.value);
+        const _info = _core.info(desc.value);
+        try { _op57P("mark_env_ref", _info.id, _info.cap, String(prop)); } catch {}
+        _SetAdd.call(_trackedKeys, prop);
+        _SetDelete.call(_deletedKeys, prop);
+      } else {
+        const scrubbed = _scrubEnvValue(desc.value);
+        if (scrubbed !== null) _envSetRaw(prop, scrubbed);
+        try { _op57P("unmark_env", prop); } catch {}
+      }
     }
     return true;
   },
@@ -3966,7 +4011,7 @@ export const env = new Proxy({}, {
   getOwnPropertyDescriptor(_t, prop) {
     if (typeof prop !== "string") return undefined;
     if (!_envHasRaw(prop)) return undefined;
-    return { value: _envGetRaw(prop), writable: true, enumerable: true, configurable: true };
+    return { value: _envGetDisplay(prop), writable: true, enumerable: true, configurable: true };
   },
 });
 
@@ -6318,6 +6363,19 @@ function _readFileSyncImpl(path, opts) {
 export let readFileSync = _readFileSyncImpl;
 
 export function writeFileSync(path, data, opts) {
+  try {
+    const _secCore = globalThis[Symbol.for("vael.internal.secrets")];
+    if (_secCore && _secCore.isSecret(data)) {
+      const _info = _secCore.info(data);
+      const _append = Boolean(opts && (opts.flag === "a" || opts.append));
+      const _createNew = Boolean(opts && opts.flag === "wx");
+      globalThis.__vael_op(57, "fs_write_secret", _pathStr(path), _info.id, _info.cap, _append, _createNew);
+      return;
+    }
+  } catch (_secErr) {
+    const _core2 = (() => { try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return undefined; } })();
+    if (_core2 && _core2.isSecret(data)) throw _secErr;
+  }
   const p = _pathStr(path);
   if (opts === undefined && typeof path === "string" && ArrayBuffer.isView(data) && _symlinkReg.size === 0) {
     _checkLongName(p);
