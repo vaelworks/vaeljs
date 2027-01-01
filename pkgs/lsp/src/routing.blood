@@ -33,6 +33,7 @@ pub struct LspRoutingConfig {
     pub disable_paths: Vec<str>,
     pub fallback_cmd: Vec<str>,
     pub auto_fallback_ts: bool,
+    pub host_file_globs: Vec<str>,
 }
 
 /// Creates an empty routing configuration: no workspace root, no explicit
@@ -44,6 +45,7 @@ pub fn LspRoutingConfig.new() -> LspRoutingConfig {
         disable_paths: Vec.new<str>(),
         fallback_cmd: Vec.new<str>(),
         auto_fallback_ts: false,
+        host_file_globs: Vec.new<str>(),
     }
 }
 
@@ -363,7 +365,9 @@ priv fn is_vael_manifest_basename(base_lower: str) -> bool {
 ///
 /// `.vts`/`.vjs` and the manifest files (`vaeljs.jsonc`, `vaeljs.json`,
 /// `vael.jsonc`, `vael.json`) always route to Vael. For other TS/JS
-/// extensions, `disable_paths` wins, then a non-empty `enable_paths`
+/// extensions, `disable_paths` wins, then a matching
+/// `host_file_globs` entry (populated from discovered host packs) routes to
+/// Vael, then a non-empty `enable_paths`
 /// allow-list, then an ancestor manifest (walking up to `workspace_root`, or
 /// the filesystem root) or a `vael:` import in `source_opt`. When no fallback
 /// is configured (no `fallback_cmd` and `auto_fallback_ts` is false) any
@@ -386,6 +390,14 @@ pub fn route_uri(cfg: LspRoutingConfig, uri: str, source_opt: Option<str>) -> Ro
     }
     if any_route_entry_matches(path, cfg.disable_paths, cfg.workspace_root) {
         return .Fallback
+    }
+    if !cfg.host_file_globs.is_empty() {
+        let rel = host_rel_path_for(path.clone(), cfg.workspace_root)
+        for pat in cfg.host_file_globs.view_of() {
+            if matches_host_glob(pat, rel) {
+                return .Vael
+            }
+        }
     }
     if !cfg.enable_paths.is_empty() {
         if any_route_entry_matches(path, cfg.enable_paths, cfg.workspace_root) {

@@ -1,0 +1,1579 @@
+/// Static host-app LSP packs (`vjs-host.json`): discovery, safe `.d.ts`
+/// loading, glob matching, and `.d.ts` symbol extraction for `vjs lsp`.
+///
+/// A host pack is purely static metadata discovered from
+/// `<workspace_root>/.vael/lsp-hosts/<app>/vjs-host.json` (workspace-local,
+/// highest precedence) or from a user-wide `lsp-hosts` directory
+/// (`$VAEL_LSP_HOSTS_DIR`, then `$XDG_DATA_HOME/vael/lsp-hosts`, then
+/// `$HOME/.local/share/vael/lsp-hosts`, then
+/// `%LOCALAPPDATA%\\vael\\lsp-hosts`). No command or script named by a
+/// manifest is ever executed; every `types` path must stay lexically and
+/// (via `std.path.resolve`, following symlinks) physically inside its
+/// `<app>` directory.
+namespace vaeljs.lsp
+
+/// Maximum number of host packs loaded for one workspace (DoS cap).
+pub const MAX_HOST_PACKS: u64 = 64
+
+/// Maximum `vjs-host.json` manifest size accepted (1 MiB).
+pub const MAX_HOST_MANIFEST_BYTES: u64 = 1024 * 1024
+
+/// Maximum `.d.ts` file size accepted per referenced types file (4 MiB).
+pub const MAX_HOST_DTS_BYTES: u64 = 4 * 1024 * 1024
+
+/// Maximum brace expansions produced for one glob pattern (brace-bomb cap).
+pub const MAX_HOST_GLOB_EXPANSIONS: u64 = 64
+
+/// Maximum brace-group nesting depth expanded for one glob pattern
+/// (deeply nested groups such as `{{{{{{{{{{a}}}}}}}}}}` are rejected).
+pub const MAX_BRACE_DEPTH: u64 = 8
+
+/// One field/member of a host-pack global or `.d.ts` interface.
+@derive(Eq, Show)
+pub struct HostGlobalField {
+    pub name: str,
+    pub typ: str,
+    pub doc: str,
+}
+
+/// One ambient global declared by a host pack (manifest `globals` entry).
+@derive(Eq, Show)
+pub struct HostGlobal {
+    pub name: str,
+    pub typ: str,
+    pub doc: str,
+    pub fields: Vec<HostGlobalField>,
+}
+
+/// One exported symbol of a virtual module (manifest `exports` entry).
+@derive(Eq, Show)
+pub struct HostPackExport {
+    pub name: str,
+    pub kind: str,
+    pub signature: str,
+    pub doc: str,
+}
+
+/// One virtual module specifier (e.g. `"vaelget/sdk"`) from a manifest's
+/// `virtualModules` map. `types` is a safe relative `.d.ts` path inside the
+/// pack directory, or `""` when the entry is shorthand/doc-only or unsafe.
+@derive(Eq, Show)
+pub struct HostVirtualModule {
+    pub specifier: str,
+    pub types: str,
+    pub doc: str,
+    pub exports: Vec<HostPackExport>,
+}
+
+/// One JSON-schema association from a manifest's `schemas` array, stored for
+/// inspection and future JSON-schema hooks. `schema` is a safe relative path
+/// inside the pack directory, or `""` when absent/unsafe.
+@derive(Eq, Show)
+pub struct HostPackSchema {
+    pub file_match: Vec<str>,
+    pub schema: str,
+}
+
+/// One symbol extracted from a host-pack `.d.ts` file. `module_specifier` is
+/// `""` for ambient (global) symbols, or the `declare module "…"` specifier
+/// (or the manifest virtual module the file was loaded for) otherwise.
+/// `line`/`start_char`/`end_char` locate the declaration for go-to-definition.
+@derive(Eq, Show)
+pub struct HostDtsSymbol {
+    pub name: str,
+    pub kind: str,
+    pub signature: str,
+    pub doc: str,
+    pub module_specifier: str,
+    pub source_path: str,
+    pub line: u64,
+    pub start_char: u64,
+    pub end_char: u64,
+    pub fields: Vec<HostGlobalField>,
+}
+
+/// A loaded static host-app pack: one `<app>` directory's `vjs-host.json`
+/// plus the symbols extracted from its referenced `.d.ts` files.
+@derive(Eq, Show)
+pub struct HostPack {
+    pub name: str,
+    pub version: str,
+    pub dir: str,
+    pub manifest_path: str,
+    pub files: Vec<str>,
+    pub types: Vec<str>,
+    pub virtual_modules: Vec<HostVirtualModule>,
+    pub globals: Vec<HostGlobal>,
+    pub schemas: Vec<HostPackSchema>,
+    pub dts_symbols: Vec<HostDtsSymbol>,
+}
+
+// ---------------------------------------------------------------------------
+// Small string/path helpers (shared priv helpers from lsp.blood/routing.blood
+// such as `slice_str`, `is_ident_char`, `path_basename` are used directly).
+// ---------------------------------------------------------------------------
+
+/// Returns `s` with every backslash replaced by `/`.
+priv fn slash_path(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        out.push_byte(if b == '\\' { '/' } else { b })
+    }
+    out.to_str() ?? ""
+}
+
+/// Trims leading `./` prefixes and leading `/` separators from a glob path.
+priv fn strip_glob_prefixes(s: str) -> str {
+    let rest = s.clone()
+    while rest.starts_with("./") {
+        rest = slice_str(rest, 2, rest.len())
+    }
+    while rest.starts_with("/") {
+        rest = slice_str(rest, 1, rest.len())
+    }
+    rest.clone()
+}
+
+/// Splits a `/`-separated path into non-empty segments.
+priv fn slash_segments(p: str) -> Vec<str> {
+    let segs = Vec.new<str>()
+    let clean = strip_glob_prefixes(slash_path(p))
+    let start: u64 = 0
+    for i in 0..clean.len() {
+        if clean.byte(i) == '/' {
+            if i > start {
+                segs.push(slice_str(clean, start, i))
+            }
+            start = i + 1
+        }
+    }
+    if clean.len() > start {
+        segs.push(slice_str(clean, start, clean.len()))
+    }
+    segs
+}
+
+/// Returns `true` when `s` contains a NUL byte.
+priv fn has_nul_byte(s: str) -> bool {
+    for i in 0..s.len() {
+        if s.byte(i) == 0u8 {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Safe relative paths: every types/schema path must stay inside <app>.
+// ---------------------------------------------------------------------------
+
+/// Lexical safety check for a manifest-relative path: rejects empty paths,
+/// absolute paths (POSIX `/…` and Windows `C:…`/`C:/…`), backslashes, NUL,
+/// and any `.` or `..` segment. Callers loading from disk must additionally
+/// pass [`resolve_contained_host_path`], which follows symlinks via
+/// `std.path.resolve` and fails closed on resolution errors.
+pub fn is_safe_host_relative_path(rel: str) -> bool {
+    if rel.is_empty() || has_nul_byte(rel) {
+        return false
+    }
+    for i in 0..rel.len() {
+        if rel.byte(i) == '\\' {
+            return false
+        }
+    }
+    if rel.starts_with("/") {
+        return false
+    }
+    if rel.len() >= 2 && rel.byte(1) == ':' {
+        let drive = rel.byte(0)
+        if (drive >= 'a' && drive <= 'z') || (drive >= 'A' && drive <= 'Z') {
+            return false
+        }
+    }
+    let normed = std.path.normalize(rel)
+    if normed == "." || normed == ".." || normed.starts_with("../") || normed.starts_with("/") {
+        return false
+    }
+    for seg in slash_segments(rel).view_of() {
+        if seg == "." || seg == ".." {
+            return false
+        }
+    }
+    true
+}
+
+/// Resolves `rel` inside `base_dir` following symlinks (`std.path.resolve`)
+/// and returns the canonical candidate path when it stays strictly inside
+/// the canonical `base_dir` (`"$base_r/"` child prefix; the filesystem root
+/// `/` holds every non-root path). Returns `.None` when
+/// `rel` is not a safe relative path (see [`is_safe_host_relative_path`]) or
+/// when either resolution fails — resolution failures fail closed, never
+/// falling back to a lexical guess.
+pub fn resolve_contained_host_path(base_dir: str, rel: str) -> Option<str> needs { std.sys.Fs } {
+    if !is_safe_host_relative_path(rel) {
+        return .None
+    }
+    let base_res: Option<str> = try {
+        .Some(std.path.resolve(base_dir)?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(base_r) = base_res else {
+        return .None
+    }
+    let cand_res: Option<str> = try {
+        .Some(std.path.resolve(std.path.join(base_dir, rel))?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+    }
+    let .Some(cand_r) = cand_res else {
+        return .None
+    }
+    if base_r == "/" {
+        if cand_r == "/" {
+            return .None
+        }
+        return .Some(cand_r)
+    }
+    if cand_r.starts_with("$base_r/") {
+        return .Some(cand_r)
+    }
+    .None
+}
+
+/// Returns `true` when `rel` resolves (following symlinks) strictly inside
+/// `app_dir` — equivalently, when [`resolve_contained_host_path`] succeeds.
+pub fn host_path_is_contained(app_dir: str, rel: str) -> bool needs { std.sys.Fs } {
+    resolve_contained_host_path(app_dir, rel).is_some()
+}
+
+// ---------------------------------------------------------------------------
+// Glob matching: braces, `*`, `**`, `?` against rel path and basename.
+// ---------------------------------------------------------------------------
+
+/// Recursive worker for [`expand_braces`]; appends at most
+/// `MAX_HOST_GLOB_EXPANSIONS` expansions to `out` and returns early (without
+/// emitting the pattern) once brace nesting exceeds `MAX_BRACE_DEPTH`.
+priv fn expand_braces_into(pattern: str, mut out: Vec<str>, nesting: u64) {
+    if nesting > MAX_BRACE_DEPTH {
+        return
+    }
+    if out.len() >= MAX_HOST_GLOB_EXPANSIONS {
+        return
+    }
+    let open_at: Option<u64> = .None
+    for i in 0..pattern.len() {
+        if pattern.byte(i) == '{' {
+            open_at = .Some(i)
+            break
+        }
+    }
+    let .Some(open_i) = open_at else {
+        out.push(pattern.clone())
+        return
+    }
+    let close_at: Option<u64> = .None
+    let depth: u32 = 0u32
+    for i in open_i..pattern.len() {
+        let b = pattern.byte(i)
+        if b == '{' {
+            depth += 1u32
+        } else if b == '}' {
+            depth -= 1u32
+            if depth == 0u32 {
+                close_at = .Some(i)
+                break
+            }
+        }
+    }
+    let .Some(close_i) = close_at else {
+        out.push(pattern.clone())
+        return
+    }
+    let inner = slice_str(pattern, open_i + 1, close_i)
+    let alts = Vec.new<str>()
+    let alt_start: u64 = 0
+    let inner_depth: u32 = 0u32
+    for i in 0..inner.len() {
+        let b = inner.byte(i)
+        if b == '{' {
+            inner_depth += 1u32
+        } else if b == '}' {
+            if inner_depth > 0u32 { inner_depth -= 1u32 }
+        } else if b == ',' && inner_depth == 0u32 {
+            alts.push(slice_str(inner, alt_start, i))
+            alt_start = i + 1
+        }
+    }
+    alts.push(slice_str(inner, alt_start, inner.len()))
+    let prefix = slice_str(pattern, 0, open_i)
+    let suffix = slice_str(pattern, close_i + 1, pattern.len())
+    for alt in alts.view_of() {
+        if out.len() >= MAX_HOST_GLOB_EXPANSIONS {
+            return
+        }
+        let combined = "$prefix$alt$suffix"
+        expand_braces_into(combined, mut out, nesting + 1u64)
+    }
+}
+
+/// Expands every `{a,b,c}` brace group in `pattern`, bounded to
+/// `MAX_HOST_GLOB_EXPANSIONS` results and `MAX_BRACE_DEPTH` nesting so a
+/// hostile pattern cannot brace-bomb the server. Nested groups are expanded
+/// recursively; patterns nested deeper than the cap expand to nothing.
+pub fn expand_braces(pattern: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    expand_braces_into(pattern, mut out, 0)
+    out
+}
+
+/// Expands brace groups in a host glob `pattern` (see [`expand_braces`]).
+pub fn expand_host_glob(pattern: str) -> Vec<str> {
+    expand_braces(pattern)
+}
+
+/// Matches one path segment against a pattern segment where `*` matches any
+/// run of characters within the segment and `?` matches one character.
+priv fn segment_wildcard_match(pat: str, text: str) -> bool {
+    let p: u64 = 0
+    let t: u64 = 0
+    let star_p: Option<u64> = .None
+    let star_t: u64 = 0
+    while t < text.len() {
+        if p < pat.len() && (pat.byte(p) == '?' || pat.byte(p) == text.byte(t)) {
+            p += 1
+            t += 1
+        } else if p < pat.len() && pat.byte(p) == '*' {
+            star_p = .Some(p)
+            star_t = t
+            p += 1
+        } else if star_p is .Some(sp) {
+            p = sp + 1
+            star_t += 1
+            t = star_t
+        } else {
+            return false
+        }
+    }
+    while p < pat.len() && pat.byte(p) == '*' {
+        p += 1
+    }
+    p == pat.len()
+}
+
+/// Collapses runs of consecutive `**` pattern segments into one: `**/**`
+/// matches exactly what a single `**` matches, without the extra states.
+priv fn collapse_star_segments(pat_segs: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for seg in pat_segs.view_of() {
+        if seg == "**" && !out.is_empty() && (out.get_cloned(out.len() - 1) ?? "") == "**" {
+            continue
+        }
+        out.push(seg.clone())
+    }
+    out
+}
+
+/// Iterative DP segment matcher: `**` consumes zero or more whole segments.
+/// Runs in `O(P*S)` time with no exponential backtracking, so patterns like
+/// `**/**/**/**/**/**/x` against long non-matching paths stay fast. `prev`
+/// holds, per path prefix length, whether the pattern prefix consumed so
+/// far matches it; each pattern segment folds one row into the next.
+priv fn match_glob_segments(pat_segs: Vec<str>, path_segs: Vec<str>) -> bool {
+    let pats = collapse_star_segments(pat_segs)
+    let prev = Vec.new<bool>()
+    for si in 0..(path_segs.len() + 1) {
+        prev.push(si == 0)
+    }
+    for pi in 0..pats.len() {
+        let seg = pats.get_cloned(pi) ?? ""
+        let cur = Vec.new<bool>()
+        for si in 0..(path_segs.len() + 1) {
+            if seg == "**" {
+                let hit = (prev.get_cloned(si) ?? false) || (si > 0 && (cur.get_cloned(si - 1) ?? false))
+                cur.push(hit)
+            } else if si == 0 {
+                cur.push(false)
+            } else {
+                let text_seg = path_segs.get_cloned(si - 1) ?? ""
+                cur.push((prev.get_cloned(si - 1) ?? false) && segment_wildcard_match(seg, text_seg))
+            }
+        }
+        prev = cur
+    }
+    prev.get_cloned(path_segs.len()) ?? false
+}
+
+/// Matches `pattern` against one already-brace-expanded candidate path.
+priv fn glob_expansion_matches(expanded: str, rel_path: str) -> bool {
+    let pat_segs = slash_segments(expanded)
+    if pat_segs.is_empty() {
+        return false
+    }
+    let path_segs = slash_segments(rel_path)
+    if match_glob_segments(pat_segs, path_segs) {
+        return true
+    }
+    if !expanded.contains("/") && !path_segs.is_empty() {
+        let base = path_segs.get_cloned(path_segs.len() - 1) ?? ""
+        return segment_wildcard_match(slash_segments(expanded).get_cloned(0) ?? "", base)
+    }
+    false
+}
+
+/// Returns `true` when glob `pattern` matches workspace-relative `rel_path`.
+///
+/// Supports brace expansion (`{a,b}`, capped at `MAX_HOST_GLOB_EXPANSIONS`),
+/// `*` (single segment), `**` (zero or more segments), and `?` (single
+/// non-`/` character). When the (expanded) pattern contains no `/` it also
+/// matches against the basename of `rel_path`, so `vpkg.{vts,vjs}` matches
+/// both `vpkg.vts` and `scripts/vpkg.vts`.
+pub fn matches_host_glob(pattern: str, rel_path: str) -> bool {
+    if pattern.is_empty() || has_nul_byte(pattern) {
+        return false
+    }
+    let clean_pat = strip_glob_prefixes(slash_path(pattern))
+    let clean_rel = strip_glob_prefixes(slash_path(rel_path))
+    for expanded in expand_braces(clean_pat).view_of() {
+        if glob_expansion_matches(expanded, clean_rel) {
+            return true
+        }
+    }
+    false
+}
+
+/// Computes the workspace-relative path used for host-pack activation:
+/// `path_or_uri` may be a `file:` URI or a filesystem path; when it sits
+/// under `workspace_root` the root prefix is stripped.
+pub fn host_rel_path_for(path_or_uri: str, workspace_root: Option<str>) -> str {
+    let path = if path_or_uri.starts_with("file:") {
+        uri_to_path(path_or_uri)
+    } else {
+        normalize_route_path(slash_path(path_or_uri))
+    }
+    let .Some(root_raw) = workspace_root else {
+        return path
+    }
+    let root = normalize_route_path(root_raw)
+    if root.is_empty() || root == "/" {
+        return path
+    }
+    if path == root {
+        return ""
+    }
+    if path.starts_with("$root/") {
+        return slice_str(path, root.len() + 1, path.len())
+    }
+    path
+}
+
+/// Returns `true` when `pack` is active for `path_or_uri` under
+/// `workspace_root`: a pack with no `files` globs is active for every
+/// VaelJS document; otherwise any `files` glob must match the
+/// workspace-relative path (or basename for slash-free patterns).
+pub fn host_pack_matches(pack: HostPack, workspace_root: Option<str>, path_or_uri: str) -> bool {
+    if pack.files.is_empty() {
+        return true
+    }
+    let rel = host_rel_path_for(path_or_uri, workspace_root)
+    for pat in pack.files.view_of() {
+        if matches_host_glob(pat, rel) {
+            return true
+        }
+    }
+    false
+}
+
+/// Returns `true` when this pack is active for `uri` (see
+/// [`host_pack_matches`]).
+pub fn HostPack.is_active_for(pack: HostPack, workspace_root: Option<str>, uri: str) -> bool {
+    host_pack_matches(pack, workspace_root, uri)
+}
+
+/// Filters `packs` down to those active for `uri` under `workspace_root`.
+pub fn active_host_packs(packs: Vec<HostPack>, workspace_root: Option<str>, uri: str) -> Vec<HostPack> {
+    let out = Vec.new<HostPack>()
+    for pack in packs.view_of() {
+        if host_pack_matches(pack, workspace_root, uri) {
+            out.push(pack.clone())
+        }
+    }
+    out
+}
+
+/// Collects the deduplicated `files` globs of `packs` in discovery order,
+/// for `LspRoutingConfig.host_file_globs`.
+pub fn host_file_globs_for_packs(packs: Vec<HostPack>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for pack in packs.view_of() {
+        for pat in pack.files.view_of() {
+            if !pat.is_empty() && !out.contains(pat.clone()) {
+                out.push(pat.clone())
+            }
+        }
+    }
+    out
+}
+
+/// Converts a filesystem path to a `file://` URI, percent-encoding spaces
+/// and the URI delimiters `#`/`?` (all other bytes pass through).
+pub fn path_to_file_uri(path: str) -> str {
+    let slashed = slash_path(path)
+    let body = if slashed.starts_with("/") {
+        slashed.clone()
+    } else {
+        "/$slashed"
+    }
+    let out = std.bytes.Bytes.with_capacity(body.len() + 7)
+    out.push_str("file://")
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if b == ' ' {
+            out.push_str("%20")
+        } else if b == '#' {
+            out.push_str("%23")
+        } else if b == '?' {
+            out.push_str("%3F")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.to_str() ?? body.clone()
+}
+
+// ---------------------------------------------------------------------------
+// JSON manifest parsing (hand-rolled over the shared priv JSON helpers).
+// ---------------------------------------------------------------------------
+
+/// Scans a balanced `{…}`/`[…]` region starting at `start` in `text`,
+/// skipping string literals; returns the exclusive end index.
+priv fn scan_balanced_at(text: str, start: u64) -> Option<u64> {
+    if start >= text.len() {
+        return .None
+    }
+    let open = text.byte(start)
+    let close: u8 = if open == '{' { '}' } else if open == '[' { ']' } else { return .None }
+    let depth: u32 = 0u32
+    let i = start
+    while i < text.len() {
+        let b = text.byte(i)
+        if b == '"' {
+            match scan_string_end(text, i) {
+                .Some(end) => {
+                    i = end
+                    continue
+                }
+                .None => return .None,
+            }
+        }
+        if b == open {
+            depth += 1u32
+        } else if b == close {
+            depth -= 1u32
+            if depth == 0u32 {
+                return .Some(i + 1)
+            }
+        }
+        i += 1
+    }
+    .None
+}
+
+/// Extracts the raw `[...]` text of a depth-1 array field, if present.
+priv fn manifest_array_text(json: str, key: str) -> Option<str> {
+    let .Some(pos) = find_json_value_start_at_depth(json, key, .Some(1u32)) else {
+        return .None
+    }
+    if pos >= json.len() || json.byte(pos) != '[' {
+        return .None
+    }
+    match scan_balanced_at(json, pos) {
+        .Some(end) => .Some(slice_str(json, pos, end)),
+        .None => .None,
+    }
+}
+
+/// Splits a JSON array text into its raw `{…}` element substrings.
+priv fn manifest_object_items(array_text: str) -> Vec<str> {
+    let items = Vec.new<str>()
+    let i: u64 = 0
+    while i < array_text.len() {
+        let b = array_text.byte(i)
+        if b == '"' {
+            match scan_string_end(array_text, i) {
+                .Some(end) => {
+                    i = end
+                    continue
+                }
+                .None => break,
+            }
+        }
+        if b == '{' {
+            match scan_balanced_at(array_text, i) {
+                .Some(end) => {
+                    items.push(slice_str(array_text, i, end))
+                    i = end
+                    continue
+                }
+                .None => break,
+            }
+        }
+        i += 1
+    }
+    items
+}
+
+/// Reads a depth-1 string field from a manifest/object text, trying each key.
+priv fn manifest_str_field(obj: str, keys: [str]) -> str {
+    for key in keys {
+        if extract_json_str_field_at_depth(obj, key, 1u32) is .Some(v) {
+            return v
+        }
+    }
+    ""
+}
+
+/// Reads a depth-1 string-array field (`files`, `types`, `fileMatch`, …).
+priv fn manifest_str_array(obj: str, keys: [str]) -> Vec<str> {
+    for key in keys {
+        if extract_string_array_field_at_depth(obj, key, .Some(1u32)) is .Some(v) {
+            return v
+        }
+    }
+    Vec.new<str>()
+}
+
+/// Parses a `fields`/`exports`-style array of small objects with
+/// `name`/`type`/`doc` string fields into field records.
+priv fn parse_manifest_fields(obj: str) -> Vec<HostGlobalField> {
+    let fields = Vec.new<HostGlobalField>()
+    let .Some(arr) = manifest_array_text(obj, "fields") else {
+        return fields
+    }
+    for item in manifest_object_items(arr).view_of() {
+        let name = manifest_str_field(item, ["name"])
+        if name.is_empty() {
+            continue
+        }
+        let typ = manifest_str_field(item, ["type", "typ", "typeName"])
+        let doc = manifest_str_field(item, ["doc", "description"])
+        let dup = fields.contains(HostGlobalField { name: name.clone(), typ: typ.clone(), doc: doc.clone() })
+        if !dup {
+            fields.push(HostGlobalField { name, typ, doc })
+        }
+    }
+    fields
+}
+
+/// Parses one virtual-module `exports` array into export records.
+priv fn parse_manifest_exports(obj: str) -> Vec<HostPackExport> {
+    let exports = Vec.new<HostPackExport>()
+    let .Some(arr) = manifest_array_text(obj, "exports") else {
+        return exports
+    }
+    for item in manifest_object_items(arr).view_of() {
+        let name = manifest_str_field(item, ["name"])
+        if name.is_empty() {
+            continue
+        }
+        let kind = manifest_str_field(item, ["kind"])
+        if kind.is_empty() {
+            if extract_json_u64_field(item, "kind") is .Some(n) {
+                let buf = std.bytes.Bytes.new()
+                buf.push_u64(n)
+                kind = buf.to_str() ?? ""
+            }
+        }
+        let signature = manifest_str_field(item, ["signature", "sig"])
+        let doc = manifest_str_field(item, ["doc", "description"])
+        exports.push(HostPackExport { name, kind, signature, doc })
+    }
+    exports
+}
+
+/// Parses the `virtualModules` (or `virtual_modules`) map of a manifest.
+priv fn parse_manifest_virtual_modules(json: str) -> Vec<HostVirtualModule> {
+    let modules = Vec.new<HostVirtualModule>()
+    let obj_opt: Option<str> = match extract_json_object_field_at_depth(json, "virtualModules", 1u32) {
+        .Some(o) => .Some(o),
+        .None => extract_json_object_field_at_depth(json, "virtual_modules", 1u32),
+    }
+    let .Some(obj) = obj_opt else {
+        return modules
+    }
+    let i: u64 = 0
+    while i < obj.len() {
+        while i < obj.len() && (is_json_ws(obj.byte(i)) || obj.byte(i) == ',') {
+            i += 1
+        }
+        if i >= obj.len() {
+            break
+        }
+        if obj.byte(i) == '}' {
+            break
+        }
+        if obj.byte(i) != '"' {
+            i += 1
+            continue
+        }
+        let .Some(spec) = extract_json_str_at(obj, i) else {
+            break
+        }
+        match scan_string_end(obj, i) {
+            .Some(end) => i = end,
+            .None => break,
+        }
+        while i < obj.len() && is_json_ws(obj.byte(i)) {
+            i += 1
+        }
+        if i < obj.len() && obj.byte(i) == ':' {
+            i += 1
+        }
+        while i < obj.len() && is_json_ws(obj.byte(i)) {
+            i += 1
+        }
+        if i >= obj.len() {
+            break
+        }
+        if obj.byte(i) == '"' {
+            match extract_json_str_at(obj, i) {
+                .Some(types_path) => {
+                    let safe_types = if is_safe_host_relative_path(types_path) { types_path } else { "" }
+                    modules.push(HostVirtualModule {
+                        specifier: spec.clone(),
+                        types: safe_types,
+                        doc: "",
+                        exports: Vec.new<HostPackExport>(),
+                    })
+                }
+                .None => {},
+            }
+            match scan_string_end(obj, i) {
+                .Some(end) => i = end,
+                .None => break,
+            }
+        } else if obj.byte(i) == '{' {
+            match scan_balanced_at(obj, i) {
+                .Some(end) => {
+                    let val = slice_str(obj, i, end)
+                    i = end
+                    let raw_types = manifest_str_field(val.clone(), ["types", "type", "dts"])
+                    let safe_types = if is_safe_host_relative_path(raw_types.clone()) { raw_types } else { "" }
+                    modules.push(HostVirtualModule {
+                        specifier: spec.clone(),
+                        types: safe_types,
+                        doc: manifest_str_field(val.clone(), ["doc", "description"]),
+                        exports: parse_manifest_exports(val),
+                    })
+                }
+                .None => break,
+            }
+        } else {
+            while i < obj.len() && obj.byte(i) != ',' && obj.byte(i) != '}' {
+                i += 1
+            }
+        }
+    }
+    modules
+}
+
+/// Parses the `globals` array of a manifest.
+priv fn parse_manifest_globals(json: str) -> Vec<HostGlobal> {
+    let globals = Vec.new<HostGlobal>()
+    let .Some(arr) = manifest_array_text(json, "globals") else {
+        return globals
+    }
+    for item in manifest_object_items(arr).view_of() {
+        let name = manifest_str_field(item, ["name"])
+        if name.is_empty() {
+            continue
+        }
+        globals.push(HostGlobal {
+            name,
+            typ: manifest_str_field(item, ["type", "typ", "typeName"]),
+            doc: manifest_str_field(item, ["doc", "description"]),
+            fields: parse_manifest_fields(item),
+        })
+    }
+    globals
+}
+
+/// Parses the optional `schemas` array of a manifest.
+priv fn parse_manifest_schemas(json: str) -> Vec<HostPackSchema> {
+    let schemas = Vec.new<HostPackSchema>()
+    let .Some(arr) = manifest_array_text(json, "schemas") else {
+        return schemas
+    }
+    for item in manifest_object_items(arr).view_of() {
+        let file_match = manifest_str_array(item, ["fileMatch", "file_match", "files"])
+        let raw_schema = manifest_str_field(item, ["schema"])
+        let safe_schema = if is_safe_host_relative_path(raw_schema.clone()) { raw_schema } else { "" }
+        if file_match.is_empty() && safe_schema.is_empty() {
+            continue
+        }
+        schemas.push(HostPackSchema { file_match, schema: safe_schema })
+    }
+    schemas
+}
+
+/// Parses `vjs-host.json` text for the pack directory `app_dir` without
+/// touching the filesystem: unsafe (absolute/`..`/backslash/NUL) `types`,
+/// virtual-module `types`, and `schemas[].schema` paths are dropped
+/// lexically. Returns `.None` for over-cap or non-object text. Use
+/// [`load_host_pack_at`] for the symlink-aware, `.d.ts`-loading variant.
+pub fn parse_host_pack_manifest(text: str, app_dir: str, manifest_path: str) -> Option<HostPack> {
+    if text.len() > MAX_HOST_MANIFEST_BYTES {
+        return .None
+    }
+    let trimmed = text.trim()
+    if !trimmed.starts_with("{") {
+        return .None
+    }
+    let default_name = path_basename(normalize_route_path(app_dir))
+    let name = manifest_str_field(text, ["name"])
+    if name.is_empty() {
+        name = default_name
+    }
+    let files_raw = manifest_str_array(text, ["files"])
+    let files = Vec.new<str>()
+    for pat in files_raw.view_of() {
+        if !pat.is_empty() && !has_nul_byte(pat) {
+            files.push(pat.clone())
+        }
+    }
+    let types_raw = manifest_str_array(text, ["types"])
+    let types = Vec.new<str>()
+    for rel in types_raw.view_of() {
+        if is_safe_host_relative_path(rel) {
+            types.push(rel.clone())
+        }
+    }
+    .Some(HostPack {
+        name,
+        version: manifest_str_field(text, ["version"]),
+        dir: app_dir.clone(),
+        manifest_path: manifest_path.clone(),
+        files,
+        types,
+        virtual_modules: parse_manifest_virtual_modules(text),
+        globals: parse_manifest_globals(text),
+        schemas: parse_manifest_schemas(text),
+        dts_symbols: Vec.new<HostDtsSymbol>(),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// `.d.ts` extraction: declare module blocks, ambient globals, interfaces.
+// ---------------------------------------------------------------------------
+
+/// Open `declare module`/`declare global` block context during extraction.
+priv struct DtsBlockCtx {
+    spec: str,
+    base_depth: i64,
+}
+
+/// Cleans one JSDoc comment line: strips `/**`, `/*`, `//`, a trailing
+/// `*/`, and a leading `*`. The trailing `*/` is stripped first so a
+/// standalone closing line (` */`) cleans to `""`, not `"/"`.
+priv fn clean_dts_doc_line(line: str) -> str {
+    let rest = line.trim()
+    if rest.starts_with("/**") {
+        rest = slice_str(rest, 3, rest.len())
+    } else if rest.starts_with("/*") {
+        rest = slice_str(rest, 2, rest.len())
+    } else if rest.starts_with("//") {
+        rest = slice_str(rest, 2, rest.len())
+    }
+    if rest.ends_with("*/") {
+        rest = slice_str(rest, 0, rest.len() - 2)
+    }
+    if rest.starts_with("*") {
+        rest = slice_str(rest, 1, rest.len())
+    }
+    rest.trim().clone()
+}
+
+/// Joins collected JSDoc lines with single spaces.
+priv fn join_dts_doc(parts: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for part in parts.view_of() {
+        if part.is_empty() {
+            continue
+        }
+        if !out.is_empty() {
+            out.push_byte(' ')
+        }
+        out.push_str(part)
+    }
+    out.to_str() ?? ""
+}
+
+/// Net brace delta of one source line, ignoring braces inside string
+/// literals and trailing `//` comments.
+priv fn dts_brace_delta(line: str) -> i64 {
+    let delta: i64 = 0
+    let quote: u8 = 0u8
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if quote != 0u8 {
+            if b == '\\' && i + 1 < line.len() {
+                i += 2
+                continue
+            }
+            if b == quote {
+                quote = 0u8
+            }
+            i += 1
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            quote = b
+        } else if b == '/' && i + 1 < line.len() && line.byte(i + 1) == '/' {
+            break
+        } else if b == '{' {
+            delta += 1
+        } else if b == '}' {
+            delta -= 1
+        }
+        i += 1
+    }
+    delta
+}
+
+/// Reads the first identifier at or after `pos` (skipping spaces/tabs);
+/// returns `(name, start, end)` or `.None`.
+priv fn dts_read_ident(s: str, pos: u64) -> Option<(str, u64, u64)> {
+    let start0 = skip_spaces(s, pos)
+    if start0 >= s.len() || !is_ident_start(s.byte(start0)) {
+        return .None
+    }
+    let end = start0 + 1
+    while end < s.len() && is_ident_char(s.byte(end)) {
+        end += 1
+    }
+    .Some((slice_str(s, start0, end), start0, end))
+}
+
+/// Parses one interface/class member segment (`pkg: string`, `fetch(): T`)
+/// into a field record, skipping leading member modifiers.
+priv fn parse_dts_field_segment(segment: str) -> Option<HostGlobalField> {
+    let seg = segment.trim().clone()
+    if seg.is_empty() || seg.starts_with("//") {
+        return .None
+    }
+    if seg.ends_with(";") || seg.ends_with(",") {
+        seg = slice_str(seg, 0, seg.len() - 1).trim().clone()
+    }
+    let pos: u64 = 0
+    loop {
+        match dts_read_ident(seg, pos) {
+            .Some((word, _ws, we)) => {
+                if word == "readonly" || word == "public" || word == "private" || word == "protected" || word == "static" || word == "abstract" || word == "declare" {
+                    pos = we
+                    continue
+                }
+                if word == "async" || word == "get" || word == "set" {
+                    let next = skip_spaces(seg, we)
+                    if next < seg.len() && is_ident_start(seg.byte(next)) {
+                        pos = we
+                        continue
+                    }
+                }
+                break
+            }
+            .None => return .None,
+        }
+    }
+    let .Some((name, _ns, name_end)) = dts_read_ident(seg, pos) else {
+        return .None
+    }
+    let rest = slice_str(seg.clone(), name_end, seg.len()).trim()
+    let typ = if rest.starts_with(":") {
+        slice_str(rest, 1, rest.len()).trim().clone()
+    } else if rest.starts_with("?") {
+        let after_q = slice_str(rest, 1, rest.len()).trim()
+        if after_q.starts_with(":") {
+            slice_str(after_q, 1, after_q.len()).trim().clone()
+        } else {
+            seg.clone()
+        }
+    } else if rest.starts_with("(") {
+        seg.clone()
+    } else {
+        ""
+    }
+    .Some(HostGlobalField { name, typ, doc: "" })
+}
+
+/// Splits a one-line block body on top-level `;` into field records.
+priv fn parse_dts_inline_fields(body: str) -> Vec<HostGlobalField> {
+    let fields = Vec.new<HostGlobalField>()
+    let parts = Vec.new<str>()
+    let start: u64 = 0
+    let depth: u32 = 0u32
+    let quote: u8 = 0u8
+    for i in 0..body.len() {
+        let b = body.byte(i)
+        if quote != 0u8 {
+            if b == quote {
+                quote = 0u8
+            }
+            continue
+        }
+        if b == '"' || b == '\'' || b == '`' {
+            quote = b
+        } else if b == '{' || b == '(' || b == '[' {
+            depth += 1u32
+        } else if b == '}' || b == ')' || b == ']' {
+            if depth > 0u32 { depth -= 1u32 }
+        } else if b == ';' && depth == 0u32 {
+            parts.push(slice_str(body, start, i))
+            start = i + 1
+        }
+    }
+    parts.push(slice_str(body, start, body.len()))
+    for part in parts.view_of() {
+        if parse_dts_field_segment(part) is .Some(field) {
+            fields.push(field)
+        }
+    }
+    fields
+}
+
+/// Placeholder symbol used when a `Vec.replace` target vanished mid-edit.
+priv fn empty_dts_symbol() -> HostDtsSymbol {
+    HostDtsSymbol {
+        name: "",
+        kind: "",
+        signature: "",
+        doc: "",
+        module_specifier: "",
+        source_path: "",
+        line: 0,
+        start_char: 0,
+        end_char: 0,
+        fields: Vec.new<HostGlobalField>(),
+    }
+}
+
+/// Appends `field` to the symbol at `idx` (deduplicated by field name).
+priv fn add_dts_field(mut decls: Vec<HostDtsSymbol>, idx: u64, field: HostGlobalField) {
+    let .Some(sym) = decls.get_cloned(idx) else {
+        return
+    }
+    for existing in sym.fields.view_of() {
+        if existing.name == field.name {
+            return
+        }
+    }
+    sym.fields.push(field.clone())
+    let _old = decls.replace(idx, sym) catch {
+        NotFound { .. } => empty_dts_symbol(),
+    }
+}
+
+/// Pops the innermost block context from `stack` when `depth` fell back to
+/// (or below) its base; returns `true` when a context was popped.
+priv fn pop_closed_dts_block(mut stack: Vec<DtsBlockCtx>, depth: i64) -> bool {
+    if stack.is_empty() {
+        return false
+    }
+    let .Some(top) = stack.get_cloned(stack.len() - 1) else {
+        return false
+    }
+    if depth > top.base_depth {
+        return false
+    }
+    let _popped = stack.pop() catch {
+        NotFound { .. } => DtsBlockCtx { spec: "", base_depth: 0 },
+    }
+    true
+}
+
+/// Extracts symbols from `.d.ts` `text` attributed to `source_path`, tagging
+/// top-level symbols with `default_module` (`""` = ambient/global).
+///
+/// Recognizes `declare module "spec" { … }` blocks (symbols tagged with the
+/// specifier), `declare global { … }` blocks (ambient), top-level
+/// `declare`/`export` `function`/`const`/`let`/`var`/`class`/`interface`/
+/// `type`/`enum` declarations with their preceding JSDoc (`/** … */`), and
+/// interface/class/type-alias members as symbol `fields`.
+priv fn extract_dts_pack_info_in(text: str, source_path: str, default_module: str) -> Vec<HostDtsSymbol> {
+    let decls = Vec.new<HostDtsSymbol>()
+    let lines = text.lines()
+    let doc_parts = Vec.new<str>()
+    let in_jsdoc = false
+    let depth: i64 = 0
+    let module_stack = Vec.new<DtsBlockCtx>()
+    let global_stack = Vec.new<DtsBlockCtx>()
+    let pending_module: Option<str> = .None
+    let pending_global = false
+    let block_symbol_idx: Option<u64> = .None
+    let block_base: i64 = 0
+
+    for line_idx in 0..lines.len() {
+        let raw = lines[line_idx].clone()
+        let trimmed = raw.trim()
+
+        // JSDoc collection (block-comment lines never affect brace depth).
+        if in_jsdoc {
+            let cleaned = clean_dts_doc_line(trimmed.clone())
+            if !cleaned.is_empty() {
+                doc_parts.push(cleaned)
+            }
+            if trimmed.contains("*/") {
+                in_jsdoc = false
+            }
+            continue
+        }
+        if trimmed.starts_with("/**") || trimmed.starts_with("/*") {
+            let cleaned = clean_dts_doc_line(trimmed.clone())
+            if trimmed.contains("*/") {
+                if !cleaned.is_empty() {
+                    doc_parts.push(cleaned)
+                }
+            } else {
+                in_jsdoc = true
+                if !cleaned.is_empty() {
+                    doc_parts.push(cleaned)
+                }
+            }
+            continue
+        }
+        if trimmed.is_empty() || trimmed.starts_with("//") {
+            continue
+        }
+
+        let depth_before = depth
+
+        // Inside an interface/class/type block: collect member fields.
+        if block_symbol_idx is .Some(sym_idx) && depth_before > block_base && !trimmed.starts_with("}") {
+            let field_doc = join_dts_doc(doc_parts)
+            doc_parts = Vec.new<str>()
+            if parse_dts_field_segment(trimmed.clone()) is .Some(field) {
+                field.doc = field_doc
+                add_dts_field(mut decls, sym_idx, field)
+            }
+            depth += dts_brace_delta(raw)
+            loop {
+                if !pop_closed_dts_block(mut module_stack, depth) {
+                    break
+                }
+            }
+            loop {
+                if !pop_closed_dts_block(mut global_stack, depth) {
+                    break
+                }
+            }
+            if depth <= block_base {
+                block_symbol_idx = .None
+            }
+            continue
+        }
+
+        let in_module = !module_stack.is_empty() && depth_before > (module_stack.get_cloned(module_stack.len() - 1) ?? DtsBlockCtx { spec: "", base_depth: 0 }).base_depth
+        let in_global = !global_stack.is_empty() && depth_before > (global_stack.get_cloned(global_stack.len() - 1) ?? DtsBlockCtx { spec: "", base_depth: 0 }).base_depth
+        let module_base = if module_stack.is_empty() { 0 } else { (module_stack.get_cloned(module_stack.len() - 1) ?? DtsBlockCtx { spec: "", base_depth: 0 }).base_depth }
+        let global_base = if global_stack.is_empty() { 0 } else { (global_stack.get_cloned(global_stack.len() - 1) ?? DtsBlockCtx { spec: "", base_depth: 0 }).base_depth }
+        let at_context_top = (!in_module && !in_global && depth_before == 0) || (in_module && depth_before == module_base + 1) || (in_global && depth_before == global_base + 1)
+
+        if at_context_top && !trimmed.starts_with("}") {
+            // Skip leading export/declare/default/abstract modifiers.
+            let pos: u64 = 0
+            loop {
+                pos = skip_spaces(raw, pos)
+                if match_keyword(raw, pos, "export") is .Some(after_kw) {
+                    pos = after_kw
+                    continue
+                }
+                if match_keyword(raw, pos, "default") is .Some(after_kw) {
+                    pos = after_kw
+                    continue
+                }
+                if match_keyword(raw, pos, "declare") is .Some(after_kw) {
+                    pos = after_kw
+                    continue
+                }
+                if match_keyword(raw, pos, "abstract") is .Some(after_kw) {
+                    pos = after_kw
+                    continue
+                }
+                break
+            }
+            pos = skip_spaces(raw, pos)
+
+            if match_keyword(raw, pos, "module") is .Some(after_mod) {
+                let quote_at: Option<u64> = .None
+                for qi in after_mod..raw.len() {
+                    let qb = raw.byte(qi)
+                    if qb == '"' || qb == '\'' {
+                        quote_at = .Some(qi - after_mod)
+                        break
+                    }
+                }
+                let quote_at = quote_at ?? 0u64
+                let quote_ch = if after_mod + quote_at < raw.len() { raw.byte(after_mod + quote_at) } else { 0u8 }
+                if quote_ch == '"' || quote_ch == '\'' {
+                    let q_start = after_mod + quote_at
+                    let q_end = q_start + 1
+                    while q_end < raw.len() && raw.byte(q_end) != quote_ch {
+                        if raw.byte(q_end) == '\\' && q_end + 1 < raw.len() {
+                            q_end += 1
+                        }
+                        q_end += 1
+                    }
+                    pending_module = .Some(slice_str(raw, q_start + 1, q_end))
+                }
+                doc_parts = Vec.new<str>()
+            } else if match_keyword(raw, pos, "global") is .Some(_after_glob) {
+                pending_global = true
+                doc_parts = Vec.new<str>()
+            } else {
+                let kind_str = ""
+                let after_kw: u64 = pos
+                if match_keyword(raw, pos, "async") is .Some(after_async) {
+                    let p2 = skip_spaces(raw, after_async)
+                    if match_keyword(raw, p2, "function") is .Some(after_fn) {
+                        kind_str = "function"
+                        after_kw = skip_spaces(raw, after_fn)
+                        if after_kw < raw.len() && raw.byte(after_kw) == '*' {
+                            after_kw = skip_spaces(raw, after_kw + 1)
+                        }
+                    }
+                }
+                if kind_str.is_empty() {
+                    if match_keyword(raw, pos, "function") is .Some(after_fn) {
+                        kind_str = "function"
+                        after_kw = skip_spaces(raw, after_fn)
+                        if after_kw < raw.len() && raw.byte(after_kw) == '*' {
+                            after_kw = skip_spaces(raw, after_kw + 1)
+                        }
+                    } else if match_keyword(raw, pos, "const") is .Some(after_c) {
+                        kind_str = "const"
+                        after_kw = skip_spaces(raw, after_c)
+                    } else if match_keyword(raw, pos, "let") is .Some(after_c) {
+                        kind_str = "let"
+                        after_kw = skip_spaces(raw, after_c)
+                    } else if match_keyword(raw, pos, "var") is .Some(after_c) {
+                        kind_str = "var"
+                        after_kw = skip_spaces(raw, after_c)
+                    } else if match_keyword(raw, pos, "class") is .Some(after_c) {
+                        kind_str = "class"
+                        after_kw = skip_spaces(raw, after_c)
+                    } else if match_keyword(raw, pos, "interface") is .Some(after_c) {
+                        kind_str = "interface"
+                        after_kw = skip_spaces(raw, after_c)
+                    } else if match_keyword(raw, pos, "type") is .Some(after_c) {
+                        kind_str = "type"
+                        after_kw = skip_spaces(raw, after_c)
+                    } else if match_keyword(raw, pos, "enum") is .Some(after_c) {
+                        kind_str = "enum"
+                        after_kw = skip_spaces(raw, after_c)
+                    }
+                }
+                if !kind_str.is_empty() {
+                    if dts_read_ident(raw, after_kw) is .Some((name, name_start, name_end)) {
+                        let doc = join_dts_doc(doc_parts)
+                        doc_parts = Vec.new<str>()
+                        let module_spec = if in_global {
+                            ""
+                        } else if in_module {
+                            (module_stack.get_cloned(module_stack.len() - 1) ?? DtsBlockCtx { spec: "", base_depth: 0 }).spec.clone()
+                        } else {
+                            default_module.clone()
+                        }
+                        decls.push(HostDtsSymbol {
+                            name: name.clone(),
+                            kind: kind_str.clone(),
+                            signature: trimmed.clone(),
+                            doc,
+                            module_specifier: module_spec,
+                            source_path: source_path.clone(),
+                            line: line_idx,
+                            start_char: name_start,
+                            end_char: name_end,
+                            fields: Vec.new<HostGlobalField>(),
+                        })
+                        let delta = dts_brace_delta(raw)
+                        let opens_block = (kind_str == "interface" || kind_str == "class" || (kind_str == "type" && trimmed.contains("="))) && raw.contains("{")
+                        if opens_block && depth_before + delta > depth_before {
+                            block_symbol_idx = .Some(decls.len() - 1)
+                            block_base = depth_before
+                        } else if opens_block && delta == 0 {
+                            let brace_open = raw.find("{") catch { NotFound { .. } => 0u64 }
+                            let brace_close = raw.find("}") catch { NotFound { .. } => brace_open }
+                            if brace_close > brace_open + 1 {
+                                let body = slice_str(raw, brace_open + 1, brace_close)
+                                let sym_idx = decls.len() - 1
+                                for field in parse_dts_inline_fields(body).view_of() {
+                                    add_dts_field(mut decls, sym_idx, field)
+                                }
+                            }
+                        }
+                    } else {
+                        doc_parts = Vec.new<str>()
+                    }
+                } else if trimmed != "{" {
+                    doc_parts = Vec.new<str>()
+                }
+            }
+        } else if !trimmed.starts_with("}") && trimmed != "{" {
+            doc_parts = Vec.new<str>()
+        }
+
+        depth += dts_brace_delta(raw)
+
+        // A pending `declare module`/`declare global` only becomes a block
+        // when this line actually opens one (`{` with positive net delta).
+        // Shorthand declarations ending in `;`, or a same-line balanced
+        // block (zero net delta after `{`), clear the pending context so it
+        // cannot hijack the next block that happens to open.
+        let shorthand_or_closed = trimmed.ends_with(";") || (depth == depth_before && raw.contains("{"))
+        if pending_module is .Some(spec) {
+            if depth > depth_before {
+                module_stack.push(DtsBlockCtx { spec: spec.clone(), base_depth: depth_before })
+                pending_module = .None
+            } else if shorthand_or_closed {
+                pending_module = .None
+            }
+        }
+        if pending_global {
+            if depth > depth_before {
+                global_stack.push(DtsBlockCtx { spec: "", base_depth: depth_before })
+                pending_global = false
+            } else if shorthand_or_closed {
+                pending_global = false
+            }
+        }
+        loop {
+            if !pop_closed_dts_block(mut module_stack, depth) {
+                break
+            }
+        }
+        loop {
+            if !pop_closed_dts_block(mut global_stack, depth) {
+                break
+            }
+        }
+        if block_symbol_idx.is_some() && depth <= block_base {
+            block_symbol_idx = .None
+        }
+    }
+    decls
+}
+
+/// Extracts host-pack `.d.ts` symbols from `text` in `source_path`:
+/// `declare module "spec"` exports (tagged with the specifier), ambient
+/// globals (top-level and `declare global`, tagged `""`), and interface /
+/// class / type members, each with JSDoc and a 0-indexed declaration
+/// location for go-to-definition. Top-level symbols are ambient here; the
+/// loader re-tags files loaded for a specific virtual module.
+pub fn extract_dts_pack_info(source_path: str, text: str) -> Vec<HostDtsSymbol> {
+    extract_dts_pack_info_in(text, source_path, "")
+}
+
+// ---------------------------------------------------------------------------
+// Loading + discovery.
+// ---------------------------------------------------------------------------
+
+/// Reads a contained `.d.ts` file and extracts its symbols, tagging
+/// otherwise-ambient symbols with `default_module`. The relative path is
+/// first resolved (symlinks followed, strictly inside `app_dir`, failing
+/// closed — see [`resolve_contained_host_path`]); the canonical path is
+/// then read with a pre-read size cap via
+/// `std.sys.Fs.read_regular_bounded_nofollow` (never following a final
+/// symlink) and UTF-8 decoded. Unresolvable, escaping, over-cap, or
+/// non-UTF-8 files yield no symbols.
+priv fn load_dts_symbols(app_dir: str, rel: str, default_module: str) -> Vec<HostDtsSymbol> needs { std.sys.Fs } {
+    let out = Vec.new<HostDtsSymbol>()
+    let .Some(canon_path) = resolve_contained_host_path(app_dir, rel) else {
+        return out
+    }
+    let text_opt: Option<str> = try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(canon_path, MAX_HOST_DTS_BYTES)?
+        .Some(data.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return out
+    }
+    for sym in extract_dts_pack_info_in(text, canon_path, default_module).view_of() {
+        out.push(sym.clone())
+    }
+    out
+}
+
+/// Appends `candidate` symbols to `target`, skipping exact duplicates
+/// (same module, name, source path, and line).
+priv fn merge_dts_symbols(mut target: Vec<HostDtsSymbol>, candidates: Vec<HostDtsSymbol>) {
+    for cand in candidates.view_of() {
+        let dup = target.contains(cand.clone())
+        if !dup {
+            target.push(cand.clone())
+        }
+    }
+}
+
+/// Loads the host pack at `app_dir`: reads `<app_dir>/vjs-host.json`
+/// (size-capped), drops `types`/virtual-module/schema paths that escape
+/// `app_dir` (lexically or through symlinks), and extracts symbols from
+/// every referenced `.d.ts`. Returns `.None` when no usable manifest
+/// exists there. Purely static: nothing named by the manifest is executed.
+pub fn load_host_pack_at(app_dir: str) -> Option<HostPack> needs { std.sys.Fs } {
+    // The manifest itself must resolve strictly inside `app_dir`: a
+    // symlinked `vjs-host.json` escaping the pack directory is rejected,
+    // and the canonical path is read with a pre-read size cap (never
+    // following a final symlink) instead of an unbounded `read_text`.
+    let .Some(canon_manifest) = resolve_contained_host_path(app_dir, "vjs-host.json") else {
+        return .None
+    }
+    let text_opt: Option<str> = try {
+        let data = std.sys.Fs.read_regular_bounded_nofollow(canon_manifest, MAX_HOST_MANIFEST_BYTES)?
+        .Some(data.to_str()?)
+    } catch {
+        std.sys.IoError { .. } => .None,
+        std.Malformed { .. } => .None,
+    }
+    let .Some(text) = text_opt else {
+        return .None
+    }
+    let .Some(pack) = parse_host_pack_manifest(text, app_dir, canon_manifest) else {
+        return .None
+    }
+
+    let safe_types = Vec.new<str>()
+    for rel in pack.types.view_of() {
+        if host_path_is_contained(app_dir, rel) {
+            safe_types.push(rel.clone())
+        }
+    }
+    pack.types = safe_types
+
+    let safe_modules = Vec.new<HostVirtualModule>()
+    for vm in pack.virtual_modules.view_of() {
+        let entry = vm.clone()
+        if !entry.types.is_empty() && !host_path_is_contained(app_dir, entry.types) {
+            entry.types = ""
+        }
+        safe_modules.push(entry)
+    }
+    pack.virtual_modules = safe_modules
+
+    let safe_schemas = Vec.new<HostPackSchema>()
+    for schema in pack.schemas.view_of() {
+        let entry = schema.clone()
+        if !entry.schema.is_empty() && !host_path_is_contained(app_dir, entry.schema) {
+            entry.schema = ""
+        }
+        safe_schemas.push(entry)
+    }
+    pack.schemas = safe_schemas
+
+    for rel in pack.types.view_of() {
+        let symbols = load_dts_symbols(app_dir, rel, "")
+        merge_dts_symbols(mut pack.dts_symbols, symbols)
+    }
+    for vm in pack.virtual_modules.view_of() {
+        if vm.types.is_empty() {
+            continue
+        }
+        let symbols = load_dts_symbols(app_dir, vm.types, vm.specifier)
+        merge_dts_symbols(mut pack.dts_symbols, symbols)
+    }
+    .Some(pack)
+}
+
+/// Appends `root` to `roots` when non-empty and not already present.
+priv fn push_host_root(mut roots: Vec<str>, root: str) {
+    if !root.is_empty() && !roots.contains(root.clone()) {
+        roots.push(root.clone())
+    }
+}
+
+/// Returns the host-pack discovery roots in precedence order:
+/// workspace-local `.vael/lsp-hosts` (when `workspace_root` is known), then
+/// `$VAEL_LSP_HOSTS_DIR`, `$XDG_DATA_HOME/vael/lsp-hosts`,
+/// `$HOME/.local/share/vael/lsp-hosts`, and
+/// `%LOCALAPPDATA%\\vael\\lsp-hosts`. Empty/unset variables are skipped and
+/// duplicate roots are collapsed.
+pub fn host_pack_discovery_roots(workspace_root: Option<str>) -> Vec<str> needs { std.sys.Env } {
+    let roots = Vec.new<str>()
+    match workspace_root {
+        .Some(r) => {
+            if !r.trim().is_empty() {
+                let base = normalize_route_path(r)
+                if !base.is_empty() {
+                    push_host_root(mut roots, std.path.join(std.path.join(base, ".vael"), "lsp-hosts"))
+                }
+            }
+        }
+        .None => {},
+    }
+    if std.sys.Env.var("VAEL_LSP_HOSTS_DIR") is .Some(v) && !v.trim().is_empty() {
+        push_host_root(mut roots, normalize_route_path(v))
+    }
+    if std.sys.Env.var("XDG_DATA_HOME") is .Some(v) && !v.trim().is_empty() {
+        push_host_root(mut roots, std.path.join(std.path.join(normalize_route_path(v), "vael"), "lsp-hosts"))
+    }
+    if std.sys.Env.var("HOME") is .Some(v) && !v.trim().is_empty() {
+        push_host_root(mut roots, std.path.join(std.path.join(std.path.join(std.path.join(normalize_route_path(v), ".local"), "share"), "vael"), "lsp-hosts"))
+    }
+    if std.sys.Env.var("LOCALAPPDATA") is .Some(v) && !v.trim().is_empty() {
+        push_host_root(mut roots, std.path.join(std.path.join(normalize_route_path(v), "vael"), "lsp-hosts"))
+    }
+    roots
+}
+
+/// Discovers and loads host packs for `workspace_root` (see
+/// [`host_pack_discovery_roots`]), capped at `MAX_HOST_PACKS`. The first
+/// root (highest precedence) providing an `<app>` directory with a
+/// `vjs-host.json` wins for that app name; workspace-local packs therefore
+/// override user-wide packs of the same app.
+pub fn discover_host_packs(workspace_root: Option<str>) -> Vec<HostPack> needs { std.sys.Env, std.sys.Fs } {
+    let packs = Vec.new<HostPack>()
+    let seen_apps = Vec.new<str>()
+    for root in host_pack_discovery_roots(workspace_root).view_of() {
+        if packs.len() >= MAX_HOST_PACKS {
+            break
+        }
+        let entries: Vec<std.sys.DirEntry> = std.sys.Fs.list(root) catch {
+            std.sys.IoError { .. } => Vec.new<std.sys.DirEntry>(),
+        }
+        let app_names = Vec.new<str>()
+        for entry in entries.view_of() {
+            if !entry.name.is_empty() && entry.name != "." && entry.name != ".." && !app_names.contains(entry.name.clone()) {
+                app_names.push(entry.name.clone())
+            }
+        }
+        app_names.sort()
+        for app in app_names.view_of() {
+            if packs.len() >= MAX_HOST_PACKS {
+                break
+            }
+            if seen_apps.contains(app.clone()) {
+                continue
+            }
+            // The `<app>` entry itself must resolve strictly inside the
+            // discovery root: a symlinked app directory escaping the root
+            // is skipped before anything is loaded from it.
+            let .Some(app_canon) = resolve_contained_host_path(root, app) else {
+                continue
+            }
+            let manifest_path = std.path.join(app_canon, "vjs-host.json")
+            let has_manifest = std.sys.Fs.exists(manifest_path) catch { std.sys.IoError { .. } => false }
+            if !has_manifest {
+                continue
+            }
+            seen_apps.push(app.clone())
+            match load_host_pack_at(app_canon) {
+                .Some(pack) => packs.push(pack),
+                .None => {},
+            }
+        }
+    }
+    packs
+}

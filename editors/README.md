@@ -74,6 +74,48 @@ per-path routing; set the VaelJS server command to `vjs` with these args
 ["lsp", "--fallback-ts"]
 ```
 
+## Host-App LSP Packs (`.vael/lsp-hosts/<app>/vjs-host.json`)
+
+Host apps built on VaelJS (`vaelget`, `vaelhearth`, `vaelflow`, …) can ship
+static LSP metadata — activation file globs, ambient `.d.ts` types, virtual
+module specifiers, globals, and JSON schemas — in a `vjs-host.json` pack.
+`vjs lsp` discovers packs automatically, so every editor integration above
+gets completions, hover docs, go-to-definition, and file activation for
+those apps with zero per-editor configuration:
+
+- **Workspace-local (highest precedence):**
+  `<workspace_root>/.vael/lsp-hosts/<app>/vjs-host.json`
+- **User-wide (first match per `<app>` wins):**
+  `$VAEL_LSP_HOSTS_DIR/<app>/vjs-host.json`, then
+  `$XDG_DATA_HOME/vael/lsp-hosts/<app>/vjs-host.json`, then
+  `$HOME/.local/share/vael/lsp-hosts/<app>/vjs-host.json` (POSIX), then
+  `%LOCALAPPDATA%\vael\lsp-hosts\<app>\vjs-host.json` (Windows).
+
+A pack looks like:
+
+```json
+{
+  "name": "vaelget",
+  "version": "1.2.3",
+  "files": ["vpkg.{vts,vjs,ts,js}", "scripts/{install,uninstall}.{vts,vjs}"],
+  "types": ["vaelget.d.ts"],
+  "virtualModules": {
+    "vaelget/sdk": { "types": "sdk.d.ts", "doc": "VaelGet SDK" }
+  },
+  "globals": [
+    { "name": "ctx", "type": "VaelGetContext", "doc": "Host context" }
+  ]
+}
+```
+
+`files` globs (supporting `{a,b}` braces, `*`, `**`, and `?`) decide which
+documents activate the pack; matching `.ts`/`.js` files also route to the
+built-in VaelJS server (unless listed in `disablePaths`). Every `types`
+path must stay inside the pack's `<app>` directory — packs are purely
+static metadata and never cause a command to run. Send the custom
+`vael/reloadHostPacks` notification (or edit a watched `vjs-host.json` /
+`.d.ts` under `lsp-hosts/`) to refresh loaded packs live.
+
 ## Remote install (no local clone required)
 
 No local checkout needed: pipe the installer script straight from

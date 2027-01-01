@@ -21,9 +21,13 @@ pub enum FrameError {
     TooLarge { length: u64 },
 }
 
-/// Stateful Language Server Protocol session tracking open documents.
+/// Stateful Language Server Protocol session tracking open documents,
+/// the workspace root, and any loaded static host-app packs
+/// (`vjs-host.json`, see `host_packs.blood`).
 pub struct LspServer {
     documents: Map<str, str>,
+    workspace_root: Option<str>,
+    host_packs: Vec<HostPack>,
 }
 
 /// One locally declared symbol extracted from an open TypeScript/JavaScript document.
@@ -42,16 +46,71 @@ priv struct CompletionItem {
     kind: u32,
 }
 
-/// Creates a new empty `LspServer` with no open documents.
+/// Creates a new empty `LspServer` with no open documents, no workspace
+/// root, and no host packs loaded (backwards-compatible default).
 pub fn LspServer.new() -> LspServer {
     LspServer {
         documents: Map.new(),
+        workspace_root: .None,
+        host_packs: Vec.new<HostPack>(),
     }
 }
 
 /// Returns the current text of an open document by `uri`, if present.
 pub fn LspServer.document(srv: LspServer, uri: str) -> Option<str> {
     srv.documents.lookup(uri)
+}
+
+/// Sets (or clears, with `.None`) the workspace root used for host-pack
+/// discovery and workspace-relative activation matching. The root is
+/// normalized; an empty root clears it.
+pub fn LspServer.set_workspace_root(mut srv: LspServer, root: Option<str>) {
+    match root {
+        .Some(r) => {
+            let normed = normalize_route_path(r)
+            srv.workspace_root = if normed.is_empty() { .None } else { .Some(normed) }
+        }
+        .None => {
+            srv.workspace_root = .None
+        }
+    }
+}
+
+/// Returns the workspace root this server was configured with, if any.
+pub fn LspServer.workspace_root(srv: LspServer) -> Option<str> {
+    srv.workspace_root.clone()
+}
+
+/// (Re)discovers static host-app packs for the current workspace root —
+/// workspace-local `.vael/lsp-hosts/<app>/vjs-host.json` first, then the
+/// user-wide roots — replacing any previously loaded packs.
+pub fn LspServer.load_host_packs(mut srv: LspServer) needs { std.sys.Env, std.sys.Fs } {
+    srv.host_packs = discover_host_packs(srv.workspace_root)
+}
+
+/// Returns a clone of the currently loaded host packs.
+pub fn LspServer.host_packs(srv: LspServer) -> Vec<HostPack> {
+    srv.host_packs.clone()
+}
+
+/// Returns the number of currently loaded host packs.
+pub fn LspServer.host_pack_count(srv: LspServer) -> u64 {
+    srv.host_packs.len()
+}
+
+/// Returns the names of the currently loaded host packs, in load order.
+pub fn LspServer.host_pack_names(srv: LspServer) -> Vec<str> {
+    let names = Vec.new<str>()
+    for pack in srv.host_packs.view_of() {
+        names.push(pack.name.clone())
+    }
+    names
+}
+
+/// Returns the loaded host packs active for document `uri` (their `files`
+/// globs matched against the workspace-relative path and basename).
+priv fn active_packs_for_uri(srv: LspServer, uri: str) -> Vec<HostPack> {
+    active_host_packs(srv.host_packs, srv.workspace_root, uri)
 }
 
 /// Encodes a JSON-RPC payload with standard LSP `Content-Length` framing.
@@ -753,13 +812,422 @@ priv fn node_module_docs(spec: str) -> Option<str> {
     }
 }
 
-priv fn hover_at(doc: str, line: u64, character: u64) -> Option<str> {
+/// One imported binding (`local`, `imported`, or `*`/`default`) of a
+/// host-pack virtual module in a document.
+priv struct HostImportedBinding {
+    local: str,
+    imported: str,
+    specifier: str,
+}
+
+/// A go-to-definition target inside a host pack `.d.ts` file.
+priv struct HostDefinition {
+    uri: str,
+    line: u64,
+    start_char: u64,
+    end_char: u64,
+}
+
+/// Returns the first identifier in `s` after skipping spaces/tabs, or `""`.
+priv fn host_first_ident(s: str) -> str {
+    let start = skip_spaces(s, 0)
+    if start >= s.len() || !is_ident_start(s.byte(start)) {
+        return ""
+    }
+    let end = start + 1
+    while end < s.len() && is_ident_char(s.byte(end)) {
+        end += 1
+    }
+    slice_str(s, start, end)
+}
+
+/// Returns every string-literal content in `line` (single or double quotes).
+priv fn scan_quoted_strings(line: str) -> Vec<str> {
+    let out = Vec.new<str>()
+    let i: u64 = 0
+    while i < line.len() {
+        let b = line.byte(i)
+        if b == '"' || b == '\'' {
+            let start = i + 1
+            i += 1
+            while i < line.len() && line.byte(i) != b {
+                if line.byte(i) == '\\' && i + 1 < line.len() {
+                    i += 1
+                }
+                i += 1
+            }
+            out.push(slice_str(line, start, i))
+        }
+        i += 1
+    }
+    out
+}
+
+/// Returns `true` when `spec` is a virtual module of any pack in `packs`.
+priv fn is_host_virtual_spec(packs: Vec<HostPack>, spec: str) -> bool {
+    for pack in packs.view_of() {
+        for vm in pack.virtual_modules.view_of() {
+            if vm.specifier == spec {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Appends a binding unless an identical `(local, specifier)` pair exists.
+priv fn add_host_binding(mut bindings: Vec<HostImportedBinding>, local: str, imported: str, spec: str) {
+    for existing in bindings.view_of() {
+        if existing.local == local && existing.specifier == spec {
+            return
+        }
+    }
+    bindings.push(HostImportedBinding { local: local.clone(), imported: imported.clone(), specifier: spec.clone() })
+}
+
+/// Parses `import` bindings of host-pack virtual modules in `doc`:
+/// named (`{ a, b as c }`), default, and namespace (`* as ns`) imports.
+priv fn host_imported_bindings(doc: str, packs: Vec<HostPack>) -> Vec<HostImportedBinding> {
+    let bindings = Vec.new<HostImportedBinding>()
+    let lines = split_doc_lines(doc)
+    for raw_line in lines.view_of() {
+        let line_text = raw_line.clone()
+        for spec in scan_quoted_strings(line_text).view_of() {
+            if !is_host_virtual_spec(packs, spec) {
+                continue
+            }
+            let brace_open: Option<u64> = .None
+            let brace_close: Option<u64> = .None
+            for i in 0..line_text.len() {
+                if line_text.byte(i) == '{' && brace_open.is_none() {
+                    brace_open = .Some(i)
+                } else if line_text.byte(i) == '}' && brace_open.is_some() && brace_close.is_none() {
+                    brace_close = .Some(i)
+                    break
+                }
+            }
+            if brace_open is .Some(bo) {
+                if brace_close is .Some(bc) && bc > bo + 1 {
+                    let inner = slice_str(line_text, bo + 1, bc)
+                    let seg_start: u64 = 0
+                    let segments = Vec.new<str>()
+                    for i in 0..inner.len() {
+                        if inner.byte(i) == ',' {
+                            segments.push(slice_str(inner, seg_start, i))
+                            seg_start = i + 1
+                        }
+                    }
+                    segments.push(slice_str(inner.clone(), seg_start, inner.len()))
+                    for segment in segments.view_of() {
+                        let seg = segment.trim().clone()
+                        if seg.starts_with("type ") {
+                            seg = slice_str(seg.clone(), 5, seg.len()).trim().clone()
+                        }
+                        let as_at = seg.find(" as ") catch {
+                            NotFound { .. } => seg.len()
+                        }
+                        let imported_name = host_first_ident(seg)
+                        let local_name = imported_name.clone()
+                        if as_at < seg.len() {
+                            let after_as = slice_str(seg.clone(), as_at + 4, seg.len())
+                            let alias = host_first_ident(after_as)
+                            if !alias.is_empty() {
+                                local_name = alias
+                            }
+                        }
+                        if seg.starts_with("...") {
+                            imported_name = host_first_ident(slice_str(seg.clone(), 3, seg.len()))
+                            local_name = imported_name.clone()
+                        }
+                        if !local_name.is_empty() {
+                            add_host_binding(mut bindings, local_name, imported_name, spec)
+                        }
+                    }
+                }
+            }
+            let star_as = line_text.find("* as ") catch {
+                NotFound { .. } => line_text.len()
+            }
+            if star_as < line_text.len() {
+                let ns_name = host_first_ident(slice_str(line_text, star_as + 5, line_text.len()))
+                if !ns_name.is_empty() {
+                    add_host_binding(mut bindings, ns_name, "*", spec)
+                }
+            }
+            let import_at = skip_spaces(line_text, 0)
+            if match_keyword(line_text, import_at, "import") is .Some(after_import) {
+                let default_name = host_first_ident(slice_str(line_text, after_import, line_text.len()))
+                if !default_name.is_empty() && default_name != "type" {
+                    add_host_binding(mut bindings, default_name, "default", spec)
+                }
+            }
+        }
+    }
+    bindings
+}
+
+/// Returns the host-pack virtual specifiers quoted anywhere in `doc`.
+priv fn quoted_host_specs(doc: str, packs: Vec<HostPack>) -> Vec<str> {
+    let specs = Vec.new<str>()
+    for line_text in split_doc_lines(doc).view_of() {
+        for spec in scan_quoted_strings(line_text).view_of() {
+            if is_host_virtual_spec(packs, spec) && !specs.contains(spec.clone()) {
+                specs.push(spec.clone())
+            }
+        }
+    }
+    specs
+}
+
+/// Reduces a manifest/d.ts type spelling (`ns.Foo<T>`, `Foo[] | null`) to
+/// the bare type name (`Foo`) used for interface-field lookup.
+priv fn host_type_base_name(typ: str) -> str {
+    let trimmed = typ.trim()
+    let cut: u64 = trimmed.len()
+    for i in 0..trimmed.len() {
+        let b = trimmed.byte(i)
+        if b == '<' || b == '[' || b == '|' || b == ' ' || b == '\t' {
+            cut = i
+            break
+        }
+    }
+    let head = slice_str(trimmed.clone(), 0, cut)
+    let dot: i64 = -1
+    for i in 0..head.len() {
+        if head.byte(i) == '.' {
+            dot = i.to_i64()
+        }
+    }
+    if dot >= 0 {
+        slice_str(head.clone(), (dot + 1).to_u64(), head.len())
+    } else {
+        head
+    }
+}
+
+/// Returns `true` when `fields` already contains a field named `name`.
+priv fn host_field_named(fields: Vec<HostGlobalField>, name: str) -> bool {
+    for field in fields.view_of() {
+        if field.name == name {
+            return true
+        }
+    }
+    false
+}
+
+/// Merges a manifest global's `fields` with the fields of the `.d.ts`
+/// interface/type named by its `type` (manifest fields win on duplicates).
+priv fn collect_host_global_fields(pack: HostPack, global: HostGlobal) -> Vec<HostGlobalField> {
+    let out = Vec.new<HostGlobalField>()
+    for field in global.fields.view_of() {
+        out.push(field.clone())
+    }
+    let base = host_type_base_name(global.typ)
+    if !base.is_empty() {
+        for sym in pack.dts_symbols.view_of() {
+            if sym.name == base {
+                for field in sym.fields.view_of() {
+                    if !host_field_named(out, field.name) {
+                        out.push(field.clone())
+                    }
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Maps a host symbol kind spelling to an LSP completion item kind.
+priv fn host_kind_to_lsp(kind: str) -> u32 {
+    if kind == "function" {
+        3u32
+    } else if kind == "class" {
+        7u32
+    } else if kind == "interface" || kind == "type" {
+        8u32
+    } else if kind == "enum" {
+        13u32
+    } else if kind == "const" || kind == "let" || kind == "var" {
+        6u32
+    } else if kind == "module" {
+        9u32
+    } else if kind == "field" || kind == "property" {
+        5u32
+    } else {
+        6u32
+    }
+}
+
+/// The `(host pack: <app>)` attribution appended to host hover text.
+priv fn host_pack_attribution(pack: HostPack) -> str {
+    "(host pack: ${pack.name})"
+}
+
+/// Hover markdown for a host-pack virtual module specifier.
+priv fn host_module_hover(pack: HostPack, vm: HostVirtualModule) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("**`${vm.specifier}`** — host pack `${pack.name}`")
+    if !pack.version.is_empty() {
+        out.push_str(" (version ${pack.version})")
+    }
+    if !vm.doc.is_empty() {
+        out.push_str("\n\n${vm.doc}")
+    }
+    if !vm.exports.is_empty() {
+        out.push_str("\n\nExports: ")
+        let first = true
+        for exp in vm.exports.view_of() {
+            if !first {
+                out.push_str(", ")
+            }
+            first = false
+            out.push_str("`${exp.name}`")
+        }
+        out.push_byte('.')
+    }
+    out.push_str("\n\n${host_pack_attribution(pack)}")
+    out.to_str() ?? ""
+}
+
+/// Hover markdown for a host-pack symbol with a declaration signature.
+priv fn host_symbol_hover(pack: HostPack, signature: str, doc: str) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("```ts\n$signature\n```")
+    if !doc.is_empty() {
+        out.push_str("\n\n$doc")
+    }
+    out.push_str("\n\n${host_pack_attribution(pack)}")
+    out.to_str() ?? ""
+}
+
+/// Hover markdown for `<global>.<field>` host-pack member access.
+priv fn host_field_hover(pack: HostPack, receiver: str, field: HostGlobalField) -> str {
+    let out = std.bytes.Bytes.new()
+    out.push_str("**`$receiver.${field.name}`**")
+    if !field.typ.is_empty() {
+        out.push_str(" — `${field.typ}`")
+    }
+    if !field.doc.is_empty() {
+        out.push_str("\n\n${field.doc}")
+    }
+    out.push_str("\n\n${host_pack_attribution(pack)}")
+    out.to_str() ?? ""
+}
+
+/// Finds a `.d.ts` symbol for `(module_specifier, name)` in `pack`.
+priv fn find_host_dts_symbol(pack: HostPack, module_spec: str, name: str) -> Option<HostDtsSymbol> {
+    for sym in pack.dts_symbols.view_of() {
+        if sym.module_specifier == module_spec && sym.name == name {
+            return .Some(sym.clone())
+        }
+    }
+    .None
+}
+
+/// Hover markdown for an imported host virtual-module symbol, preferring
+/// the `.d.ts` declaration over manifest `exports` metadata.
+priv fn host_imported_symbol_hover(packs: Vec<HostPack>, spec: str, imported: str) -> Option<str> {
+    for pack in packs.view_of() {
+        for vm in pack.virtual_modules.view_of() {
+            if vm.specifier != spec {
+                continue
+            }
+            if find_host_dts_symbol(pack, spec, imported) is .Some(sym) {
+                return .Some(host_symbol_hover(pack, sym.signature, sym.doc))
+            }
+            for exp in vm.exports.view_of() {
+                if exp.name == imported {
+                    let sig = if !exp.signature.is_empty() {
+                        exp.signature.clone()
+                    } else if !exp.kind.is_empty() {
+                        "${exp.kind} ${exp.name}"
+                    } else {
+                        exp.name.clone()
+                    }
+                    return .Some(host_symbol_hover(pack, sig, exp.doc))
+                }
+            }
+        }
+    }
+    .None
+}
+
+/// Builds the definition target for an extracted `.d.ts` symbol.
+priv fn host_definition_for(sym: HostDtsSymbol) -> HostDefinition {
+    HostDefinition {
+        uri: path_to_file_uri(sym.source_path),
+        line: sym.line,
+        start_char: sym.start_char,
+        end_char: sym.end_char,
+    }
+}
+
+/// Returns the receiver identifier when the text before `character` on
+/// `line_text` ends with `<receiver>.` plus an optional partial field name.
+priv fn member_receiver_at(line_text: str, character: u64) -> Option<str> {
+    let col = if character > line_text.len() { line_text.len() } else { character }
+    let i = col
+    while i > 0 && is_ident_char(line_text.byte(i - 1)) {
+        i -= 1
+    }
+    if i == 0 || line_text.byte(i - 1) != '.' {
+        return .None
+    }
+    let dot = i - 1
+    if dot == 0 {
+        return .None
+    }
+    let start = dot
+    while start > 0 && is_ident_char(line_text.byte(start - 1)) {
+        start -= 1
+    }
+    if !is_ident_start(line_text.byte(start)) {
+        return .None
+    }
+    .Some(slice_str(line_text, start, dot))
+}
+
+/// Returns the receiver identifier when the identifier at `character` is
+/// preceded by `.`, i.e. the cursor is on `<receiver>.<field>`.
+priv fn member_receiver_before(line_text: str, character: u64) -> Option<str> {
+    if character >= line_text.len() || !is_ident_char(line_text.byte(character)) {
+        return .None
+    }
+    let start = character
+    while start > 0 && is_ident_char(line_text.byte(start - 1)) {
+        start -= 1
+    }
+    if start == 0 || line_text.byte(start - 1) != '.' {
+        return .None
+    }
+    let dot = start - 1
+    if dot == 0 {
+        return .None
+    }
+    let recv_start = dot
+    while recv_start > 0 && is_ident_char(line_text.byte(recv_start - 1)) {
+        recv_start -= 1
+    }
+    if !is_ident_start(line_text.byte(recv_start)) {
+        return .None
+    }
+    .Some(slice_str(line_text, recv_start, dot))
+}
+
+priv fn hover_at(doc: str, line: u64, character: u64, packs: Vec<HostPack>) -> Option<str> {
     let lines = split_doc_lines(doc)
     if line >= lines.len() {
         return .None
     }
-    let line_text = lines[line]
+    let line_text = lines[line].clone()
     if string_literal_at(line_text, character) is .Some(spec) {
+        for pack in packs.view_of() {
+            for vm in pack.virtual_modules.view_of() {
+                if vm.specifier == spec {
+                    return .Some(host_module_hover(pack, vm))
+                }
+            }
+        }
         if spec.starts_with("vael:") {
             return vael_module_docs(spec)
         }
@@ -771,34 +1239,187 @@ priv fn hover_at(doc: str, line: u64, character: u64) -> Option<str> {
     let .Some(ident) = identifier_at(line_text, character) else {
         return .None
     }
+    // `<global>.<field>` member access on a host-pack global or namespace.
+    if member_receiver_before(line_text, character) is .Some(recv) {
+        for pack in packs.view_of() {
+            for global in pack.globals.view_of() {
+                if global.name == recv {
+                    for field in collect_host_global_fields(pack, global).view_of() {
+                        if field.name == ident {
+                            return .Some(host_field_hover(pack, recv, field))
+                        }
+                    }
+                }
+            }
+        }
+        for binding in host_imported_bindings(doc, packs).view_of() {
+            if binding.local == recv && binding.imported == "*" {
+                if host_imported_symbol_hover(packs, binding.specifier, ident) is .Some(md) {
+                    return .Some(md)
+                }
+            }
+        }
+    }
     let decls = scan_declarations(doc)
     for i in 0..decls.len() {
         if decls[i].name == ident {
-            let decl_line = decls[i].decl_line
+            let decl_line = decls[i].decl_line.clone()
             return .Some("```ts\n$decl_line\n```")
+        }
+    }
+    // Host-pack ambient globals and imported virtual-module symbols.
+    for pack in packs.view_of() {
+        for global in pack.globals.view_of() {
+            if global.name == ident {
+                let sig = if global.typ.is_empty() { global.name.clone() } else { "${global.name}: ${global.typ}" }
+                return .Some(host_symbol_hover(pack, sig, global.doc))
+            }
+        }
+        for sym in pack.dts_symbols.view_of() {
+            if sym.module_specifier.is_empty() && sym.name == ident {
+                return .Some(host_symbol_hover(pack, sym.signature, sym.doc))
+            }
+        }
+    }
+    for binding in host_imported_bindings(doc, packs).view_of() {
+        if binding.local == ident {
+            if binding.imported == "*" {
+                for pack in packs.view_of() {
+                    for vm in pack.virtual_modules.view_of() {
+                        if vm.specifier == binding.specifier {
+                            return .Some(host_module_hover(pack, vm))
+                        }
+                    }
+                }
+            } else if binding.imported == "default" {
+                if host_imported_symbol_hover(packs, binding.specifier, "default") is .Some(md) {
+                    return .Some(md)
+                }
+            } else if host_imported_symbol_hover(packs, binding.specifier, binding.imported) is .Some(md) {
+                return .Some(md)
+            }
+        }
+    }
+    for spec in quoted_host_specs(doc, packs).view_of() {
+        if host_imported_symbol_hover(packs, spec, ident) is .Some(md) {
+            return .Some(md)
         }
     }
     .None
 }
 
-priv fn completions_at(doc: str, line: u64, character: u64) -> Vec<CompletionItem> {
+/// Appends a completion item unless `label` was already emitted.
+priv fn push_completion(mut items: Vec<CompletionItem>, mut seen: Vec<str>, label: str, kind: u32) {
+    if label.is_empty() || seen.contains(label.clone()) {
+        return
+    }
+    seen.push(label.clone())
+    items.push(CompletionItem { label: label.clone(), kind })
+}
+
+/// Appends host-pack virtual-module specifiers that match the typed
+/// module-specifier `prefix`: with a `vael:`/`node:` prefix only matching
+/// host specifiers are offered, and in general specifier context a partial
+/// prefix (e.g. `vaelget/s`) likewise filters host modules cleanly.
+priv fn push_host_module_completions(mut items: Vec<CompletionItem>, mut seen_specs: Vec<str>, packs: Vec<HostPack>, prefix: str) {
+    for pack in packs.view_of() {
+        for vm in pack.virtual_modules.view_of() {
+            if vm.specifier.starts_with(prefix) {
+                push_completion(mut items, mut seen_specs, vm.specifier, 9u32)
+            }
+        }
+    }
+}
+
+priv fn completions_at(doc: str, line: u64, character: u64, packs: Vec<HostPack>) -> Vec<CompletionItem> {
     let items = Vec.new<CompletionItem>()
     let lines = split_doc_lines(doc)
     if line < lines.len() {
-        if open_string_prefix(lines[line], character) is .Some(prefix) {
+        let line_text = lines[line].clone()
+        if open_string_prefix(line_text, character) is .Some(prefix) {
             if prefix.starts_with("vael:") {
                 let specs = vael_module_specifiers()
+                let seen_specs = Vec.new<str>()
                 for i in 0..specs.len() {
-                    items.push(CompletionItem { label: specs[i].clone(), kind: 9u32 })
+                    push_completion(mut items, mut seen_specs, specs[i].clone(), 9u32)
                 }
+                push_host_module_completions(mut items, mut seen_specs, packs, prefix)
                 return items
             }
             if prefix.starts_with("node:") {
                 let specs = node_module_specifiers()
+                let seen_specs = Vec.new<str>()
                 for i in 0..specs.len() {
-                    items.push(CompletionItem { label: specs[i].clone(), kind: 9u32 })
+                    push_completion(mut items, mut seen_specs, specs[i].clone(), 9u32)
                 }
+                push_host_module_completions(mut items, mut seen_specs, packs, prefix)
                 return items
+            }
+            // General module-specifier context (including `import … from "…"`):
+            // built-ins alongside the prefix-matching host-pack virtual modules.
+            let seen_specs = Vec.new<str>()
+            for spec in vael_module_specifiers().view_of() {
+                push_completion(mut items, mut seen_specs, spec, 9u32)
+            }
+            for spec in node_module_specifiers().view_of() {
+                push_completion(mut items, mut seen_specs, spec, 9u32)
+            }
+            push_host_module_completions(mut items, mut seen_specs, packs, prefix)
+            return items
+        }
+        // Member access on a host-pack global (or namespace/default import):
+        // surface exactly that receiver's fields/members.
+        if member_receiver_at(line_text, character) is .Some(recv) {
+            let member_items = Vec.new<CompletionItem>()
+            let member_seen = Vec.new<str>()
+            let receiver_is_host = false
+            for pack in packs.view_of() {
+                for global in pack.globals.view_of() {
+                    if global.name == recv {
+                        receiver_is_host = true
+                        for field in collect_host_global_fields(pack, global).view_of() {
+                            push_completion(mut member_items, mut member_seen, field.name, 5u32)
+                        }
+                    }
+                }
+            }
+            for binding in host_imported_bindings(doc, packs).view_of() {
+                if binding.local != recv {
+                    continue
+                }
+                if binding.imported == "*" {
+                    receiver_is_host = true
+                    for pack in packs.view_of() {
+                        for vm in pack.virtual_modules.view_of() {
+                            if vm.specifier != binding.specifier {
+                                continue
+                            }
+                            for sym in pack.dts_symbols.view_of() {
+                                if sym.module_specifier == binding.specifier {
+                                    push_completion(mut member_items, mut member_seen, sym.name, host_kind_to_lsp(sym.kind))
+                                }
+                            }
+                            for exp in vm.exports.view_of() {
+                                push_completion(mut member_items, mut member_seen, exp.name, host_kind_to_lsp(exp.kind))
+                            }
+                        }
+                    }
+                } else {
+                    let imported_name = if binding.imported == "default" { "default" } else { binding.imported.clone() }
+                    for pack in packs.view_of() {
+                        if find_host_dts_symbol(pack, binding.specifier, imported_name) is .Some(sym) {
+                            if !sym.fields.is_empty() {
+                                receiver_is_host = true
+                                for field in sym.fields.view_of() {
+                                    push_completion(mut member_items, mut member_seen, field.name, 5u32)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if receiver_is_host {
+                return member_items
             }
         }
     }
@@ -806,9 +1427,51 @@ priv fn completions_at(doc: str, line: u64, character: u64) -> Vec<CompletionIte
     let seen = Vec.new<str>()
     for i in 0..decls.len() {
         let name = decls[i].name.clone()
-        if !seen.contains(name) {
+        if !seen.contains(name.clone()) {
             seen.push(name.clone())
             items.push(CompletionItem { label: name, kind: decls[i].kind })
+        }
+    }
+    // Host-pack ambient globals (manifest `globals` + `.d.ts` globals).
+    for pack in packs.view_of() {
+        for global in pack.globals.view_of() {
+            push_completion(mut items, mut seen, global.name, 6u32)
+        }
+        for sym in pack.dts_symbols.view_of() {
+            if sym.module_specifier.is_empty() {
+                push_completion(mut items, mut seen, sym.name, host_kind_to_lsp(sym.kind))
+            }
+        }
+    }
+    // Symbols of host-pack virtual modules imported by this document.
+    for binding in host_imported_bindings(doc, packs).view_of() {
+        if binding.imported == "*" {
+            push_completion(mut items, mut seen, binding.local, 9u32)
+        } else if binding.imported != "default" {
+            let kind: u32 = 6u32
+            for pack in packs.view_of() {
+                if find_host_dts_symbol(pack, binding.specifier, binding.imported) is .Some(sym) {
+                    kind = host_kind_to_lsp(sym.kind)
+                }
+            }
+            push_completion(mut items, mut seen, binding.local, kind)
+        }
+    }
+    for spec in quoted_host_specs(doc, packs).view_of() {
+        for pack in packs.view_of() {
+            for vm in pack.virtual_modules.view_of() {
+                if vm.specifier != spec {
+                    continue
+                }
+                for sym in pack.dts_symbols.view_of() {
+                    if sym.module_specifier == spec {
+                        push_completion(mut items, mut seen, sym.name, host_kind_to_lsp(sym.kind))
+                    }
+                }
+                for exp in vm.exports.view_of() {
+                    push_completion(mut items, mut seen, exp.name, host_kind_to_lsp(exp.kind))
+                }
+            }
         }
     }
     items
@@ -833,6 +1496,57 @@ priv fn definition_at(doc: str, line: u64, character: u64) -> Option<SymbolDecl>
                 end_char: decls[i].end_char,
                 decl_line: decls[i].decl_line.clone(),
             })
+        }
+    }
+    .None
+}
+
+/// Host-pack go-to-definition: when no local declaration matched, resolve
+/// the identifier against active packs' ambient `.d.ts` globals and the
+/// symbols of host-pack virtual modules imported by `doc`, returning the
+/// exact `file://` URI and line/character range inside the `.d.ts` file.
+priv fn host_definition_at(doc: str, line: u64, character: u64, packs: Vec<HostPack>) -> Option<HostDefinition> {
+    let lines = split_doc_lines(doc)
+    if line >= lines.len() {
+        return .None
+    }
+    let line_text = lines[line].clone()
+    let .Some(ident) = identifier_at(line_text, character) else {
+        return .None
+    }
+    if member_receiver_before(line_text, character) is .Some(recv) {
+        for binding in host_imported_bindings(doc, packs).view_of() {
+            if binding.local == recv && binding.imported == "*" {
+                for pack in packs.view_of() {
+                    if find_host_dts_symbol(pack, binding.specifier, ident) is .Some(sym) {
+                        return .Some(host_definition_for(sym))
+                    }
+                }
+            }
+        }
+        return .None
+    }
+    for pack in packs.view_of() {
+        for sym in pack.dts_symbols.view_of() {
+            if sym.module_specifier.is_empty() && sym.name == ident {
+                return .Some(host_definition_for(sym))
+            }
+        }
+    }
+    for binding in host_imported_bindings(doc, packs).view_of() {
+        if binding.local == ident && binding.imported != "*" && binding.imported != "default" {
+            for pack in packs.view_of() {
+                if find_host_dts_symbol(pack, binding.specifier, binding.imported) is .Some(sym) {
+                    return .Some(host_definition_for(sym))
+                }
+            }
+        }
+    }
+    for spec in quoted_host_specs(doc, packs).view_of() {
+        for pack in packs.view_of() {
+            if find_host_dts_symbol(pack, spec, ident) is .Some(sym) {
+                return .Some(host_definition_for(sym))
+            }
         }
     }
     .None
@@ -945,7 +1659,7 @@ pub fn LspServer.handle_message(mut srv: LspServer, body: str) -> Option<str> {
         }
         let line = extract_json_u64_field(params, "line") ?? 0
         let character = extract_json_u64_field(params, "character") ?? 0
-        if hover_at(doc, line, character) is .Some(md) {
+        if hover_at(doc, line, character, active_packs_for_uri(srv, uri)) is .Some(md) {
             return .Some(build_hover_response(id, md))
         }
         return .Some(build_null_result(id))
@@ -959,7 +1673,7 @@ pub fn LspServer.handle_message(mut srv: LspServer, body: str) -> Option<str> {
         }
         let line = extract_json_u64_field(params, "line") ?? 0
         let character = extract_json_u64_field(params, "character") ?? 0
-        return .Some(build_completion_response(id, completions_at(doc, line, character)))
+        return .Some(build_completion_response(id, completions_at(doc, line, character, active_packs_for_uri(srv, uri))))
     }
     if method == "textDocument/definition" {
         let .Some(uri) = extract_json_str_field(params, "uri") else {
@@ -972,6 +1686,18 @@ pub fn LspServer.handle_message(mut srv: LspServer, body: str) -> Option<str> {
         let character = extract_json_u64_field(params, "character") ?? 0
         if definition_at(doc, line, character) is .Some(decl) {
             return .Some(build_definition_response(id, uri, decl.line, decl.start_char, decl.end_char))
+        }
+        if host_definition_at(doc, line, character, active_packs_for_uri(srv, uri)) is .Some(target) {
+            return .Some(build_definition_response(id, target.uri, target.line, target.start_char, target.end_char))
+        }
+        return .Some(build_null_result(id))
+    }
+    if method == "vael/reloadHostPacks" || method == "workspace/didChangeWatchedFiles" {
+        // Live reload is performed by `LspProxySession` (which owns the
+        // Fs/Env capabilities); a bare `LspServer` just acknowledges so a
+        // requesting client never hangs waiting for a response.
+        if id == "null" {
+            return .None
         }
         return .Some(build_null_result(id))
     }
