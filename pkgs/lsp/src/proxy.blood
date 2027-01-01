@@ -94,6 +94,16 @@ pub fn LspProxySession.is_initialized(sess: LspProxySession) -> bool {
     sess.initialized
 }
 
+/// Returns the host packs currently loaded for this session's workspace.
+pub fn LspProxySession.host_packs(sess: LspProxySession) -> Vec<HostPack> {
+    sess.server.host_packs()
+}
+
+/// Returns the routing host-file globs populated from the loaded packs.
+pub fn LspProxySession.host_file_globs(sess: LspProxySession) -> Vec<str> {
+    sess.cfg.host_file_globs.clone()
+}
+
 /// Returns the recorded owner of `uri`, if it was opened in this session.
 pub fn LspProxySession.route_of(sess: LspProxySession, uri: str) -> Option<RouteTarget> {
     sess.owners.lookup(uri.clone())
@@ -597,6 +607,21 @@ priv fn extract_params_uri(params: str) -> str {
     extract_json_str_field(params, "uri") ?? ""
 }
 
+/// (Re)loads static host-app packs for the session workspace root and
+/// mirrors their `files` globs into `cfg.host_file_globs` for routing.
+priv fn reload_host_packs(mut sess: LspProxySession) needs { std.sys.Env, std.sys.Fs } {
+    sess.server.set_workspace_root(sess.cfg.workspace_root.clone())
+    sess.server.load_host_packs()
+    sess.cfg.host_file_globs = host_file_globs_for_packs(sess.server.host_packs())
+}
+
+/// Returns `true` when a `workspace/didChangeWatchedFiles` params payload
+/// reports a changed `vjs-host.json` anywhere, or a changed `.d.ts` under
+/// an `lsp-hosts` directory — the changes that require a pack reload.
+priv fn watched_files_relevant(params: str) -> bool {
+    params.contains("vjs-host.json") || (params.contains("lsp-hosts") && params.contains(".d.ts"))
+}
+
 priv fn route_for_open_uri(sess: LspProxySession, uri: str, source_opt: Option<str>) -> RouteTarget needs { std.sys.Fs } {
     match sess.owners.lookup(uri.clone()) {
         .Some(t) => t,
@@ -670,6 +695,7 @@ pub fn LspProxySession.handle_message(mut sess: LspProxySession, body: str) -> V
             .None => {},
         }
         apply_cli_precedence(mut sess)
+        reload_host_packs(mut sess)
         match sess.server.handle_message(body) {
             .Some(resp) => outs.push(resp),
             .None => {},
@@ -749,6 +775,21 @@ pub fn LspProxySession.handle_message(mut sess: LspProxySession, body: str) -> V
             if child_write_frame(mut sess, encode_frame(body)) {
                 drain_child_brief(mut sess, mut outs)
             }
+        }
+        return outs
+    }
+
+    if method == "vael/reloadHostPacks" {
+        reload_host_packs(mut sess)
+        if id != "null" {
+            outs.push(build_null_result(id))
+        }
+        return outs
+    }
+
+    if method == "workspace/didChangeWatchedFiles" {
+        if watched_files_relevant(params) {
+            reload_host_packs(mut sess)
         }
         return outs
     }
@@ -1091,6 +1132,7 @@ pub fn parse_lsp_cli_args(bin_name: str, args: Vec<str>) -> (u8, Option<LspRouti
         disable_paths: disable_paths,
         fallback_cmd: fallback_cmd,
         auto_fallback_ts: auto_ts,
+        host_file_globs: Vec.new<str>(),
     }
     (0u8, .Some(cfg))
 }

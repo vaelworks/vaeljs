@@ -1,0 +1,412 @@
+/// Tests for static host-app LSP packs (`vjs-host.json`): glob matching,
+/// safe-path rejection, workspace-over-user precedence, `.d.ts` extraction,
+/// and end-to-end `LspServer`/`LspProxySession` activation.
+namespace vaeljs.lsp
+
+/// Writes `text` to `path` under the active Fs layer, creating parents.
+priv fn hp_write_file(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all(parent_dir(path))?
+    std.sys.write_text(path, text)?
+}
+
+/// Builds a routing config rooted at `root`, optionally with a fallback cmd.
+priv fn hp_cfg_with(root: str, with_fallback: bool) -> LspRoutingConfig {
+    let cfg = LspRoutingConfig.new()
+    if !root.is_empty() {
+        cfg.workspace_root = .Some(root.clone())
+    }
+    if with_fallback {
+        cfg.fallback_cmd = ["vtsls", "--stdio"]
+    }
+    cfg
+}
+
+/// Joins proxy output bodies with newlines for substring assertions.
+priv fn hp_joined(bodies: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    for i in 0..bodies.len() {
+        out.push_str(bodies[i].clone())
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Builds a JSON-RPC request body with `textDocument.uri` and a position.
+priv fn hp_position_request(id: u64, method: str, uri: str, line: u64, character: u64) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"$method\",\"params\":{\"textDocument\":{\"uri\":${vaeljs.swc.js_string_literal(uri)}},\"position\":{\"line\":$line,\"character\":$character}}}"
+}
+
+/// Builds a `textDocument/didOpen` notification body for `uri`/`text`.
+priv fn hp_did_open(uri: str, text: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\",\"params\":{\"textDocument\":{\"uri\":${vaeljs.swc.js_string_literal(uri)},\"text\":${vaeljs.swc.js_string_literal(text)}}}}"
+}
+
+/// Finds an extracted `.d.ts` symbol by name.
+priv fn hp_find_symbol(symbols: Vec<HostDtsSymbol>, name: str) -> Option<HostDtsSymbol> {
+    for sym in symbols.view_of() {
+        if sym.name == name {
+            return .Some(sym.clone())
+        }
+    }
+    .None
+}
+
+/// Writes a complete `vaelget` host pack under `$base/vaelget/` with the
+/// given manifest `version` (used to prove workspace-over-user precedence).
+priv fn hp_write_vaelget_pack(base: str, version: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = "$base/vaelget"
+    hp_write_file("$dir/vjs-host.json", """
+{
+  "name": "vaelget",
+  "version": "$version",
+  "files": ["vpkg.{vts,vjs,ts,js}", "vaelenv.{vts,vjs}", ".vaelenv.{vts,vjs}", "scripts/{install,uninstall}.{vts,vjs}"],
+  "types": ["vaelget.d.ts"],
+  "virtualModules": {
+    "vaelget/sdk": { "types": "sdk.d.ts", "doc": "VaelGet SDK" },
+    "vael:hearth": "hearth.d.ts"
+  },
+  "globals": [
+    { "name": "ctx", "type": "VaelGetContext", "doc": "Host context", "fields": [{ "name": "pkg", "type": "string", "doc": "Package name" }] }
+  ],
+  "schemas": [{ "fileMatch": ["vpkg.json"], "schema": "schema.json" }]
+}
+""")?
+    hp_write_file("$dir/vaelget.d.ts", "/** Context for vaelget scripts. */\ninterface VaelGetContext {\n  /** Package name. */\n  pkg: string;\n  /** Version. */\n  version: string;\n}\n/** The injected context. */\ndeclare const ctx: VaelGetContext;\n")?
+    hp_write_file("$dir/sdk.d.ts", "/** VaelGet SDK types. */\ndeclare module \"vaelget/sdk\" {\n  /** Fetch a package. */\n  export function fetchPkg(id: string): Promise<string>;\n}\n")?
+    hp_write_file("$dir/hearth.d.ts", "/** Hearth helper. */\nexport function hearthInit(): void;\n")?
+    hp_write_file("$dir/schema.json", "{}\n")?
+}
+
+test "host glob matching expands braces and matches **, *, and ?" {
+    assert(matches_host_glob("vpkg.{vts,vjs}", "vpkg.vts"))
+    assert(matches_host_glob("vpkg.{vts,vjs}", "vpkg.vjs"))
+    assert(matches_host_glob("vpkg.{vts,vjs}", "scripts/vpkg.vts"))
+    assert(!matches_host_glob("vpkg.{vts,vjs}", "vpkg.ts"))
+    assert(!matches_host_glob("vpkg.{vts,vjs}", "other.vts"))
+    assert(matches_host_glob("scripts/{install,uninstall}.{vts,vjs}", "scripts/install.vts"))
+    assert(matches_host_glob("scripts/{install,uninstall}.{vts,vjs}", "scripts/uninstall.vjs"))
+    assert(!matches_host_glob("scripts/{install,uninstall}.{vts,vjs}", "scripts/install.ts"))
+    assert(!matches_host_glob("scripts/{install,uninstall}.{vts,vjs}", "other/install.vts"))
+    assert(matches_host_glob("**/*.vts", "a/b/c.vts"))
+    assert(matches_host_glob("**/*.vts", "c.vts"))
+    assert(!matches_host_glob("**/*.vts", "a/b/c.ts"))
+    assert(matches_host_glob("src/**/test?.ts", "src/a/b/test1.ts"))
+    assert(matches_host_glob("src/**/test?.ts", "src/test1.ts"))
+    assert(!matches_host_glob("src/**/test?.ts", "src/a/b/test12.ts"))
+    assert(matches_host_glob("scripts/*.vts", "scripts/run.vts"))
+    assert(!matches_host_glob("scripts/*.vts", "scripts/sub/run.vts"))
+    assert(matches_host_glob("*.{vts,vjs}", "deep/nested/tool.vjs"))
+    assert(!matches_host_glob("", "vpkg.vts"))
+    assert(expand_braces("vpkg.{vts,vjs}").len() == 2)
+    assert(expand_braces("scripts/{install,uninstall}.{vts,vjs}").len() == 4)
+    assert(MAX_HOST_PACKS == 64)
+    assert(MAX_HOST_MANIFEST_BYTES == 1024 * 1024)
+    assert(MAX_HOST_DTS_BYTES == 4 * 1024 * 1024)
+}
+
+test "host glob brace expansion is capped against brace bombs" {
+    let many = std.bytes.Bytes.new()
+    many.push_str("vpkg.{")
+    for i in 0..200 {
+        if i > 0 {
+            many.push_byte(',')
+        }
+        many.push_str("e$i")
+    }
+    many.push_byte('}')
+    let pattern = many.to_str() ?? ""
+    let expanded = expand_braces(pattern.clone())
+    assert(expanded.len() <= 64)
+    assert(expanded.len() == 64)
+    assert(matches_host_glob(pattern.clone(), "vpkg.e0"))
+    let nested = expand_braces("x.{a,b}{c,d}{e,f}{g,h}{i,j}{k,l}{m,n}")
+    assert(nested.len() <= 64)
+}
+
+test "host relative paths reject absolute, dotdot, backslash, and drive paths" {
+    assert(is_safe_host_relative_path("vaelget.d.ts"))
+    assert(is_safe_host_relative_path("types/sdk.d.ts"))
+    assert(!is_safe_host_relative_path(""))
+    assert(!is_safe_host_relative_path("../outside.d.ts"))
+    assert(!is_safe_host_relative_path("types/../../outside.d.ts"))
+    assert(!is_safe_host_relative_path("/etc/passwd"))
+    assert(!is_safe_host_relative_path("C:/windows/evil.d.ts"))
+    assert(!is_safe_host_relative_path("types\\evil.d.ts"))
+    provide { std.sys.MemFs } {
+        assert(host_path_is_contained("/ws/pack/app", "types/a.d.ts"))
+        assert(!host_path_is_contained("/ws/pack/app", "../secret.d.ts"))
+        assert(!host_path_is_contained("/ws/pack/app", "/abs.d.ts"))
+    }
+}
+
+test "manifest parsing drops unsafe types, shorthand, and schema paths" {
+    let manifest = "{\"name\":\"vaelget\",\"version\":\"2.0\",\"files\":[\"vpkg.{vts,vjs}\"],\"types\":[\"../outside.d.ts\",\"/abs.d.ts\",\"good.d.ts\"],\"virtualModules\":{\"vaelget/sdk\":{\"types\":\"../evil.d.ts\",\"doc\":\"SDK\"},\"vael:hearth\":\"types/hearth.d.ts\",\"bad\":\"/abs.d.ts\"},\"globals\":[{\"name\":\"ctx\",\"type\":\"Ctx\",\"doc\":\"Ctx doc\",\"fields\":[{\"name\":\"pkg\",\"type\":\"string\",\"doc\":\"Pkg\"}]}],\"schemas\":[{\"fileMatch\":[\"vpkg.json\"],\"schema\":\"../evil.json\"},{\"file_match\":[\"a.json\"],\"schema\":\"ok.json\"}]}"
+    let .Some(pack) = parse_host_pack_manifest(manifest, "/ws/.vael/lsp-hosts/vaelget", "/ws/.vael/lsp-hosts/vaelget/vjs-host.json") else {
+        assert(false)
+        return
+    }
+    assert(pack.name == "vaelget")
+    assert(pack.version == "2.0")
+    assert(pack.files.len() == 1 && pack.files[0] == "vpkg.{vts,vjs}")
+    assert(pack.types.len() == 1 && pack.types[0] == "good.d.ts")
+    assert(pack.virtual_modules.len() == 3)
+    assert(pack.virtual_modules[0].specifier == "vaelget/sdk")
+    assert(pack.virtual_modules[0].types.is_empty())
+    assert(pack.virtual_modules[0].doc == "SDK")
+    assert(pack.virtual_modules[1].specifier == "vael:hearth")
+    assert(pack.virtual_modules[1].types == "types/hearth.d.ts")
+    assert(pack.virtual_modules[2].specifier == "bad")
+    assert(pack.virtual_modules[2].types.is_empty())
+    assert(pack.globals.len() == 1 && pack.globals[0].name == "ctx")
+    assert(pack.globals[0].fields.len() == 1 && pack.globals[0].fields[0].name == "pkg")
+    assert(pack.globals[0].fields[0].typ == "string")
+    assert(pack.schemas.len() == 2)
+    assert(pack.schemas[0].schema.is_empty())
+    assert(pack.schemas[0].file_match.contains("vpkg.json"))
+    assert(pack.schemas[1].schema == "ok.json")
+    assert(pack.schemas[1].file_match.contains("a.json"))
+}
+
+test "manifest parsing defaults the pack name to its directory name" {
+    let .Some(pack) = parse_host_pack_manifest("{\"files\":[]}", "/hosts/myapp", "/hosts/myapp/vjs-host.json") else {
+        assert(false)
+        return
+    }
+    assert(pack.name == "myapp")
+    assert(parse_host_pack_manifest("not json", "/hosts/myapp", "/hosts/myapp/vjs-host.json").is_none())
+}
+
+test "dts extraction registers modules, ambient globals, docs, and interface fields" {
+    let text = "/** Module doc. */\ndeclare module \"vaelget/sdk\" {\n  /** Fetch a package. */\n  export function fetchPkg(id: string): Promise<string>;\n  export const VERSION: string;\n}\n/** Ctx doc. */\ndeclare const ctx: Ctx;\ndeclare global {\n  /** Global helper. */\n  function helper(): void;\n}\ninterface Ctx {\n  /** Package name. */\n  pkg: string;\n  init(): void;\n}\n"
+    let symbols = extract_dts_pack_info("/pack/sdk.d.ts", text)
+    assert(symbols.len() == 5)
+    let .Some(fetch_pkg) = hp_find_symbol(symbols, "fetchPkg") else {
+        assert(false)
+        return
+    }
+    assert(fetch_pkg.module_specifier == "vaelget/sdk")
+    assert(fetch_pkg.kind == "function")
+    assert(fetch_pkg.doc == "Fetch a package.")
+    assert(fetch_pkg.signature.contains("fetchPkg(id: string)"))
+    assert(fetch_pkg.line == 3)
+    assert(fetch_pkg.start_char == 18)
+    assert(fetch_pkg.end_char == 26)
+    assert(fetch_pkg.source_path == "/pack/sdk.d.ts")
+    let .Some(ctx_sym) = hp_find_symbol(symbols, "ctx") else {
+        assert(false)
+        return
+    }
+    assert(ctx_sym.module_specifier.is_empty())
+    assert(ctx_sym.doc == "Ctx doc.")
+    assert(ctx_sym.line == 7)
+    assert(ctx_sym.start_char == 14)
+    let .Some(helper) = hp_find_symbol(symbols, "helper") else {
+        assert(false)
+        return
+    }
+    assert(helper.module_specifier.is_empty())
+    assert(helper.doc == "Global helper.")
+    let .Some(iface) = hp_find_symbol(symbols, "Ctx") else {
+        assert(false)
+        return
+    }
+    assert(iface.kind == "interface")
+    assert(iface.fields.len() == 2)
+    assert(iface.fields[0].name == "pkg")
+    assert(iface.fields[0].typ == "string")
+    assert(iface.fields[0].doc == "Package name.")
+    assert(iface.fields[1].name == "init")
+    assert(iface.fields[1].typ.contains("init(): void"))
+}
+
+test "workspace pack overrides user-wide pack and drives LSP end to end" {
+    provide { std.sys.MemFs, std.sys.Env.Test } {
+        std.sys.Env.Test.set("VAEL_LSP_HOSTS_DIR", "/userhosts")
+        hp_write_vaelget_pack("/ws/.vael/lsp-hosts", "1.2.3")?
+        hp_write_vaelget_pack("/userhosts", "9.9.9")?
+
+        let srv = LspServer.new()
+        assert(srv.host_pack_count() == 0)
+        assert(srv.workspace_root().is_none())
+        srv.set_workspace_root(.Some("/ws"))
+        assert(srv.workspace_root() == .Some("/ws"))
+        srv.load_host_packs()
+
+        assert(srv.host_pack_count() == 1)
+        let packs = srv.host_packs()
+        assert(packs[0].name == "vaelget")
+        assert(packs[0].version == "1.2.3")
+        assert(packs[0].dir == "/ws/.vael/lsp-hosts/vaelget")
+        assert(packs[0].types.contains("vaelget.d.ts"))
+        assert(packs[0].schemas.len() == 1 && packs[0].schemas[0].schema == "schema.json")
+        assert(srv.host_pack_names().contains("vaelget"))
+
+        let uri = "file:///ws/vpkg.vts"
+        let doc = "import { fetchPkg } from \"vaelget/sdk\";\nconst p = ctx.pkg;\nctx.version;\nfetchPkg(\"x\");\nctx.\n"
+        let _opened = srv.handle_message(hp_did_open(uri, doc))
+
+        // Module-specifier completion inside `from "vaelget/…`.
+        let comp_spec = srv.handle_message(hp_position_request(1, "textDocument/completion", uri, 0, 35)) ?? ""
+        assert(comp_spec.contains("\"label\":\"vaelget/sdk\",\"kind\":9"))
+        assert(comp_spec.contains("\"label\":\"vael:assert\",\"kind\":9"))
+        assert(comp_spec.contains("\"label\":\"node:fs\",\"kind\":9"))
+
+        // Member completion on the ambient `ctx` global (manifest + .d.ts fields).
+        let comp_member = srv.handle_message(hp_position_request(2, "textDocument/completion", uri, 4, 4)) ?? ""
+        assert(comp_member.contains("\"label\":\"pkg\",\"kind\":5"))
+        assert(comp_member.contains("\"label\":\"version\",\"kind\":5"))
+
+        // General completion offers ambient globals and imported symbols.
+        let comp_general = srv.handle_message(hp_position_request(3, "textDocument/completion", uri, 3, 2)) ?? ""
+        assert(comp_general.contains("\"label\":\"ctx\""))
+        assert(comp_general.contains("\"label\":\"fetchPkg\",\"kind\":3"))
+
+        // Hover: module specifier, global, global field, imported symbol.
+        let hov_spec = srv.handle_message(hp_position_request(4, "textDocument/hover", uri, 0, 30)) ?? ""
+        assert(hov_spec.contains("vaelget/sdk"))
+        assert(hov_spec.contains("host pack: vaelget"))
+        assert(hov_spec.contains("1.2.3"))
+        let hov_ctx = srv.handle_message(hp_position_request(5, "textDocument/hover", uri, 1, 11)) ?? ""
+        assert(hov_ctx.contains("VaelGetContext"))
+        assert(hov_ctx.contains("host pack: vaelget"))
+        let hov_field = srv.handle_message(hp_position_request(6, "textDocument/hover", uri, 1, 15)) ?? ""
+        assert(hov_field.contains("ctx.pkg"))
+        assert(hov_field.contains("string"))
+        assert(hov_field.contains("Package name"))
+        let hov_fetch = srv.handle_message(hp_position_request(7, "textDocument/hover", uri, 3, 2)) ?? ""
+        assert(hov_fetch.contains("fetchPkg(id: string): Promise<string>"))
+        assert(hov_fetch.contains("Fetch a package."))
+        assert(hov_fetch.contains("host pack: vaelget"))
+
+        // Definition jumps into the pack `.d.ts` files at exact ranges.
+        let def_fetch = srv.handle_message(hp_position_request(8, "textDocument/definition", uri, 3, 2)) ?? ""
+        assert(def_fetch.contains("\"uri\":\"file:///ws/.vael/lsp-hosts/vaelget/sdk.d.ts\""))
+        assert(def_fetch.contains("\"line\":3,\"character\":18"))
+        let def_ctx = srv.handle_message(hp_position_request(9, "textDocument/definition", uri, 1, 11)) ?? ""
+        assert(def_ctx.contains("\"uri\":\"file:///ws/.vael/lsp-hosts/vaelget/vaelget.d.ts\""))
+        assert(def_ctx.contains("\"line\":8,\"character\":14"))
+
+        // A `vpkg.ts` document activates the same pack via its `files` glob.
+        let ts_uri = "file:///ws/vpkg.ts"
+        let _ts_opened = srv.handle_message(hp_did_open(ts_uri, "ctx.\n"))
+        let comp_ts = srv.handle_message(hp_position_request(10, "textDocument/completion", ts_uri, 0, 4)) ?? ""
+        assert(comp_ts.contains("\"label\":\"pkg\""))
+
+        // An unrelated document does not activate the pack.
+        let other_uri = "file:///ws/other.vts"
+        let _other_opened = srv.handle_message(hp_did_open(other_uri, "ctx.\nctx;\n"))
+        let comp_other = srv.handle_message(hp_position_request(11, "textDocument/completion", other_uri, 0, 4)) ?? ""
+        assert(!comp_other.contains("\"label\":\"pkg\""))
+        let hov_other = srv.handle_message(hp_position_request(12, "textDocument/hover", other_uri, 1, 1)) ?? ""
+        assert(hov_other.contains("\"result\":null"))
+    }
+}
+
+test "route_uri sends host-glob ts/js files to Vael unless disabled" {
+    provide { std.sys.MemFs } {
+        let cfg = hp_cfg_with("/ws", true)
+        cfg.host_file_globs = ["vpkg.{vts,vjs,ts,js}", "scripts/{install,uninstall}.{vts,vjs}"]
+        assert(route_uri(cfg, "file:///ws/vpkg.ts", .None) == .Vael)
+        assert(route_uri(cfg, "file:///ws/vpkg.js", .None) == .Vael)
+        assert(route_uri(cfg, "file:///ws/other.ts", .None) == .Fallback)
+        assert(route_uri(cfg, "file:///ws/scripts/install.vts", .None) == .Vael)
+
+        let disabled = cfg.clone()
+        disabled.disable_paths = ["vpkg.ts"]
+        assert(route_uri(disabled, "file:///ws/vpkg.ts", .None) == .Fallback)
+
+        let enabled_only = hp_cfg_with("/ws", true)
+        enabled_only.enable_paths = ["src"]
+        enabled_only.host_file_globs = ["vpkg.{vts,vjs,ts,js}"]
+        assert(route_uri(enabled_only, "file:///ws/vpkg.ts", .None) == .Vael)
+    }
+}
+
+test "symlink-escaping types paths are rejected on load" {
+    provide { std.sys.Host } {
+        match std.sys.which("ln", .BinaryOnly) {
+            .Some(_) => {
+                let tmp = std.test.TempDir.with_prefix("v92sym")?
+                defer { std.test.TempDir.close_quiet(move tmp) }
+                let base = std.test.TempDir.path(tmp)
+                let app = "$base/pack/vaelget"
+                hp_write_file("$base/outside.d.ts", "declare const SECRET: string;\n")?
+                hp_write_file("$app/good.d.ts", "declare const GOOD: string;\n")?
+                hp_write_file("$app/vjs-host.json", "{\"name\":\"vaelget\",\"types\":[\"evil.d.ts\",\"good.d.ts\"]}\n")?
+                let cmd = std.sys.command("ln")
+                cmd.args = ["-s", "$base/outside.d.ts", "$app/evil.d.ts"]
+                let _linked = try {
+                    let _out = std.sys.Process.run(cmd)?
+                    true
+                } catch {
+                    std.sys.IoError { .. } => false,
+                    std.sys.Nonzero { .. } => false,
+                }
+                let .Some(pack) = load_host_pack_at(app) else {
+                    assert(false)
+                    return
+                }
+                assert(pack.types.contains("good.d.ts"))
+                assert(!pack.types.contains("evil.d.ts"))
+                assert(hp_find_symbol(pack.dts_symbols, "SECRET").is_none())
+                assert(hp_find_symbol(pack.dts_symbols, "GOOD").is_some())
+            }
+            .None => {
+                assert(true)
+            }
+        }
+    }
+}
+
+test "proxy discovers packs on initialize, routes vpkg.ts to Vael, and reloads live" {
+    provide { std.sys.Host } {
+        let tmp = std.test.TempDir.with_prefix("v92proxy")?
+        defer { std.test.TempDir.close_quiet(move tmp) }
+        let base = std.test.TempDir.path(tmp)
+        let ws = "$base/ws"
+        let cfg = hp_cfg_with(ws, true)
+        let sess = LspProxySession.new(cfg)
+
+        let init_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"rootUri\":\"file://$ws\",\"capabilities\":{}}}")
+        assert(hp_joined(init_out).contains("capabilities"))
+        assert(sess.host_packs().is_empty())
+
+        let vts_uri = "file://$ws/vpkg.vts"
+        let _opened = sess.handle_message(hp_did_open(vts_uri, "ctx.\n"))
+        let comp_before = hp_joined(sess.handle_message(hp_position_request(2, "textDocument/completion", vts_uri, 0, 4)))
+        assert(!comp_before.contains("\"label\":\"pkg\""))
+
+        // Host pack appears after initialize; live reload picks it up.
+        let pack_written = try {
+            hp_write_vaelget_pack("$ws/.vael/lsp-hosts", "1.2.3")?
+            true
+        } catch {
+            std.sys.IoError { .. } => false,
+        }
+        assert(pack_written)
+        let reload_out = sess.handle_message("{\"jsonrpc\":\"2.0\",\"method\":\"vael/reloadHostPacks\",\"params\":{}}")
+        assert(reload_out.is_empty())
+        assert(sess.host_packs().len() == 1)
+        assert(sess.host_packs()[0].version == "1.2.3")
+        assert(sess.host_file_globs().contains("vpkg.{vts,vjs,ts,js}"))
+
+        let comp_after = hp_joined(sess.handle_message(hp_position_request(3, "textDocument/completion", vts_uri, 0, 4)))
+        assert(comp_after.contains("\"label\":\"pkg\""))
+
+        // Watched-file notifications for pack files also reload.
+        let watched = "{\"jsonrpc\":\"2.0\",\"method\":\"workspace/didChangeWatchedFiles\",\"params\":{\"changes\":[{\"uri\":\"file://$ws/.vael/lsp-hosts/vaelget/vjs-host.json\",\"type\":2}]}"
+        let watched_out = sess.handle_message(watched)
+        assert(watched_out.is_empty())
+        assert(sess.host_packs().len() == 1)
+
+        // `vpkg.ts` routes to the built-in server via the host glob,
+        // without ever spawning the configured fallback.
+        let ts_uri = "file://$ws/vpkg.ts"
+        let ts_open = sess.handle_message(hp_did_open(ts_uri, "ctx.\n"))
+        assert(sess.route_of(ts_uri) == .Some(.Vael))
+        assert(hp_joined(ts_open).contains("publishDiagnostics"))
+        assert(!sess.fallback_running())
+
+        LspProxySession.close_fallback(move sess)
+    }
+}
