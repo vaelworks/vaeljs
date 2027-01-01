@@ -372,7 +372,7 @@ pub fn TcpServer.accept_http_timeout(
 
 /// Formats and writes `resp` to a raw accepted TCP connection descriptor,
 /// half-closes the write side, and closes the descriptor.
-pub fn respond_http_conn(raw_conn_fd: i32, resp: HttpResponse) needs { std.sys.Net } fails { Error } {
+pub fn respond_http_conn(raw_conn_fd: i32, resp: HttpResponse) needs { std.sys.Net, std.os.Libc } fails { Error } {
     if raw_conn_fd < 0i32 {
         fail Error.Network { detail: "invalid connection descriptor" }
     }
@@ -391,7 +391,7 @@ pub fn respond_http_conn_bytes(
     status: u16,
     headers: Map<str, str>,
     body: [u8],
-) needs { std.sys.Net } fails { Error } {
+) needs { std.sys.Net, std.os.Libc } fails { Error } {
     if raw_conn_fd < 0i32 {
         fail Error.Network { detail: "invalid connection descriptor" }
     }
@@ -414,7 +414,7 @@ pub fn respond_http_conn_bytes_pairs(
     status: u16,
     headers: Vec<(str, str)>,
     body: [u8],
-) needs { std.sys.Net } fails { Error } {
+) needs { std.sys.Net, std.os.Libc } fails { Error } {
     if raw_conn_fd < 0i32 {
         fail Error.Network { detail: "invalid connection descriptor" }
     }
@@ -1008,7 +1008,7 @@ pub fn tcp_connect_nonblocking(host: str, port: u16) -> i32 needs { std.sys.Net 
 /// without blocking, returning the number of bytes sent.
 ///
 /// Does not take ownership of or close `raw_fd`.
-pub fn tcp_send_bytes(raw_fd: i32, data: [u8]) -> u64 needs { std.sys.Net } fails { Error } {
+pub fn tcp_send_bytes(raw_fd: i32, data: [u8]) -> u64 needs { std.sys.Net, std.os.Libc } fails { Error } {
     if raw_fd < 0i32 {
         fail Error.Network { detail: "invalid TCP connection descriptor" }
     }
@@ -1049,7 +1049,7 @@ pub fn tcp_send_bytes(raw_fd: i32, data: [u8]) -> u64 needs { std.sys.Net } fail
 /// `1..=1048576`, defaulting to `65536` when `0`) from `raw_fd`.
 ///
 /// Does not take ownership of or close `raw_fd`.
-pub fn tcp_recv_nonblocking(raw_fd: i32, max_bytes: u64) -> TcpRecvResult needs { std.sys.Net } fails { Error } {
+pub fn tcp_recv_nonblocking(raw_fd: i32, max_bytes: u64) -> TcpRecvResult needs { std.sys.Net, std.os.Libc } fails { Error } {
     if raw_fd < 0i32 {
         fail Error.Network { detail: "invalid TCP connection descriptor" }
     }
@@ -1081,14 +1081,14 @@ pub fn tcp_recv_nonblocking(raw_fd: i32, max_bytes: u64) -> TcpRecvResult needs 
 /// Closes a raw TCP client connection descriptor.
 ///
 /// Negative descriptors are ignored.
-pub fn tcp_close_raw(raw_fd: i32) needs { std.sys.Net } {
+pub fn tcp_close_raw(raw_fd: i32) needs { std.sys.Net, std.os.Libc } {
     close_raw_conn(raw_fd)
 }
 
 /// Closes a raw accepted TCP connection descriptor without writing a response.
 ///
 /// Negative descriptors are ignored.
-pub fn close_raw_conn(raw_conn_fd: i32) needs { std.sys.Net } {
+pub fn close_raw_conn(raw_conn_fd: i32) needs { std.sys.Net, std.os.Libc } {
     if raw_conn_fd >= 0i32 {
         let conn = std.os.from_raw(raw_conn_fd)
         std.sys.Net.close_quiet(move conn)
@@ -1103,7 +1103,7 @@ pub fn TcpServer.into_raw(move s: TcpServer) -> i32 {
 
 /// Reconstructs a `TcpServer` from a raw OS descriptor previously obtained via
 /// `TcpServer.into_raw`.
-pub fn TcpServer.from_raw(raw_fd: i32, port: u16) -> TcpServer {
+pub fn TcpServer.from_raw(raw_fd: i32, port: u16) -> TcpServer needs { std.os.Libc } {
     TcpServer {
         listener: std.os.from_raw(raw_fd),
         port: port,

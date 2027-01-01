@@ -885,7 +885,7 @@ priv fn tcp_client_connect_op(
     info: vaeljs.quickjs.CallInfo,
     perms: vaeljs.module_policy.Permissions,
     perm_slot: u64,
-) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, std.os.Libc, HostOps } {
     try {
         let host_raw = if info.argc() >= 3u32 {
             let a2 = info.arg(2u32)?
@@ -944,7 +944,7 @@ priv fn tcp_client_send_op(
     info: vaeljs.quickjs.CallInfo,
     perms: vaeljs.module_policy.Permissions,
     perm_slot: u64,
-) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, std.os.Libc, HostOps } {
     try {
         let a2 = info.arg(2u32)?
         defer a2.close()
@@ -1008,7 +1008,7 @@ priv fn tcp_client_recv_op(
     info: vaeljs.quickjs.CallInfo,
     perms: vaeljs.module_policy.Permissions,
     perm_slot: u64,
-) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, std.os.Libc, HostOps } {
     try {
         let a2 = info.arg(2u32)?
         defer a2.close()
@@ -1066,7 +1066,7 @@ priv fn tcp_client_recv_op(
 priv fn tcp_client_close_op(
     info: vaeljs.quickjs.CallInfo,
     perm_slot: u64,
-) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, HostOps } {
+) -> i32 needs { vaeljs.quickjs.Native, std.sys.Net, std.os.Libc, HostOps } {
     try {
         let a2 = info.arg(2u32)?
         defer a2.close()
@@ -2558,7 +2558,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         target_bytes.push_str(net_target)
                         let id = HostOps.tcp_listener_insert(perm_slot, raw_fd, bound_port, target_bytes.view_of())
                         if id == 0u64 {
-                            let cleanup = vaeljs.server.TcpServer.from_raw(raw_fd, bound_port)
+                            let cleanup = provide { std.os.Libc } { vaeljs.server.TcpServer.from_raw(raw_fd, bound_port) }
                             vaeljs.server.TcpServer.close(move cleanup)
                             info.set_error("failed to register TCP listener handle")
                             return -1i32
@@ -2602,7 +2602,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             ""
                         }
                         if check_perm(perms, "net", net_target) is .Some(msg) { info.set_error(msg); return -1i32 }
-                        let srv = vaeljs.server.TcpServer.from_raw(raw_fd, bound_port)
+                        let srv = provide { std.os.Libc } { vaeljs.server.TcpServer.from_raw(raw_fd, bound_port) }
                         let acc_res = try srv.accept_http_timeout(timeout_ms)
                         let _ = vaeljs.server.TcpServer.into_raw(move srv)
                         match move acc_res {
@@ -2614,7 +2614,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             .Ok(.Some(accepted)) => {
                                 let conn_id = HostOps.tcp_conn_insert(perm_slot, accepted.conn_fd)
                                 if conn_id == 0u64 {
-                                    vaeljs.server.close_raw_conn(accepted.conn_fd)
+                                    provide { std.os.Libc } { vaeljs.server.close_raw_conn(accepted.conn_fd) }
                                     info.set_error("failed to register TCP connection handle")
                                     return -1i32
                                 }
@@ -2647,7 +2647,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let conn_closed = false
                         defer {
                             if !conn_closed {
-                                vaeljs.server.close_raw_conn(conn_fd)
+                                provide { std.os.Libc } { vaeljs.server.close_raw_conn(conn_fd) }
                             }
                         }
                         let .Some(status) = parse_http_status_u16(a3.as_f64()?) else {
@@ -2687,8 +2687,10 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                                 return -1i32
                             }
                             conn_closed = true
-                            vaeljs.server.respond_http_conn_bytes_pairs(conn_fd, status, header_pairs, body_bytes.view_of()) catch {
-                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            provide { std.os.Libc } {
+                                vaeljs.server.respond_http_conn_bytes_pairs(conn_fd, status, header_pairs, body_bytes.view_of()) catch {
+                                    e => { info.set_error(std.text.show(e)); return -1i32 }
+                                }
                             }
                         } else {
                             conn_closed = true
@@ -2698,8 +2700,10 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                                 headers.insert(pair.0, pair.1)
                             }
                             let resp = vaeljs.server.HttpResponse { status, headers: move headers, body }
-                            vaeljs.server.respond_http_conn(conn_fd, resp) catch {
-                                e => { info.set_error(std.text.show(e)); return -1i32 }
+                            provide { std.os.Libc } {
+                                vaeljs.server.respond_http_conn(conn_fd, resp) catch {
+                                    e => { info.set_error(std.text.show(e)); return -1i32 }
+                                }
                             }
                         }
                         let r = info.new_bool(true)?
@@ -2716,22 +2720,22 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             return rc
                         }
                     } else if sub == "tcp_client_connect" {
-                        let rc = tcp_client_connect_op(info, perms, perm_slot)
+                        let rc = provide { std.os.Libc } { tcp_client_connect_op(info, perms, perm_slot) }
                         if rc != 0i32 {
                             return rc
                         }
                     } else if sub == "tcp_client_send" {
-                        let rc = tcp_client_send_op(info, perms, perm_slot)
+                        let rc = provide { std.os.Libc } { tcp_client_send_op(info, perms, perm_slot) }
                         if rc != 0i32 {
                             return rc
                         }
                     } else if sub == "tcp_client_recv" {
-                        let rc = tcp_client_recv_op(info, perms, perm_slot)
+                        let rc = provide { std.os.Libc } { tcp_client_recv_op(info, perms, perm_slot) }
                         if rc != 0i32 {
                             return rc
                         }
                     } else if sub == "tcp_client_close" {
-                        let rc = tcp_client_close_op(info, perm_slot)
+                        let rc = provide { std.os.Libc } { tcp_client_close_op(info, perm_slot) }
                         if rc != 0i32 {
                             return rc
                         }
@@ -2748,7 +2752,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_error("unknown or closed TCP listener handle")
                             return -1i32
                         }
-                        let srv = vaeljs.server.TcpServer.from_raw(raw_fd, bound_port)
+                        let srv = provide { std.os.Libc } { vaeljs.server.TcpServer.from_raw(raw_fd, bound_port) }
                         vaeljs.server.TcpServer.close(move srv)
                         let r = info.new_bool(true)?
                         defer r.close()
@@ -3030,7 +3034,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let raw_fd = vaeljs.server.UdpSocket.into_raw(move sock)
                         let id = HostOps.udp_insert(perm_slot, raw_fd, bound_port, if v6 { 1u8 } else { 0u8 })
                         if id == 0u64 {
-                            let cleanup = vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6)
+                            let cleanup = provide { std.os.Libc } { vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6) }
                             vaeljs.server.UdpSocket.close(move cleanup)
                             info.set_error("failed to register UDP socket handle")
                             return -1i32
@@ -3113,7 +3117,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             buf.push_str(payload)
                             move buf
                         }
-                        let sock = vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8)
+                        let sock = provide { std.os.Libc } { vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8) }
                         let send_res = try sock.send_to(host, port, data.view_of())
                         let _ = vaeljs.server.UdpSocket.into_raw(move sock)
                         match send_res {
@@ -3153,7 +3157,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_error("unknown or closed UDP socket handle")
                             return -1i32
                         }
-                        let sock = vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8)
+                        let sock = provide { std.os.Libc } { vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8) }
                         let recv_res = try sock.recv_nonblocking(max_bytes)
                         let _ = vaeljs.server.UdpSocket.into_raw(move sock)
                         match recv_res {
@@ -3209,7 +3213,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_error("unknown or closed UDP socket handle")
                             return -1i32
                         }
-                        let sock = vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8)
+                        let sock = provide { std.os.Libc } { vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8) }
                         let recv_res = try sock.recv_timeout(max_bytes, timeout_ms)
                         let _ = vaeljs.server.UdpSocket.into_raw(move sock)
                         match recv_res {
@@ -3238,7 +3242,7 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                             info.set_error("unknown or closed UDP socket handle")
                             return -1i32
                         }
-                        let sock = vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8)
+                        let sock = provide { std.os.Libc } { vaeljs.server.UdpSocket.from_raw(raw_fd, bound_port, v6_u8 != 0u8) }
                         vaeljs.server.UdpSocket.close(move sock)
                         let r = info.new_bool(true)?
                         defer r.close()
