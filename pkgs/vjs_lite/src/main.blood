@@ -88,6 +88,77 @@ priv fn check_local_cjs_root(dir: str, prog: str) -> bool needs { std.sys.Fs, st
 
 /// Returns the suffix of `s` starting at byte offset `start`, or `""` when
 /// `start` is at or past the end of `s`.
+/// Splits a comma-separated permission flag value into non-empty entries.
+priv fn parse_perm_flag_list(value: str) -> Vec<str> {
+    let list = Vec.new<str>()
+    for item in value.split(",") {
+        if !item.is_empty() { list.push(item.clone()) }
+    }
+    list
+}
+
+/// Normalizes a permission entry by stripping trailing `/` separators
+/// (keeping the root `/` itself), so `--allow-read=/tmp/` and
+/// `--deny-read=/tmp` compare equal.
+priv fn normalize_perm_entry(entry: str) -> str {
+    let end = entry.len()
+    while end > 1u64 && entry.byte(end - 1u64) == '/' {
+        end -= 1u64
+    }
+    if end == entry.len() {
+        return entry.clone()
+    }
+    let slice = entry[0..end]
+    let b = std.bytes.Bytes.with_capacity(slice.len())
+    b.push_str(slice)
+    b.to_str() ?? ""
+}
+
+/// Normalizes and de-duplicates permission entries, dropping empties.
+priv fn normalize_perm_entries(entries: Vec<str>) -> Vec<str> {
+    let out = Vec.new<str>()
+    for entry in entries {
+        let norm = normalize_perm_entry(entry)
+        if !norm.is_empty() && !out.contains(norm) {
+            out.push(norm)
+        }
+    }
+    out
+}
+
+/// Applies a scoped `--deny-<domain>=<list>` flag to the current rule for
+/// that domain: `AllowAll` becomes a deny-list, an allow-list narrower
+/// than the deny becomes `AllowExcept` (so `--allow-read=/tmp
+/// --deny-read=/tmp/secret` still allows `/tmp/other`), and `DenyAll`
+/// stays denied. An empty deny list fails closed to `DenyAll`. This
+/// keeps scoped deny flags fail-closed instead of being treated as
+/// script targets.
+priv fn apply_scoped_deny(current: vaeljs.module_policy.PermissionRule, deny_entries: Vec<str>) -> vaeljs.module_policy.PermissionRule {
+    let deny = normalize_perm_entries(deny_entries)
+    if deny.is_empty() {
+        return .DenyAll
+    }
+    match current {
+        .AllowAll => .DenyList { entries: deny },
+        .DenyAll => .DenyAll,
+        .AllowList { entries } => .AllowExcept { allow: normalize_perm_entries(entries), deny },
+        .DenyList { entries } => {
+            let merged = normalize_perm_entries(entries)
+            for entry in deny {
+                if !merged.contains(entry) { merged.push(entry.clone()) }
+            }
+            .DenyList { entries: merged }
+        },
+        .AllowExcept { allow, deny: existing } => {
+            let merged = normalize_perm_entries(existing)
+            for entry in deny {
+                if !merged.contains(entry) { merged.push(entry.clone()) }
+            }
+            .AllowExcept { allow: normalize_perm_entries(allow), deny: merged }
+        },
+    }
+}
+
 priv fn str_suffix_from(s: str, start: u64) -> str {
     if start >= s.len() {
         return ""
@@ -1744,6 +1815,13 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.read = .AllowList { entries: list }
         } else if a == "--deny-read" {
             perms.read = .DenyAll
+        } else if a.starts_with("--deny-read=") {
+            let deny_val = str_suffix_from(a, 12u64)
+            if deny_val.is_empty() {
+                std.sys.Stdio.eprintln("vjs-lite: --deny-read requires a non-empty value")
+                return 2u8
+            }
+            perms.read = apply_scoped_deny(perms.read.clone(), parse_perm_flag_list(deny_val))
         } else if a == "--allow-write" {
             perms.write = .AllowAll
         } else if a.starts_with("--allow-write=") {
@@ -1756,6 +1834,13 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.write = .AllowList { entries: list }
         } else if a == "--deny-write" {
             perms.write = .DenyAll
+        } else if a.starts_with("--deny-write=") {
+            let deny_val = str_suffix_from(a, 13u64)
+            if deny_val.is_empty() {
+                std.sys.Stdio.eprintln("vjs-lite: --deny-write requires a non-empty value")
+                return 2u8
+            }
+            perms.write = apply_scoped_deny(perms.write.clone(), parse_perm_flag_list(deny_val))
         } else if a == "--allow-env" {
             perms.env = .AllowAll
         } else if a.starts_with("--allow-env=") {
@@ -1768,6 +1853,13 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.env = .AllowList { entries: list }
         } else if a == "--deny-env" {
             perms.env = .DenyAll
+        } else if a.starts_with("--deny-env=") {
+            let deny_val = str_suffix_from(a, 11u64)
+            if deny_val.is_empty() {
+                std.sys.Stdio.eprintln("vjs-lite: --deny-env requires a non-empty value")
+                return 2u8
+            }
+            perms.env = apply_scoped_deny(perms.env.clone(), parse_perm_flag_list(deny_val))
         } else if a == "--secret-env" {
             if i + 1 >= n {
                 std.sys.Stdio.eprintln("vjs-lite: --secret-env requires an env var name argument")
@@ -1789,18 +1881,48 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             perms.net = .AllowList { entries: list }
         } else if a == "--deny-net" {
             perms.net = .DenyAll
+        } else if a.starts_with("--deny-net=") {
+            let deny_val = str_suffix_from(a, 11u64)
+            if deny_val.is_empty() {
+                std.sys.Stdio.eprintln("vjs-lite: --deny-net requires a non-empty value")
+                return 2u8
+            }
+            perms.net = apply_scoped_deny(perms.net.clone(), parse_perm_flag_list(deny_val))
         } else if a == "--allow-run" {
             perms.run = .AllowAll
+        } else if a.starts_with("--allow-run=") {
+            perms.run = .AllowList { entries: parse_perm_flag_list(str_suffix_from(a, 12u64)) }
         } else if a == "--deny-run" {
             perms.run = .DenyAll
+        } else if a.starts_with("--deny-run=") {
+            let deny_val = str_suffix_from(a, 11u64)
+            if deny_val.is_empty() {
+                std.sys.Stdio.eprintln("vjs-lite: --deny-run requires a non-empty value")
+                return 2u8
+            }
+            perms.run = apply_scoped_deny(perms.run.clone(), parse_perm_flag_list(deny_val))
         } else if a == "--allow-ffi" {
             perms.ffi = true
         } else if a == "--deny-ffi" {
             perms.ffi = false
-        } else if a == "--allow-sys" || a.starts_with("--allow-sys=") {
-        } else if a == "--deny-sys" {
-            std.sys.Stdio.eprintln("vjs-lite: ERR_UNSUPPORTED: --deny-sys is not enforced in this build")
+        } else if a.starts_with("--allow-ffi=") {
+            std.sys.Stdio.eprintln("vjs-lite: --allow-ffi does not yet support per-library scoping; use --allow-ffi for full FFI access")
             return 2u8
+        } else if a.starts_with("--deny-ffi=") {
+            perms.ffi = false
+        } else if a == "--allow-sys" {
+            perms.sys = .AllowAll
+        } else if a.starts_with("--allow-sys=") {
+            perms.sys = .AllowList { entries: parse_perm_flag_list(str_suffix_from(a, 12u64)) }
+        } else if a == "--deny-sys" {
+            perms.sys = .DenyAll
+        } else if a.starts_with("--deny-sys=") {
+            let deny_val = str_suffix_from(a, 11u64)
+            if deny_val.is_empty() {
+                std.sys.Stdio.eprintln("vjs-lite: --deny-sys requires a non-empty value")
+                return 2u8
+            }
+            perms.sys = apply_scoped_deny(perms.sys.clone(), parse_perm_flag_list(deny_val))
         } else if a == "--allow-native" {
             perms.ffi = true
         } else if a == "--local-cjs-root" {
@@ -1832,7 +1954,12 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
             local_cjs_root = dir
         } else if a == "--allow-remote" {
             allow_remote = true
-            perms.net = .AllowAll
+            match perms.net.clone() {
+                .AllowList { .. }
+                | .DenyList { .. }
+                | .AllowExcept { .. } => {},
+                _ => { perms.net = .AllowAll },
+            }
         } else if a == "--offline" {
             offline = true
         } else if a == "--frozen-lockfile" {

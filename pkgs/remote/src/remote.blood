@@ -213,7 +213,7 @@ pub fn validate_remote_url(url: str) -> str fails { Error } {
             fail Error.InvalidUrl { url: url.clone(), reason: "URL must not contain whitespace, backslashes, or control characters" }
         }
     }
-    if !url.starts_with("https://") {
+    if !vaeljs.module_policy.to_ascii_lower(url).starts_with("https://") {
         fail Error.InsecureScheme { url: url.clone() }
     }
     let auth_end = find_authority_end(url, 8)
@@ -388,11 +388,11 @@ pub fn resolve_remote_specifier(base_url: str, specifier: str) -> str fails { Er
             fail Error.InvalidUrl { url: specifier.clone(), reason: "specifier must not contain whitespace, backslashes, or control characters" }
         }
     }
-    if specifier.starts_with("https://") {
+    if vaeljs.module_policy.to_ascii_lower(specifier).starts_with("https://") {
         let _ = validate_remote_url(specifier)?
         return specifier.clone()
     }
-    if specifier.starts_with("http://") {
+    if vaeljs.module_policy.to_ascii_lower(specifier).starts_with("http://") {
         fail Error.InsecureScheme { url: specifier.clone() }
     }
     if specifier.starts_with("//") {

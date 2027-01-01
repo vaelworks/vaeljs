@@ -7829,11 +7829,34 @@ function _staticIsContained(st, filePath) {
   }
 }
 
+function _staticRealBaseIsDotfile(st, filePath) {
+  try {
+    const realRoot = String(globalThis.__vael_op(39, "realpath", String(st.root)));
+    const real = String(globalThis.__vael_op(39, "realpath", String(filePath)));
+    let rootBase = realRoot;
+    while (rootBase.length > 1 && rootBase.charAt(rootBase.length - 1) === "/") rootBase = rootBase.slice(0, rootBase.length - 1);
+    if (rootBase === "/") rootBase = "";
+    let rel;
+    if (real === realRoot) rel = "";
+    else if (real.indexOf(rootBase + "/") === 0) rel = real.slice(rootBase.length + 1);
+    else return true;
+    const segments = rel.split("/");
+    for (let i = 0; i < segments.length; i++) {
+      const seg = segments[i];
+      if (seg.length > 1 && seg.charAt(0) === ".") return true;
+    }
+    return false;
+  } catch (e) {
+    return true;
+  }
+}
+
 function _staticTryRead(st, filePath) {
   try {
     const info = _staticStatSync(filePath);
     if (!info || !info.isFile) return null;
     if (!_staticIsContained(st, filePath)) return null;
+    if (st.options && st.options.dotfiles !== true && _staticRealBaseIsDotfile(st, filePath)) return null;
     return _staticReadFileSync(filePath);
   } catch (e) {
     return null;
@@ -7844,7 +7867,7 @@ async function _serveStatic(st, pathname) {
   const prefix = _normalizeStaticPrefix(st.prefix || "");
   const relRaw = pathname.slice(prefix.length);
   let rel = relRaw;
-  try { rel = decodeURIComponent(relRaw); } catch (e) {}
+  try { rel = decodeURIComponent(relRaw); } catch (e) { return _errorToResponse(new HttpError(400, "bad request", "BAD_REQUEST")); }
   if (_staticHasForbiddenChars(rel)) return _errorToResponse(new HttpError(404, "not found", "NOT_FOUND"));
   const segments = rel.split("/");
   for (let i = 0; i < segments.length; i++) {
@@ -7872,7 +7895,7 @@ async function _serveStatic(st, pathname) {
   const dot = filePath.lastIndexOf(".");
   const ext = dot === -1 ? "" : filePath.slice(dot).toLowerCase();
   const ct = _STATIC_TYPES[ext] || "application/octet-stream";
-  return new HttpResponse(200, [["content-type", ct]], _toBodyBytes(bytes));
+  return new HttpResponse(200, [["content-type", ct], ["x-content-type-options", "nosniff"]], _toBodyBytes(bytes));
 }
 
 export function createRouter() {

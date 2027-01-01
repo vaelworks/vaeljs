@@ -2171,7 +2171,7 @@ export default _defaultExport;
 """
 
 pub const MOD_ARCHIVE_JS: str = """
-import { readFileSync as _fsReadFileSync, writeFileSync as _fsWriteFileSync, statSync as _fsStatSync, readdirSync as _fsReaddirSync, mkdirSync as _fsMkdirSync } from "vael:fs";
+import { readFileSync as _fsReadFileSync, writeFileSync as _fsWriteFileSync, statSync as _fsStatSync, readdirSync as _fsReaddirSync, mkdirSync as _fsMkdirSync, lstatSync as _fsLstatSync } from "vael:fs";
 
 const _textEncoder = new TextEncoder();
 const _textDecoder = new TextDecoder();
@@ -2374,11 +2374,17 @@ function _parseTar(bytes, limits) {
       seenPaths.add(safePath);
     }
     const typeFlag = bytes[off + 156];
+    if (typeFlag === 0x31 || typeFlag === 0x32 || typeFlag === 0x33 || typeFlag === 0x34 || typeFlag === 0x36 || typeFlag === 0x37) {
+      throw new ArchiveError("VAEL_ARCHIVE_UNSAFE_ENTRY", "Unsupported tar entry type (links/devices/FIFOs are rejected): " + safePath);
+    }
     const isDir = typeFlag === 0x35 || rawName.endsWith("/");
     let sizeEnd = off + 124;
     while (sizeEnd < off + 136 && bytes[sizeEnd] !== 0 && bytes[sizeEnd] !== 0x20) sizeEnd++;
     const sizeStr = _textDecoder.decode(bytes.subarray(off + 124, sizeEnd)).trim();
     const size = sizeStr ? parseInt(sizeStr, 8) : 0;
+    if (Number.isNaN(size) || size < 0) {
+      throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Invalid tar entry size: " + safePath);
+    }
     off += 512;
     totalBytes += size;
     if (limits && typeof limits.maxTotalBytes === "number" && totalBytes > limits.maxTotalBytes) {
@@ -2719,6 +2725,17 @@ export function extractSync(archivePath, destDir, options = {}) {
   const bytes = _readArchiveFileBytes(archivePath);
   const entries = unpackBytesSync(bytes, options);
   const outRoot = String(destDir).replace(/\\/+$/, "");
+  if (outRoot) _fsMkdirSync(outRoot, { recursive: true });
+  const hasOp = typeof globalThis.__vael_op === "function";
+  const realRoot = hasOp && outRoot ? String(globalThis.__vael_op(39, "realpath", outRoot)) : "";
+  const rootBase = realRoot === "/" ? "" : (realRoot.length > 1 ? realRoot.replace(/\\/+$/, "") : realRoot);
+  const assertContained = (p) => {
+    if (!realRoot) return;
+    const real = String(globalThis.__vael_op(39, "realpath", p));
+    if (real !== realRoot && real.indexOf(rootBase + "/") !== 0) {
+      throw new ArchiveError("VAEL_ARCHIVE_UNSAFE_PATH", "Archive entry escapes destination directory: " + p);
+    }
+  };
   let filesExtracted = 0;
   let totalBytes = 0;
   for (let i = 0; i < entries.length; i++) {
@@ -2726,13 +2743,26 @@ export function extractSync(archivePath, destDir, options = {}) {
     const target = outRoot + "/" + e.path;
     try {
       if (e.isDir) {
+        const dirParent = target.slice(0, target.lastIndexOf("/"));
+        if (dirParent && _pathExists(dirParent)) assertContained(dirParent);
         _fsMkdirSync(target, { recursive: true });
+        assertContained(target);
       } else {
         if (options && options.overwrite === false && _pathExists(target)) {
           throw new ArchiveError("VAEL_ARCHIVE_ALREADY_EXISTS", "Destination file already exists: " + target);
         }
         const parentDir = target.slice(0, target.lastIndexOf("/"));
+        if (parentDir && _pathExists(parentDir)) assertContained(parentDir);
         if (parentDir) _fsMkdirSync(parentDir, { recursive: true });
+        if (parentDir) assertContained(parentDir);
+        if (_pathExists(target)) {
+          const lst = _fsLstatSync(target);
+          const isLink = lst.isSymlink === true || (typeof lst.isSymbolicLink === "function" && lst.isSymbolicLink());
+          if (isLink) {
+            throw new ArchiveError("VAEL_ARCHIVE_UNSAFE_PATH", "Archive entry target is a symbolic link: " + target);
+          }
+          assertContained(target);
+        }
         _fsWriteFileSync(target, e.data);
         filesExtracted++;
         totalBytes += e.data.length;

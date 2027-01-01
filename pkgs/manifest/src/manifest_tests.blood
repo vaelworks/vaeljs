@@ -60,6 +60,8 @@ test "classify_specifier distinguishes all VaelJS specifier schemes" {
     assert(classify_specifier("file:///a.js") == .FileUrl)
     assert(classify_specifier("https://cdn.example/a.js") == .Https)
     assert(classify_specifier("http://insecure.example/a.js") == .InsecureHttp)
+    assert(classify_specifier("HTTPS://cdn.example/a.js") == .Https)
+    assert(classify_specifier("HtTp://insecure.example/a.js") == .InsecureHttp)
     assert(classify_specifier("npm:zod@3") == .Npm)
     assert(classify_specifier("jsr:@std/path@1") == .Jsr)
     assert(classify_specifier("gh:org/repo/mod.ts") == .GitHub)

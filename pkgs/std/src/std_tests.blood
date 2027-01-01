@@ -34,3 +34,16 @@ test "vaeljs.std uuid, semver, regex, dotenv, and csv" {
         assert(yj == "{\"name\":\"vael\",\"port\":8080,\"tags\":[\"fast\",\"safe\"]}")
     }
 }
+
+test "yaml_to_json rejects alias expansion bombs" {
+    provide { std.sys.Host } {
+        let bomb = "a: &a [\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\",\"lol\"]\nb: &b [*a,*a,*a,*a,*a,*a,*a,*a,*a]\nc: &c [*b,*b,*b,*b,*b,*b,*b,*b,*b]\nd: &d [*c,*c,*c,*c,*c,*c,*c,*c,*c]\ne: &e [*d,*d,*d,*d,*d,*d,*d,*d,*d]\nf: &f [*e,*e,*e,*e,*e,*e,*e,*e,*e]\ng: &g [*f,*f,*f,*f,*f,*f,*f,*f,*f]\nh: &h [*g,*g,*g,*g,*g,*g,*g,*g,*g]\ni: [*h,*h,*h,*h,*h,*h,*h,*h,*h]\n"
+        let rejected = try {
+            yaml_to_json(bomb)?
+            false
+        } catch {
+            Error { .. } => true,
+        }
+        assert(rejected)
+    }
+}

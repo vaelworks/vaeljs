@@ -652,6 +652,7 @@ test "core parity: granular HostPermissionGate AllowList enforcement (read, writ
                 env: .AllowList { entries: ["FOO"] },
                 net: .AllowList { entries: ["example.com"] },
                 run: .AllowList { entries: ["echo"] },
+                sys: .DenyAll,
                 ffi: false,
             }
             let rt = Runtime.new(perms)?
@@ -812,6 +813,7 @@ test "core parity: Vael.permissions querySync/query across allow_all, deny_all, 
             env: .AllowList { entries: ["APP_KEY"] },
             net: .AllowList { entries: ["api.example.com"] },
             run: .AllowList { entries: ["echo"] },
+            sys: .DenyAll,
             ffi: false,
         }
         let rt_scoped = Runtime.new(scoped)?
@@ -938,6 +940,7 @@ test "core parity: host ops 37 (user/sysinfo/release/proc/netif) and 39 (mkdtemp
                 env: .DenyAll,
                 net: .DenyAll,
                 run: .DenyAll,
+                sys: .DenyAll,
                 ffi: false,
             }
             let scoped_rt = Runtime.new(scoped)?
@@ -1104,6 +1107,7 @@ test "core parity: fs_extra copy denies symlinked source resolving outside --all
                 env: .DenyAll,
                 net: .DenyAll,
                 run: .DenyAll,
+                sys: .DenyAll,
                 ffi: false,
             }
             let rt = Runtime.new(perms)?
@@ -1675,6 +1679,7 @@ test "core parity: connect@host: operation scope allows outbound connect but den
             env: .DenyAll,
             net: .AllowList { entries: ["connect@host:127.0.0.1:39871"] },
             run: .DenyAll,
+            sys: .DenyAll,
             ffi: false,
         }
         let rt = Runtime.new(perms)?

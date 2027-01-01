@@ -49,6 +49,11 @@ pub enum PermissionRule {
     DenyAll,
     AllowAll,
     AllowList { entries: Vec<str> },
+    DenyList { entries: Vec<str> },
+    /// Allow `allow` entries except anything matching a `deny` entry.
+    /// Represents a scoped deny narrower than an allow entry (for
+    /// example `--allow-read=/tmp --deny-read=/tmp/secret`).
+    AllowExcept { allow: Vec<str>, deny: Vec<str> },
 }
 
 /// Runtime capability policy matching VaelJS's `--allow-*` permission model.
@@ -59,6 +64,7 @@ pub struct Permissions {
     pub env: PermissionRule,
     pub net: PermissionRule,
     pub run: PermissionRule,
+    pub sys: PermissionRule,
     pub ffi: bool,
 }
 
@@ -377,6 +383,7 @@ pub fn Permissions.deny_all() -> Permissions {
         env: .DenyAll,
         net: .DenyAll,
         run: .DenyAll,
+        sys: .DenyAll,
         ffi: false,
     }
 }
@@ -389,8 +396,25 @@ pub fn Permissions.allow_all() -> Permissions {
         env: .AllowAll,
         net: .AllowAll,
         run: .AllowAll,
+        sys: .AllowAll,
         ffi: true,
     }
+}
+
+/// Returns `true` when `target` equals `entry` or lies beneath it at a `/`
+/// separator boundary, so granting `/tmp/foo` never matches `/tmp/foobar`
+/// and a `..` segment cannot smuggle a sibling path past the prefix check
+/// (both sides are normalized first).
+priv fn path_prefix_matches(entry: str, target: str) -> bool {
+    let e = std.path.normalize(entry)
+    let t = std.path.normalize(target)
+    if e == "/" {
+        return t.starts_with("/")
+    }
+    if t == e {
+        return true
+    }
+    t.starts_with(e) && t.len() > e.len() && t.byte(e.len()) == '/'
 }
 
 priv fn rule_allows(rule: PermissionRule, target: str, prefix_match: bool) -> bool {
@@ -402,7 +426,37 @@ priv fn rule_allows(rule: PermissionRule, target: str, prefix_match: bool) -> bo
                 if entry == target {
                     return true
                 }
-                if prefix_match && !entry.is_empty() && target.starts_with(entry) {
+                if prefix_match && !entry.is_empty() && path_prefix_matches(entry, target) {
+                    return true
+                }
+            }
+            false
+        }
+        .DenyList { entries } => {
+            for entry in entries {
+                if entry == target {
+                    return false
+                }
+                if prefix_match && !entry.is_empty() && path_prefix_matches(entry, target) {
+                    return false
+                }
+            }
+            true
+        }
+        .AllowExcept { allow, deny } => {
+            for entry in deny {
+                if entry == target {
+                    return false
+                }
+                if prefix_match && !entry.is_empty() && path_prefix_matches(entry, target) {
+                    return false
+                }
+            }
+            for entry in allow {
+                if entry == target {
+                    return true
+                }
+                if prefix_match && !entry.is_empty() && path_prefix_matches(entry, target) {
                     return true
                 }
             }
@@ -443,6 +497,13 @@ pub fn Permissions.check_net(p: Permissions, host: str) fails { PermissionError 
 pub fn Permissions.check_run(p: Permissions, cmd: str) fails { PermissionError } {
     if !rule_allows(p.run, cmd, false) {
         fail PermissionError.Denied { domain: "run", target: cmd.clone() }
+    }
+}
+
+/// Checks whether system-info access (op 37) for `target` is permitted.
+pub fn Permissions.check_sys(p: Permissions, target: str) fails { PermissionError } {
+    if !rule_allows(p.sys, target, false) {
+        fail PermissionError.Denied { domain: "sys", target: target.clone() }
     }
 }
 

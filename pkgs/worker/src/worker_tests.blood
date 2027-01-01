@@ -8,6 +8,7 @@ priv fn deny_all_perms() -> vaeljs.module_policy.Permissions {
         env: .DenyAll,
         net: .DenyAll,
         run: .DenyAll,
+        sys: .DenyAll,
         ffi: false,
     }
 }
@@ -19,6 +20,7 @@ priv fn allow_all_perms() -> vaeljs.module_policy.Permissions {
         env: .AllowAll,
         net: .AllowAll,
         run: .AllowAll,
+        sys: .AllowAll,
         ffi: true,
     }
 }
@@ -79,6 +81,7 @@ test "permission gate read and write path-boundary AllowList including trailing 
         env: .DenyAll,
         net: .DenyAll,
         run: .DenyAll,
+        sys: .DenyAll,
         ffi: false,
     }
     let gate = HostPermissionGate.new(perms)
@@ -121,6 +124,7 @@ test "permission gate net AllowList host, explicit port, IPv6, malformed ports, 
         env: .DenyAll,
         net: .AllowList { entries: net_entries },
         run: .DenyAll,
+        sys: .DenyAll,
         ffi: false,
     }
     let gate = HostPermissionGate.new(perms)
@@ -170,6 +174,7 @@ test "permission gate env exact match, run exact match, and ffi bool" {
         env: .AllowList { entries: env_entries },
         net: .DenyAll,
         run: .AllowList { entries: run_entries },
+        sys: .DenyAll,
         ffi: true,
     }
 

@@ -2721,6 +2721,22 @@ static volatile uintptr_t vael_napi_retain_sink = 0;
 static pthread_mutex_t g_bridge_mutex = PTHREAD_MUTEX_INITIALIZER;
 static bool g_bridge_ready = false;
 
+/* Allowlist for the bridge compiler: a bare `cc`/`clang`/`gcc` name, or an
+ * absolute path whose basename is one of those, with no shell
+ * metacharacters or whitespace anywhere in the value. */
+static bool vael_cc_allowed(const char *cc) {
+    if (!cc || cc[0] == '\0') return false;
+    for (const char *p = cc; *p != '\0'; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c <= 0x20u || c == 0x7fu) return false;
+        if (strchr(";|&$`\"'()<>*?~#\\", c) != NULL) return false;
+    }
+    const char *base = strrchr(cc, '/');
+    base = base ? base + 1 : cc;
+    if (strchr(cc, '/') != NULL && cc[0] != '/') return false;
+    return strcmp(base, "cc") == 0 || strcmp(base, "clang") == 0 || strcmp(base, "gcc") == 0;
+}
+
 /* If the host executable was linked without -rdynamic (so napi_* symbols are
  * not in .dynsym), lazily build and dlopen(RTLD_GLOBAL) a tiny typed-thunk
  * bridge that tail-calls directly into vael_napi_export_table[]. */
@@ -2753,8 +2769,14 @@ static int ensure_global_napi_exports(uint8_t *err_buf, size_t err_cap, size_t *
     }
 
     char c_path[600], so_path[600];
-    snprintf(c_path, sizeof(c_path), "%s/bridge.c", dir);
-    snprintf(so_path, sizeof(so_path), "%s/bridge.so", dir);
+    int n_c = snprintf(c_path, sizeof(c_path), "%s/bridge.c", dir);
+    int n_so = snprintf(so_path, sizeof(so_path), "%s/bridge.so", dir);
+    if (n_c < 0 || (size_t)n_c >= sizeof(c_path) || n_so < 0 || (size_t)n_so >= sizeof(so_path)) {
+        rmdir(dir);
+        pthread_mutex_unlock(&g_bridge_mutex);
+        write_err_cstr("bridge path too long for N-API symbol bridge", err_buf, err_cap, err_len);
+        return -1;
+    }
 
     FILE *fp = fopen(c_path, "w");
     if (!fp) {
@@ -2793,6 +2815,13 @@ static int ensure_global_napi_exports(uint8_t *err_buf, size_t err_cap, size_t *
 
     const char *cc = getenv("CC");
     if (!cc || cc[0] == '\0') cc = "cc";
+    if (!vael_cc_allowed(cc)) {
+        unlink(c_path);
+        rmdir(dir);
+        pthread_mutex_unlock(&g_bridge_mutex);
+        write_err_cstr("CC value is not an allowed compiler for N-API symbol bridge", err_buf, err_cap, err_len);
+        return -1;
+    }
 
     pid_t pid = fork();
     if (pid < 0) {
@@ -2803,6 +2832,7 @@ static int ensure_global_napi_exports(uint8_t *err_buf, size_t err_cap, size_t *
         return -1;
     }
     if (pid == 0) {
+        for (int fd = 3; fd < 1024; fd++) close(fd);
         char *argv[] = {
             (char *)cc, "-shared", "-fPIC", "-O2", "-o", so_path, c_path, NULL
         };

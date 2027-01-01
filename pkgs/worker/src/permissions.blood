@@ -1,5 +1,5 @@
 /// Granular per-runtime permission gate evaluating `vaeljs.module_policy.Permissions`
-/// across `read`, `write`, `env`, `net`, `run`, and `ffi` domains.
+/// across `read`, `write`, `env`, `net`, `run`, `sys`, and `ffi` domains.
 namespace vaeljs.worker
 
 /// Error raised when a runtime operation is denied by `HostPermissionGate` or `check_op_permission`.
@@ -190,6 +190,39 @@ priv fn check_path_rule(
                 reason: "$domain access to '$target' is not in allow-list",
             }
         }
+        .DenyList { entries } => {
+            for entry in entries {
+                if path_entry_matches(entry, target) {
+                    fail PermissionDenied {
+                        domain: domain.clone(),
+                        target: target.clone(),
+                        reason: "$domain access to '$target' is denied by deny-list",
+                    }
+                }
+            }
+            return
+        }
+        .AllowExcept { allow, deny } => {
+            for entry in deny {
+                if path_entry_matches(entry, target) {
+                    fail PermissionDenied {
+                        domain: domain.clone(),
+                        target: target.clone(),
+                        reason: "$domain access to '$target' is denied by deny-list",
+                    }
+                }
+            }
+            for entry in allow {
+                if path_entry_matches(entry, target) {
+                    return
+                }
+            }
+            fail PermissionDenied {
+                domain: domain.clone(),
+                target: target.clone(),
+                reason: "$domain access to '$target' is not in allow-list",
+            }
+        }
     }
 }
 
@@ -207,6 +240,39 @@ priv fn check_exact_rule(
         },
         .AllowList { entries } => {
             for entry in entries {
+                if entry == target {
+                    return
+                }
+            }
+            fail PermissionDenied {
+                domain: domain.clone(),
+                target: target.clone(),
+                reason: "$domain access to '$target' is not in allow-list",
+            }
+        }
+        .DenyList { entries } => {
+            for entry in entries {
+                if entry == target || entry == "*" {
+                    fail PermissionDenied {
+                        domain: domain.clone(),
+                        target: target.clone(),
+                        reason: "$domain access to '$target' is denied by deny-list",
+                    }
+                }
+            }
+            return
+        }
+        .AllowExcept { allow, deny } => {
+            for entry in deny {
+                if entry == target || entry == "*" {
+                    fail PermissionDenied {
+                        domain: domain.clone(),
+                        target: target.clone(),
+                        reason: "$domain access to '$target' is denied by deny-list",
+                    }
+                }
+            }
+            for entry in allow {
                 if entry == target {
                     return
                 }
@@ -243,10 +309,43 @@ priv fn check_net_rule(
                 reason: "net access to '$target' is not in allow-list",
             }
         }
+        .DenyList { entries } => {
+            for entry in entries {
+                if net_entry_matches(entry, target) {
+                    fail PermissionDenied {
+                        domain: "net",
+                        target: target.clone(),
+                        reason: "net access to '$target' is denied by deny-list",
+                    }
+                }
+            }
+            return
+        }
+        .AllowExcept { allow, deny } => {
+            for entry in deny {
+                if net_entry_matches(entry, target) {
+                    fail PermissionDenied {
+                        domain: "net",
+                        target: target.clone(),
+                        reason: "net access to '$target' is denied by deny-list",
+                    }
+                }
+            }
+            for entry in allow {
+                if net_entry_matches(entry, target) {
+                    return
+                }
+            }
+            fail PermissionDenied {
+                domain: "net",
+                target: target.clone(),
+                reason: "net access to '$target' is not in allow-list",
+            }
+        }
     }
 }
 
-/// Evaluates `perms` for an operation in `domain` (`read`, `write`, `env`, `net`, `run`, `ffi`)
+/// Evaluates `perms` for an operation in `domain` (`read`, `write`, `env`, `net`, `run`, `ffi`, `sys`)
 /// against `target`, failing with `PermissionDenied` when disallowed or when `domain` is unknown.
 pub fn check_op_permission(
     perms: vaeljs.module_policy.Permissions,
@@ -268,6 +367,7 @@ pub fn check_op_permission(
                 }
             }
         }
+        "sys" => check_exact_rule(perms.sys, "sys", target)?,
         _ => fail PermissionDenied {
             domain: domain.clone(),
             target: target.clone(),
