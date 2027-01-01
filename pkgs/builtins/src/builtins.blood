@@ -87,6 +87,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
     }
     function _stripEnvPrefix(env) {
       const t = String(env);
+      if (t.startsWith("vaelenv:enc:v1:")) return t.slice(15);
       if (t.startsWith("vsh:enc:v1:")) return t.slice(11);
       if (t.startsWith("vshp1:")) return t.slice(6);
       return t;

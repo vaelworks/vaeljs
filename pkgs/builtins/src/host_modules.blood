@@ -255,6 +255,7 @@ function _isValidVshpBytes(bytes) {
 }
 function _stripEncPrefix(text) {
   const t = String(text).trim();
+  if (t.startsWith("vaelenv:enc:v1:")) return t.slice(15);
   if (t.startsWith("vsh:enc:v1:")) return t.slice(11);
   if (t.startsWith("vshp1:")) return t.slice(6);
   return t;
@@ -275,8 +276,8 @@ function _directiveOfComment(text) {
   let body = String(text).trim().toLowerCase().replace(/\\s+/g, " ");
   if (body.startsWith("#")) body = body.slice(1).trim();
   function _word(w) { return body === w || body.startsWith(w + " ") || body.startsWith(w + String.fromCharCode(9)); }
-  if (_word("vsh:encrypted secret") || _word("vsh:encrypted-secret")) return "encrypted";
-  if (_word("vsh:secret")) return "secret";
+  if (_word("vaelenv:encrypted secret") || _word("vaelenv:encrypted-secret")) return "encrypted";
+  if (_word("vaelenv:secret")) return "secret";
   return null;
 }
 function _keyToB64(keyOpt) {
@@ -343,7 +344,7 @@ function _renderSecretLines(node, forceExport) {
   if (!envelope && meta && meta.handle) envelope = _envelopeForHandle(meta.handle);
   if (!envelope) return [node.raw];
   const prefix = (forceExport || node.exported) ? "export " : "";
-  return ["# vsh:encrypted secret", prefix + node.key + '="' + _stripEncPrefix(envelope) + '"'];
+  return ["# vaelenv:encrypted secret", prefix + node.key + '="' + _stripEncPrefix(envelope) + '"'];
 }
 
 function _renderVarLine(node, forceExport) {
@@ -973,7 +974,7 @@ export function stringify(input) {
     if (_coreS && _coreS.isSecret(v)) {
       _coreS.assertNotCleared(v);
       const _envS = _envelopeForHandle(v);
-      lines.push("# vsh:encrypted secret");
+      lines.push("# vaelenv:encrypted secret");
       lines.push(k + '="' + _stripEncPrefix(_envS) + '"');
       continue;
     }

@@ -112,8 +112,9 @@ declare module "vael:secrets" {
   export function protect(value: string | SecretValue, opts?: ProtectOptions): string;
   export function protect(value: Uint8Array | ArrayBuffer, opts?: ProtectOptions): Uint8Array;
   /**
-   * Decrypts a VSHP envelope (raw base64, `"vshp1:..."`, or
-   * `"vsh:enc:v1:..."`) or unmasks a secret; other strings pass through.
+   * Decrypts a VSHP envelope (raw base64, `"vshp1:..."`,
+   * `"vsh:enc:v1:..."`, or `"vaelenv:enc:v1:..."`) or unmasks a secret;
+   * other strings pass through.
    */
   export function unprotect(value: string | SecretValue, opts?: ProtectOptions): string | Uint8Array;
   export function unprotect(value: Uint8Array | ArrayBuffer, opts?: ProtectOptions): string | Uint8Array;
