@@ -4075,6 +4075,28 @@ priv fn resolve_env_descriptor(v: vaeljs.secrets.SecretVault, val: str) -> Optio
     .Some(text)
 }
 
+/// Resolves a `{__vael_secret_id, __vael_secret_cap}` descriptor directly
+/// to owned plaintext bytes, without materializing an unzeroized `str`.
+/// Returns `.None` when the descriptor does not verify.
+priv fn resolve_secret_descriptor_bytes(perm_slot: u64, raw: str) -> Option<std.bytes.Bytes> needs { HostOps } {
+    let v = load_secret_vault(perm_slot)?
+    let parsed = std.json.Value.parse(raw.clone()) catch {
+        std.json.Bad { .. } => return .None,
+    }
+    let id_v = parsed.get("__vael_secret_id") catch {
+        NotFound { .. } => return .None,
+    }
+    let id = id_v.as_u64()?
+    let cap_v = parsed.get("__vael_secret_cap") catch {
+        NotFound { .. } => return .None,
+    }
+    let cap = cap_v.as_str()?
+    match (try v.open(id, cap.clone())) {
+        .Ok(b) => .Some(b),
+        .Err(_) => .None,
+    }
+}
+
 /// Substitutes decrypted values into child env items: descriptor values and
 /// `"********"` placeholders for secret-marked keys are replaced host-side.
 priv fn resolve_secret_env_items(perm_slot: u64, move items: Vec<str>) -> Vec<str> needs { HostOps } {
@@ -4839,7 +4861,7 @@ priv fn secret_url_effective_port(url: str, scheme: str) -> u64 {
 
 /// Whether `host` (lowercase, unbracketed) is a loopback host.
 priv fn secret_is_loopback_host(host: str) -> bool {
-    host == "127.0.0.1" || host == "localhost" || host == "::1" || host.ends_with(".localhost")
+    host == "127.0.0.1" || host == "localhost" || host == "[::1]" || host == "::1"
 }
 
 /// Whether `pattern` permits `host`: exact match (optional `:port` suffix
@@ -5029,6 +5051,7 @@ priv fn secret_part_append(vault: vaeljs.secrets.SecretVault, part: std.json.Val
         let enc = encode_b64(inner.view_of())
         zeroize_host_bytes(mut inner)
         out.push_str(enc.clone())
+        std.text.zeroize(mut enc)
         return .None
     }
     .Some("invalid secret header part")
@@ -5123,12 +5146,14 @@ priv fn secret_resolve_location(current: str, loc: str) -> str {
 /// `allowed_hosts` pins, and the plaintext-HTTP scheme guard; strips
 /// secret-bearing headers on cross-origin redirects and zeroizes every
 /// decrypted scratch buffer on all paths. Input JSON:
-/// `{ method, url, headers: [{ name, value?, expr? }], bodyB64?,
+/// `{ method, url, headers: [{ name, value?, expr? }], bodyB64?, bodyExpr?,
 /// allowInsecureHttp?, allowPrivateIps?, timeoutMs?, redirect? }` where
 /// an `expr` part is `{t:"lit",v}` / `{t:"sec",id,cap}` /
 /// `{t:"b64",parts}`. Returns `{status, statusText, headers
 /// [[name,value]], bodyB64, url}`.
 priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_policy.Permissions, perm_slot: u64) -> i32 needs { vaeljs.quickjs.Native, HostOps, std.sys.Dns, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.TlsRoots, std.sys.Fs } {
+    let cur_body = std.bytes.Bytes.with_capacity(0u64)
+    defer zeroize_host_bytes(mut cur_body)
     try {
         let req_json_s = secret_arg_str(info, 1u32)?
         let parsed = std.json.Value.parse(req_json_s.clone()) catch {
@@ -5149,7 +5174,11 @@ priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_
         let redirect_mode = secret_json_str(parsed.clone(), "redirect")
         let headers_val = secret_json_field(parsed.clone(), "headers")
         let body_b64 = secret_json_str(parsed.clone(), "bodyB64")
-        let cur_body = match decode_b64(body_b64.clone()) {
+        let body_expr = secret_json_field(parsed.clone(), "bodyExpr")
+        let body_has_secret = secret_parts_has_secret(body_expr.clone())
+        let body_resolved = false
+        let body_stripped = false
+        cur_body = match decode_b64(body_b64.clone()) {
             .Some(b) => b,
             .None => {
                 info.set_error("invalid base64 body")
@@ -5191,6 +5220,9 @@ priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_
                     }
                 }
             }
+            if body_has_secret && !body_stripped {
+                hop_has_secret = true
+            }
             if hop_has_secret {
                 let vault = match vault_opt {
                     .Some(v) => v,
@@ -5218,11 +5250,48 @@ priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_
                         }
                     }
                 }
+                if body_has_secret && !body_stripped && body_expr.is_array() {
+                    for j in 0..body_expr.len() {
+                        let part = body_expr.at(j) catch { NotFound { .. } => continue }
+                        match secret_part_validate(vault, part, host) {
+                            .Some(err) => {
+                                zeroize_host_bytes(mut cur_body)
+                                info.set_error(err.clone())
+                                return -1i32
+                            }
+                            .None => {}
+                        }
+                    }
+                }
                 if scheme == "http" && !allow_insecure && !loopback {
                     zeroize_host_bytes(mut cur_body)
                     info.set_error("VAEL_SECRET_INSECURE_HTTP: refusing to send secret over plaintext http://")
                     return -1i32
                 }
+            }
+            if body_has_secret && !body_stripped && !body_resolved {
+                let vault = match vault_opt {
+                    .Some(v) => v,
+                    .None => {
+                        zeroize_host_bytes(mut cur_body)
+                        info.set_error("secret not found")
+                        return -1i32
+                    }
+                }
+                if body_expr.is_array() {
+                    for j in 0..body_expr.len() {
+                        let part = body_expr.at(j) catch { NotFound { .. } => continue }
+                        match secret_part_append(vault, part.clone(), mut cur_body) {
+                            .Some(err) => {
+                                zeroize_host_bytes(mut cur_body)
+                                info.set_error(err.clone())
+                                return -1i32
+                            }
+                            .None => {}
+                        }
+                    }
+                }
+                body_resolved = true
             }
             // Build the typed request, resolving secret headers into
             // host scratch buffers that are zeroized right after each
@@ -5276,6 +5345,7 @@ priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_
                     let vtext = scratch.to_str() ?? ""
                     let req2 = req.with_header(name.clone(), vtext.clone()) catch {
                         e => {
+                            std.text.zeroize(mut vtext)
                             zeroize_host_bytes(mut scratch)
                             zeroize_host_bytes(mut cur_body)
                             info.set_error("invalid header: ${std.text.show(e)}")
@@ -5283,6 +5353,7 @@ priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_
                         }
                     }
                     req = move req2
+                    std.text.zeroize(mut vtext)
                     zeroize_host_bytes(mut scratch)
                 }
             }
@@ -5299,12 +5370,14 @@ priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_
             let resp = provide { tls.Unaudited, http.DnsLookup, http.ClientFetch(cfg) } {
                 http.Client.execute(req3) catch {
                     e => {
+                        http.internal.zeroize_client_request(mut req3)
                         zeroize_host_bytes(mut cur_body)
                         info.set_error(vault_scrub_text(perm_slot, std.text.show(e)).clone())
                         return -1i32
                     }
                 }
             }
+            http.internal.zeroize_client_request(mut req3)
             let status = resp.status
             let loc = ""
             for entry in resp.headers.entries() {
@@ -5319,6 +5392,11 @@ priv fn host_op_http_secret(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_
                 let next_url = secret_resolve_location(cur_url.clone(), loc.clone())
                 if !secret_same_origin(cur_url.clone(), next_url.clone()) {
                     strip_secrets = true
+                    if body_has_secret && !body_stripped {
+                        zeroize_host_bytes(mut cur_body)
+                        cur_body = std.bytes.Bytes.with_capacity(0u64)
+                        body_stripped = true
+                    }
                 }
                 let lower_method = secret_ascii_lower(cur_method.clone())
                 let rewrite_get = status == 303u16 && lower_method != "head" || ((status == 301u16 || status == 302u16) && lower_method == "post")
@@ -5453,6 +5531,7 @@ priv fn host_op_secret_crypto(info: vaeljs.quickjs.CallInfo, perm_slot: u64) -> 
         } else if sub == "blake3_derive_key" {
             let derived = std.hash.blake3_derive_key(extra.clone(), key.view_of())
             let db = secret_array_to_bytes(derived)
+            std.mem.volatile_zero_slice(mut derived)
             let out = encode_b64(db.view_of())
             zeroize_host_bytes(mut db)
             zeroize_host_bytes(mut key)
@@ -5471,6 +5550,13 @@ priv fn host_op_secret_crypto(info: vaeljs.quickjs.CallInfo, perm_slot: u64) -> 
                         return -1i32
                     }
                 }
+            }
+            if key.len() != 32u64 {
+                zeroize_host_bytes(mut key)
+                zeroize_host_bytes(mut data)
+                zeroize_host_bytes(mut aad)
+                info.set_error("invalid key length: AES-256-GCM requires a 32-byte key")
+                return -1i32
             }
             let iv_vec = std.sys.Random.bytes(12u64) catch {
                 e => {
@@ -5524,6 +5610,13 @@ priv fn host_op_secret_crypto(info: vaeljs.quickjs.CallInfo, perm_slot: u64) -> 
                         return -1i32
                     }
                 }
+            }
+            if key.len() != 32u64 {
+                zeroize_host_bytes(mut key)
+                zeroize_host_bytes(mut data)
+                zeroize_host_bytes(mut aad)
+                info.set_error("invalid key length: AES-256-GCM requires a 32-byte key")
+                return -1i32
             }
             let magic_ok = data.len() >= 34u64 && data.byte(0u64) == 0x56u8 && data.byte(1u64) == 0x45u8 && data.byte(2u64) == 0x01u8 && data.byte(3u64) == 0x01u8 && data.byte(4u64) == 0x00u8 && data.byte(5u64) == 0x00u8
             if !magic_ok {
@@ -5982,16 +6075,8 @@ priv fn host_op_spawn_sync(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_p
             // JS-visible bytes); any other string is taken as UTF-8 data.
             let text = a5.as_str()?
             if text.starts_with("{\"__vael_secret_id\"") {
-                let resolved: Option<str> = match load_secret_vault(perm_slot) {
-                    .Some(v) => resolve_env_descriptor(v, text.clone()),
-                    .None => .None,
-                }
-                match resolved {
-                    .Some(plain) => {
-                        let nb = std.bytes.Bytes.with_capacity(plain.len())
-                        nb.push_str(plain.clone())
-                        nb
-                    }
+                match resolve_secret_descriptor_bytes(perm_slot, text.clone()) {
+                    .Some(b) => b,
                     .None => {
                         info.set_error("VAEL_SECRET_CLEARED: secret has been cleared from memory")
                         return -1i32
@@ -6008,6 +6093,7 @@ priv fn host_op_spawn_sync(info: vaeljs.quickjs.CallInfo, perms: vaeljs.module_p
             nb.push_bytes(raw.view_of())
             nb
         }
+        defer zeroize_host_bytes(mut stdin_b)
         let a6 = info.arg(6u32)?
         defer a6.close()
         let flags = spawn_num_i64(a6)?.to_i32()

@@ -1705,6 +1705,10 @@ test "core runtime secret sinks phase 2: http op58, crypto op59, db/keyring/temp
             let cryptoClearedThrew = false;
             try { hmacSha256(clearedKey, "x"); } catch (e) { cryptoClearedThrew = msgOf(e).indexOf("VAEL_SECRET_CLEARED") !== -1; }
             check(cryptoClearedThrew);
+            const shortKey87 = seal("0123456789abcdef");
+            let shortKeyThrew = false;
+            try { encrypt(shortKey87, pt); } catch (e) { shortKeyThrew = msgOf(e).indexOf("32 bytes") !== -1; }
+            check(shortKeyThrew);
 
             // --- Template & telemetry redaction ---
             check(render("{{.token}}", { token: tok }) === "********");
@@ -1782,7 +1786,9 @@ test "core runtime secret sinks phase 2: http op58, crypto op59, db/keyring/temp
               "port_file, obs_file = sys.argv[1], sys.argv[2]",
               "class H(BaseHTTPRequestHandler):",
               "    def do_GET(self):",
-              "        data = {'authorization': self.headers.get('Authorization'), 'xApiKey': self.headers.get('X-API-Key'), 'xBasic': self.headers.get('X-Basic')}",
+              "        length = int(self.headers.get('Content-Length') or 0)",
+              "        raw = self.rfile.read(length) if length else b''",
+              "        data = {'authorization': self.headers.get('Authorization'), 'xApiKey': self.headers.get('X-API-Key'), 'xBasic': self.headers.get('X-Basic'), 'body': raw.decode('utf-8', 'replace')}",
               "        with open(obs_file, 'w') as f: f.write(json.dumps(data))",
               "        body = b'ok'",
               "        self.send_response(200)",
@@ -1790,6 +1796,7 @@ test "core runtime secret sinks phase 2: http op58, crypto op59, db/keyring/temp
               "        self.send_header('content-length', str(len(body)))",
               "        self.end_headers()",
               "        self.wfile.write(body)",
+              "    do_POST = do_GET",
               "    def log_message(self, *a): pass",
               "srv = ThreadingHTTPServer(('127.0.0.1', 0), H)",
               "with open(port_file, 'w') as f: f.write(str(srv.server_address[1]))",
@@ -1836,6 +1843,14 @@ test "core runtime secret sinks phase 2: http op58, crypto op59, db/keyring/temp
               const vaelFetch = await import("vael:fetch");
               const vfResp = await vaelFetch.fetch(base, { timeoutMs: TO, allowPrivateIps: true, headers: { Authorization: secretHeader("Bearer ", tok) } });
               check(vfResp.status === 200 && seenObs().authorization === "Bearer " + TOKEN);
+              // vael:config external secret: transient-sealed into op 58, never plain downgrade.
+              resp = await fetch(base, { timeoutMs: TO, headers: { Authorization: secretHeader("Bearer ", cfgSecret) } });
+              check(resp.status === 200 && seenObs().authorization === "Bearer cfg-token-87-xyz");
+              // Secret body rides bodyExpr into op 58 (vault and config secrets).
+              resp = await fetch(base, { method: "POST", timeoutMs: TO, headers: { Authorization: secretHeader("Bearer ", tok) }, body: tok });
+              check(resp.status === 200 && seenObs().body === TOKEN);
+              resp = await fetch(base, { method: "POST", timeoutMs: TO, body: cfgSecret });
+              check(resp.status === 200 && seenObs().body === "cfg-token-87-xyz");
 
               // Wildcard allowedHosts permits loopback.
               const wildTok = seal(TOKEN, { allowedHosts: ["*.0.0.1"] });

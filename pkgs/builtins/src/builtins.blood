@@ -2998,12 +2998,26 @@ function _b64ToBytesF2(b64) {
   }
   return new _Uint8Array(bytes);
 }
+function _sealExternalTransient2(core, value) {
+  let hosts = [];
+  try { const info = core.info(value); if (info && Array.isArray(info.allowedHosts)) hosts = info.allowedHosts.slice(); } catch {}
+  const bytes = new TextEncoder().encode(core.plainTextOf(value));
+  let res;
+  try { res = core.sealBytes(bytes, "vael:fetch.transient", "", hosts); } finally { bytes.fill(0); }
+  return core.makeSecret(res.id, res.cap, "vael:fetch.transient", null, hosts);
+}
+function _clearTransients2(list) {
+  if (!list) return;
+  for (let i = 0; i < list.length; i++) { try { list[i].clear(); } catch {} }
+}
 function _trySecretFetch2(options) {
   const core = _secretCoreF2();
   if (!core || typeof core.recipeOf !== "function" || typeof globalThis.__vael_op !== "function") return null;
   if (!options || typeof options !== "object") return null;
   try {
-    if (!_hasOwn(options, "headers") || options.headers === undefined) return null;
+    let bodyIsSecret = false;
+    try { bodyIsSecret = Boolean(options.body !== undefined && options.body !== null && core.isSecretOrExpr(options.body)); } catch {}
+    if ((!_hasOwn(options, "headers") || options.headers === undefined) && !bodyIsSecret) return null;
     const raw = options.headers;
     const list = [];
     let found = false;
@@ -3043,23 +3057,34 @@ function _trySecretFetch2(options) {
     } else if (raw && typeof raw === "object") {
       const keys = Object.keys(raw);
       for (let i = 0; i < keys.length; i++) push(keys[i], raw[keys[i]]);
+    } else if (bodyIsSecret && raw === undefined) {
+      // Body-only secret request: no headers to extract; op 58 path below.
     } else {
       return null;
     }
-    if (!found) return null;
+    if (!found && !bodyIsSecret) return null;
     if (external) {
-      const plainHeaders = [];
-      for (let i = 0; i < list.length; i++) {
-        const e = list[i];
-        plainHeaders.push([e.name, e.expr ? core.plainTextOfRecipe(e.expr) : (e._externalValue !== undefined ? core.plainTextOf(e._externalValue) : e.value)]);
+      const transient = [];
+      try {
+        for (let i = 0; i < list.length; i++) {
+          const e = list[i];
+          if (e._externalValue !== undefined) {
+            const sealed = _sealExternalTransient2(core, e._externalValue);
+            transient.push(sealed);
+            const r = core.recipeOf(sealed);
+            if (!r || !r.parts) throw new FetchError("VAEL_SECRET_SEAL_FAILED", "transient secret seal failed");
+            list[i] = { __proto__: null, name: e.name, expr: r.parts };
+          }
+        }
+      } catch (err2) {
+        _clearTransients2(transient);
+        const m2 = _StringCtor(err2 && err2.message ? err2.message : err2);
+        if (m2.indexOf("VAEL_SECRET_") !== -1) throw err2;
+        throw new FetchError("VAEL_SECRET_SEAL_FAILED", "transient secret seal failed");
       }
-      const opts2 = { __proto__: null };
-      const names = _getOwnPropertyNames(options);
-      for (let i = 0; i < names.length; i++) { try { opts2[names[i]] = options[names[i]]; } catch {} }
-      opts2.headers = plainHeaders;
-      return { __proto__: null, _fallbackOptions: opts2 };
+      return { __proto__: null, _list: list, _transientSecrets: transient };
     }
-    return { __proto__: null, _list: list };
+    return { __proto__: null, _list: list, _transientSecrets: [] };
   } catch (e) {
     const msg = _StringCtor(e && e.message ? e.message : e);
     if (msg.indexOf("VAEL_SECRET_") !== -1) throw e;
@@ -3068,11 +3093,14 @@ function _trySecretFetch2(options) {
 }
 function _secretFetchResponse2(url, options, sec) {
   const core = _secretCoreF2();
+  const transientSecrets = sec._transientSecrets || [];
+  try {
   const allowPrivateIps = options.allowPrivateIps === true;
   const parsed = _validateUrl(_StringCtor(url), true);
   let method = "GET";
   if (options.method !== undefined) method = _strToUpperCase(_StringCtor(options.method));
   let bodyStr = "";
+  let bodyExpr = null;
   const headers = [];
   for (let i = 0; i < sec._list.length; i++) {
     const e = sec._list[i];
@@ -3087,7 +3115,17 @@ function _secretFetchResponse2(url, options, sec) {
   } else if (options.body !== undefined && options.body !== null) {
     const b = options.body;
     if (typeof b === "string") bodyStr = b;
-    else if (core && typeof core.isSecretOrExpr === "function" && core.isSecretOrExpr(b)) bodyStr = core.plainTextOf(b);
+    else if (core && typeof core.isSecretOrExpr === "function" && core.isSecretOrExpr(b)) {
+      const r = core.recipeOf(b);
+      if (r && r.external) {
+        const sealedBody = _sealExternalTransient2(core, b);
+        transientSecrets.push(sealedBody);
+        const sr = core.recipeOf(sealedBody);
+        if (!sr || !sr.parts) throw new FetchError("VAEL_SECRET_SEAL_FAILED", "transient secret seal failed");
+        bodyExpr = sr.parts;
+      } else if (r && r.parts) bodyExpr = r.parts;
+      else throw new FetchError("VAEL_FETCH_INVALID_OPTION", "Unsupported body type");
+    }
     else if (_isView(b)) bodyStr = _tdDecode(_decoder, _copyBytes(b));
     else if (b instanceof _ArrayBuffer) bodyStr = _tdDecode(_decoder, _copyBytes(new _Uint8Array(b)));
     else throw new FetchError("VAEL_FETCH_INVALID_OPTION", "Unsupported body type");
@@ -3117,6 +3155,7 @@ function _secretFetchResponse2(url, options, sec) {
     timeoutMs: typeof options.timeoutMs === "number" && Number.isFinite(options.timeoutMs) ? Math.floor(options.timeoutMs) : 0,
     redirect: typeof options.redirect === "string" ? options.redirect : "follow",
   };
+  if (bodyExpr) reqJson.bodyExpr = bodyExpr;
   let rawRes;
   try {
     rawRes = globalThis.__vael_op(58, _jsonStringify(reqJson));
@@ -3130,14 +3169,14 @@ function _secretFetchResponse2(url, options, sec) {
   const respHeaders = res.headers || [];
   for (let i = 0; i < respHeaders.length; i++) pairs.push([_StringCtor(respHeaders[i][0]), _StringCtor(respHeaders[i][1])]);
   return _makeResponse(parsed.href, Number(res.status || 200), pairs, _b64ToBytesF2(res.bodyB64 || ""));
+  } finally {
+    _clearTransients2(transientSecrets);
+  }
 }
 
 async function _fetchImpl(url, options) {
   const _sec0 = _trySecretFetch2(options);
-  if (_sec0) {
-    if (_sec0._fallbackOptions) options = _sec0._fallbackOptions;
-    else return _secretFetchResponse2(url, options, _sec0);
-  }
+  if (_sec0) return _secretFetchResponse2(url, options, _sec0);
   const cfg = _validateOptions(options, false);
   _throwIfAborted(cfg.signal);
   const parsed = _validateUrl(url, cfg.allowPrivateIps);
@@ -3156,10 +3195,7 @@ async function _fetchImpl(url, options) {
 
 function _fetchSyncImpl(url, options) {
   const _sec0 = _trySecretFetch2(options);
-  if (_sec0) {
-    if (_sec0._fallbackOptions) options = _sec0._fallbackOptions;
-    else return _secretFetchResponse2(url, options, _sec0);
-  }
+  if (_sec0) return _secretFetchResponse2(url, options, _sec0);
   const cfg = _validateOptions(options, false);
   _throwIfAborted(cfg.signal);
   const parsed = _validateUrl(url, cfg.allowPrivateIps);

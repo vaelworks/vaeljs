@@ -3885,6 +3885,18 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
 
     // --- V87 secret-header fetch path (host op 58) ---
     const _secCoreF = () => { try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch (_e) { return null; } };
+    function _sealExternalTransientF(core, value) {
+      let hosts = [];
+      try { const info = core.info(value); if (info && Array.isArray(info.allowedHosts)) hosts = info.allowedHosts.slice(); } catch (_e) {}
+      const bytes = new TextEncoder().encode(core.plainTextOf(value));
+      let res;
+      try { res = core.sealBytes(bytes, "vael:fetch.transient", "", hosts); } finally { bytes.fill(0); }
+      return core.makeSecret(res.id, res.cap, "vael:fetch.transient", null, hosts);
+    }
+    function _clearTransientsF(list) {
+      if (!list) return;
+      for (let i = 0; i < list.length; i++) { try { list[i].clear(); } catch (_e) {} }
+    }
     const _b64decodeBytesF = (b64) => {
       const bin = globalThis.atob(String(b64));
       const bytes = new Uint8Array(bin.length);
@@ -3905,6 +3917,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       let rawHeaders;
       if (init && hasOwn.call(init, "headers") && init.headers !== undefined) rawHeaders = init.headers;
       else if (input && typeof input === "object" && input.headers) rawHeaders = input.headers;
+      else if (init && core.isSecretOrExpr && core.isSecretOrExpr(init.body)) return { __proto__: null, list: [], external: false };
       else return null;
       const list = [];
       let found = false;
@@ -3958,16 +3971,22 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       let parsed;
       try { parsed = new globalThis.URL(urlStr); } catch (_e) { return null; }
       if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+      const transientSecrets = [];
       if (extracted.external) {
-        const rec = { __proto__: null };
-        for (const e of extracted.list) {
-          rec[e.name] = e.expr ? core.plainTextOfRecipe(e.expr) : (e._externalValue !== undefined ? core.plainTextOf(e._externalValue) : e.value);
-        }
-        const fallbackInit = { __proto__: null };
-        if (init && typeof init === "object") { for (const k of Object.keys(init)) fallbackInit[k] = init[k]; }
-        fallbackInit.headers = rec;
-        return { __proto__: null, _fallbackInit: fallbackInit };
+        try {
+          for (const e of extracted.list) {
+            if (e._externalValue !== undefined) {
+              let sealed;
+              try { sealed = _sealExternalTransientF(core, e._externalValue); } catch (_se) { throw new TypeError("VAEL_SECRET_SEAL_FAILED: transient secret seal failed"); }
+              transientSecrets.push(sealed);
+              const r = core.recipeOf(sealed);
+              if (!r || !r.parts) throw new TypeError("VAEL_SECRET_SEAL_FAILED: transient secret seal failed");
+              e.expr = r.parts;
+            }
+          }
+        } catch (_e) { _clearTransientsF(transientSecrets); throw _e; }
       }
+      try {
       const hasOwn = Object.prototype.hasOwnProperty;
       const sig = (init && hasOwn.call(init, "signal") ? init.signal : (input instanceof Request ? input.signal : null));
       if (sig && sig.aborted === true) throw sig.reason;
@@ -3977,13 +3996,26 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         try { bodyRaw = await input.text(); } catch (_e) { bodyRaw = ""; }
       }
       let bodyB64 = "";
+      let bodyExpr = null;
       if (bodyRaw !== null && bodyRaw !== undefined) {
         let bytes;
         if (typeof bodyRaw === "string") bytes = new TextEncoder().encode(bodyRaw);
         else if (bodyRaw instanceof Uint8Array) bytes = bodyRaw;
         else if (bodyRaw instanceof ArrayBuffer) bytes = new Uint8Array(bodyRaw);
         else if (ArrayBuffer.isView(bodyRaw)) bytes = new Uint8Array(bodyRaw.buffer, bodyRaw.byteOffset, bodyRaw.byteLength);
-        else if (core.isSecretOrExpr && core.isSecretOrExpr(bodyRaw)) bytes = new TextEncoder().encode(core.plainTextOf(bodyRaw));
+        else if (core.isSecretOrExpr && core.isSecretOrExpr(bodyRaw)) {
+          const r = core.recipeOf(bodyRaw);
+          if (r && r.external) {
+            let sealedBody;
+            try { sealedBody = _sealExternalTransientF(core, bodyRaw); } catch (_se) { throw new TypeError("VAEL_SECRET_SEAL_FAILED: transient secret seal failed"); }
+            transientSecrets.push(sealedBody);
+            const sr = core.recipeOf(sealedBody);
+            if (!sr || !sr.parts) throw new TypeError("VAEL_SECRET_SEAL_FAILED: transient secret seal failed");
+            bodyExpr = sr.parts;
+            bytes = new Uint8Array(0);
+          } else if (r && r.parts) { bodyExpr = r.parts; bytes = new Uint8Array(0); }
+          else throw new TypeError("Unsupported secret body");
+        }
         else bytes = new TextEncoder().encode(String(bodyRaw));
         bodyB64 = _b64encodeBytesF(bytes);
       }
@@ -3997,6 +4029,7 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
         timeoutMs: init && typeof init.timeoutMs === "number" && Number.isFinite(init.timeoutMs) ? Math.floor(init.timeoutMs) : 0,
         redirect: init && typeof init.redirect === "string" ? init.redirect : "follow",
       };
+      if (bodyExpr) reqJson.bodyExpr = bodyExpr;
       const raw = globalThis.__vael_op(58, JSON.stringify(reqJson));
       const res = JSON.parse(raw);
       const hdrs = new globalThis.Headers();
@@ -4005,15 +4038,15 @@ pub const BOOTSTRAP_WEB_GLOBALS_JS: str = """
       resp.url = String(res.url || urlStr);
       if (typeof _markHeadersImmutable === "function") { _markHeadersImmutable(resp.headers); resp._immutableHeaders = true; }
       return resp;
+      } finally {
+        _clearTransientsF(transientSecrets);
+      }
     }
 
     globalThis.fetch = async (input, init) => {
       try {
         const _secResult = await _trySecretFetchF(input, init);
-        if (_secResult) {
-          if (_secResult._fallbackInit) init = _secResult._fallbackInit;
-          else return _secResult;
-        }
+        if (_secResult) return _secResult;
       } catch (_secErr) {
         if (_secErr && typeof _secErr.message === "string" && _secErr.message.indexOf("VAEL_SECRET_") !== -1) throw _secErr;
         throw _secErr;
