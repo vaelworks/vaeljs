@@ -1396,6 +1396,7 @@ test "lite_core runtime deny-env blocks secret env ops and VAEL_SECRET_KEY fallb
             env: .DenyAll,
             net: .DenyAll,
             run: .AllowAll,
+            sys: .DenyAll,
             ffi: false,
         }
         let rt = Runtime.new(perms)?

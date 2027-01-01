@@ -424,6 +424,21 @@ priv fn encode_perm_rule_json(rule: vaeljs.module_policy.PermissionRule) -> str 
             out.push_str("]}")
             out.to_str() ?? "{\"deny\":[]}"
         }
+        .AllowExcept { allow, deny } => {
+            let out = std.bytes.Bytes.with_capacity(64)
+            out.push_str("{\"allow\":[")
+            for i in 0..allow.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(vaeljs.swc.js_string_literal(allow[i]))
+            }
+            out.push_str("],\"deny\":[")
+            for i in 0..deny.len() {
+                if i > 0u64 { out.push_byte(',') }
+                out.push_str(vaeljs.swc.js_string_literal(deny[i]))
+            }
+            out.push_str("]}")
+            out.to_str() ?? "{\"allow\":[],\"deny\":[]}"
+        }
     }
 }
 
@@ -447,7 +462,7 @@ priv fn default_host_slot_config() -> HostSlotConfig {
 
 priv fn serialize_host_slot_json(perms: vaeljs.module_policy.Permissions, local_cjs_root: str, packages_root: str, manifest_dir: str, secret_vault_slot: u64) -> str {
     let ffi_str = if perms.ffi { "true" } else { "false" }
-    "{\"read\":${encode_perm_rule_json(perms.read)},\"write\":${encode_perm_rule_json(perms.write)},\"env\":${encode_perm_rule_json(perms.env)},\"net\":${encode_perm_rule_json(perms.net)},\"run\":${encode_perm_rule_json(perms.run)},\"ffi\":$ffi_str,\"local_cjs_root\":${vaeljs.swc.js_string_literal(local_cjs_root)},\"packages_root\":${vaeljs.swc.js_string_literal(packages_root)},\"manifest_dir\":${vaeljs.swc.js_string_literal(manifest_dir)},\"secret_vault_slot\":$secret_vault_slot}"
+    "{\"read\":${encode_perm_rule_json(perms.read)},\"write\":${encode_perm_rule_json(perms.write)},\"env\":${encode_perm_rule_json(perms.env)},\"net\":${encode_perm_rule_json(perms.net)},\"run\":${encode_perm_rule_json(perms.run)},\"sys\":${encode_perm_rule_json(perms.sys)},\"ffi\":$ffi_str,\"local_cjs_root\":${vaeljs.swc.js_string_literal(local_cjs_root)},\"packages_root\":${vaeljs.swc.js_string_literal(packages_root)},\"manifest_dir\":${vaeljs.swc.js_string_literal(manifest_dir)},\"secret_vault_slot\":$secret_vault_slot}"
 }
 
 priv fn decode_perm_rule_json(val: std.json.Value) -> vaeljs.module_policy.PermissionRule {
@@ -469,6 +484,33 @@ priv fn decode_perm_rule_json(val: std.json.Value) -> vaeljs.module_policy.Permi
         return .AllowList { entries }
     }
     if val.is_object() {
+        let allow_val = val.get("allow") catch {
+            NotFound { .. } => std.json.Value.Null,
+        }
+        if allow_val.is_array() {
+            let allow_entries = Vec.new<str>()
+            let an = allow_val.len()
+            for i in 0..an {
+                let item = allow_val.at(i) catch { NotFound { .. } => continue }
+                if item.as_str() is .Some(s) {
+                    allow_entries.push(s)
+                }
+            }
+            let deny_arr = val.get("deny") catch {
+                NotFound { .. } => std.json.Value.Null,
+            }
+            let deny_entries = Vec.new<str>()
+            if deny_arr.is_array() {
+                let dn = deny_arr.len()
+                for i in 0..dn {
+                    let item = deny_arr.at(i) catch { NotFound { .. } => continue }
+                    if item.as_str() is .Some(s) {
+                        deny_entries.push(s)
+                    }
+                }
+            }
+            return .AllowExcept { allow: allow_entries, deny: deny_entries }
+        }
         let deny_val = val.get("deny") catch {
             NotFound { .. } => return .DenyAll,
         }
@@ -488,6 +530,19 @@ priv fn decode_perm_rule_json(val: std.json.Value) -> vaeljs.module_policy.Permi
     .DenyAll
 }
 
+/// Decodes the `sys` rule, falling back to the pre-`sys` derived rule
+/// (allowed only when both `read` and `env` are `AllowAll`) when the
+/// serialized slot predates the `sys` key.
+priv fn decode_sys_rule_json(sys_v: std.json.Value, read_allow_all: bool, env_allow_all: bool) -> vaeljs.module_policy.PermissionRule {
+    if sys_v.is_null() {
+        if read_allow_all && env_allow_all {
+            return .AllowAll
+        }
+        return .DenyAll
+    }
+    decode_perm_rule_json(sys_v)
+}
+
 priv fn deserialize_host_slot_json(json: str) -> HostSlotConfig {
     let val = std.json.Value.parse(json) catch {
         std.json.Bad { .. } => return default_host_slot_config(),
@@ -497,18 +552,25 @@ priv fn deserialize_host_slot_json(json: str) -> HostSlotConfig {
     let env_v = val.get("env") catch { NotFound { .. } => std.json.Value.Null }
     let net_v = val.get("net") catch { NotFound { .. } => std.json.Value.Null }
     let run_v = val.get("run") catch { NotFound { .. } => std.json.Value.Null }
+    let sys_v = val.get("sys") catch { NotFound { .. } => std.json.Value.Null }
     let ffi_v = val.get("ffi") catch { NotFound { .. } => std.json.Value.Null }
     let root_v = val.get("local_cjs_root") catch { NotFound { .. } => std.json.Value.Null }
     let pkgroot_v = val.get("packages_root") catch { NotFound { .. } => std.json.Value.Null }
     let manifest_v = val.get("manifest_dir") catch { NotFound { .. } => std.json.Value.Null }
     let vault_v = val.get("secret_vault_slot") catch { NotFound { .. } => std.json.Value.Null }
+    let read_rule = decode_perm_rule_json(read_v)
+    let env_rule = decode_perm_rule_json(env_v)
+    let read_allow_all = read_rule == .AllowAll
+    let env_allow_all = env_rule == .AllowAll
+    let sys_rule = decode_sys_rule_json(sys_v, read_allow_all, env_allow_all)
     HostSlotConfig {
         perms: vaeljs.module_policy.Permissions {
-            read: decode_perm_rule_json(read_v),
+            read: read_rule,
             write: decode_perm_rule_json(write_v),
-            env: decode_perm_rule_json(env_v),
+            env: env_rule,
             net: decode_perm_rule_json(net_v),
             run: decode_perm_rule_json(run_v),
+            sys: sys_rule,
             ffi: ffi_v.as_bool() ?? false,
         },
         local_cjs_root: root_v.as_str() ?? "",
@@ -528,7 +590,7 @@ priv fn register_perm_slot(perms: vaeljs.module_policy.Permissions, local_cjs_ro
 }
 
 /// Builds a `Permissions` value from `perm_store_quick_flags` bits
-/// (bit0 read, bit1 write, bit2 run, bit3 env AllowAll). Domains whose
+/// (bit0 read, bit1 write, bit2 run, bit3 env AllowAll, bit5 sys AllowAll). Domains whose
 /// bit is clear become DenyAll placeholders: callers use this only when
 /// the consulted domain's bit is set (real value is AllowAll), so the
 /// consulted check is exact, and skip the load/canonicalization.
@@ -539,6 +601,7 @@ priv fn quick_perms_from_flags(flags: u32) -> vaeljs.module_policy.Permissions {
         env: if (flags & 8u32) != 0u32 { .AllowAll } else { .DenyAll },
         net: if (flags & 16u32) != 0u32 { .AllowAll } else { .DenyAll },
         run: if (flags & 4u32) != 0u32 { .AllowAll } else { .DenyAll },
+        sys: if (flags & 32u32) != 0u32 { .AllowAll } else { .DenyAll },
         ffi: false,
     }
 }
@@ -661,6 +724,7 @@ priv fn query_perm_bool(perms: vaeljs.module_policy.Permissions, domain: str, ta
             "env" => perms.env == .AllowAll,
             "net" => perms.net == .AllowAll,
             "run" => perms.run == .AllowAll,
+            "sys" => perms.sys == .AllowAll,
             "ffi" => perms.ffi,
             _ => false,
         }
@@ -1032,43 +1096,158 @@ priv fn canonicalize_path(path: str) -> str needs { std.sys.Fs } {
     }
 }
 
-/// Canonicalizes a write target for `check_perm`: an existing path resolves
-/// fully, while a not-yet-existing target canonicalizes its parent directory
-/// and appends the final component, so a symlinked parent cannot escape an
-/// `--allow-write` allow-list.
-priv fn canonicalize_write_path(path: str) -> str needs { std.sys.Fs } {
-    let exists = std.sys.Fs.exists(path) catch {
-        std.sys.IoError { .. } => false,
-    }
-    if exists {
-        return canonicalize_path(path)
-    }
-    let parent = "."
-    let base = path.clone()
-    let idx: u64 = 0u64
-    let found = false
+/// Returns the index of the last `/` in `path`, or `.None`.
+priv fn last_slash_index(path: str) -> Option<u64> {
+    let found: Option<u64> = .None
     for i in 0..path.len() {
         if path.byte(i) == '/' {
-            idx = i
-            found = true
+            found = .Some(i)
         }
     }
-    if found {
-        if idx == 0u64 {
-            parent = "/"
-        } else {
-            parent = slice_copy(path, 0u64, idx)
-        }
-        base = slice_copy(path, idx + 1u64, path.len())
+    found
+}
+
+/// Sentinel returned when a write path cannot be canonicalized (for
+/// example a dangling symlink whose target cannot be read). It never
+/// matches a scoped allow-list entry, so permission checks fail closed
+/// instead of silently returning the unresolved symlink path.
+priv const UNRESOLVABLE_WRITE_PATH: str = "/__vael_denied_unresolvable_write_path__"
+
+/// Joins a resolved ancestor with a non-existent tail (which starts
+/// with `/`, or is empty).
+priv fn join_resolved_tail(resolved: str, tail: str) -> str {
+    if tail.is_empty() {
+        return resolved.clone()
     }
-    if base.is_empty() || base == "." || base == ".." {
+    if resolved == "/" {
+        return tail.clone()
+    }
+    "$resolved$tail"
+}
+
+/// Resolves a symlink at `path` (which may dangle) plus `tail` by
+/// following its link target through `canonicalize_write_path_depth`.
+priv fn canonicalize_symlink_target(path: str, tail: str, depth: u64) -> str needs { std.sys.Fs } {
+    let target = std.sys.Fs.read_link(path.clone()) catch {
+        std.sys.IoError { .. } => return UNRESOLVABLE_WRITE_PATH.clone(),
+    }
+    let joined = if target.starts_with("/") {
+        target.clone()
+    } else {
+        match last_slash_index(path.clone()) {
+            .Some(idx) => {
+                let parent = if idx == 0u64 { "/" } else { slice_copy(path.clone(), 0u64, idx) }
+                if parent == "/" {
+                    "/$target"
+                } else {
+                    "$parent/$target"
+                }
+            },
+            .None => target.clone(),
+        }
+    }
+    canonicalize_write_path_depth("$joined$tail", depth + 1u64)
+}
+
+/// Canonicalizes `path` via its deepest existing ancestor: resolves the
+/// ancestor (following symlinks, including dangling ones via their link
+/// target) and re-appends the remaining non-existent tail segments, so
+/// `/allowed/sym_to_etc/newdir/file` canonicalizes to
+/// `/etc/newdir/file` before the permission check.
+priv fn canonicalize_via_deepest_ancestor(path: str, tail: str, depth: u64) -> str needs { std.sys.Fs } {
+    let anc = path.clone()
+    let rest = tail.clone()
+    for _step in 0..512u64 {
+        let lst: Option<std.sys.Stat> = try {
+            .Some(std.sys.Fs.lstat(anc.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if lst is .Some(st) {
+            if st.kind == .Symlink {
+                let resolved: Option<str> = try {
+                    .Some(std.sys.Fs.resolve(anc.clone())?)
+                } catch {
+                    std.sys.IoError { .. } => .None,
+                }
+                if resolved is .Some(r) {
+                    return join_resolved_tail(r.clone(), rest.clone())
+                }
+                return canonicalize_symlink_target(anc.clone(), rest.clone(), depth)
+            }
+            let resolved2: Option<str> = try {
+                .Some(std.sys.Fs.resolve(anc.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if resolved2 is .Some(r2) {
+                return join_resolved_tail(r2.clone(), rest.clone())
+            }
+        }
+        if anc == "/" || anc == "." {
+            return UNRESOLVABLE_WRITE_PATH.clone()
+        }
+        match last_slash_index(anc.clone()) {
+            .Some(idx) => {
+                let seg = slice_copy(anc.clone(), idx, anc.len())
+                rest = "$seg$rest"
+                anc = if idx == 0u64 { "/" } else { slice_copy(anc.clone(), 0u64, idx) }
+            },
+            .None => {
+                rest = "/$anc$rest"
+                anc = "."
+            },
+        }
+    }
+    UNRESOLVABLE_WRITE_PATH.clone()
+}
+
+/// Canonicalizes a write target for `check_perm` at symlink-hop `depth`
+/// (bounded so symlink loops fail closed).
+priv fn canonicalize_write_path_depth(path: str, depth: u64) -> str needs { std.sys.Fs } {
+    if depth > 20u64 {
+        return UNRESOLVABLE_WRITE_PATH.clone()
+    }
+    if path.is_empty() {
         return canonicalize_path(path)
     }
-    let canon_parent = canonicalize_path(parent)
-    if canon_parent == "/" {
-        return "/$base"
+    let lst: Option<std.sys.Stat> = try {
+        .Some(std.sys.Fs.lstat(path.clone())?)
+    } catch {
+        std.sys.IoError { .. } => .None,
     }
-    "$canon_parent/$base"
+    if lst is .Some(st) {
+        if st.kind == .Symlink {
+            let resolved: Option<str> = try {
+                .Some(std.sys.Fs.resolve(path.clone())?)
+            } catch {
+                std.sys.IoError { .. } => .None,
+            }
+            if resolved is .Some(r) {
+                return r.clone()
+            }
+            return canonicalize_symlink_target(path.clone(), "", depth)
+        }
+        let resolved2: Option<str> = try {
+            .Some(std.sys.Fs.resolve(path.clone())?)
+        } catch {
+            std.sys.IoError { .. } => .None,
+        }
+        if resolved2 is .Some(r2) {
+            return r2.clone()
+        }
+        return canonicalize_via_deepest_ancestor(path.clone(), "", depth)
+    }
+    canonicalize_via_deepest_ancestor(path.clone(), "", depth)
+}
+
+/// Canonicalizes a write target for `check_perm`: an existing path
+/// (including a dangling symlink) resolves through its link target,
+/// while a not-yet-existing target canonicalizes its deepest existing
+/// ancestor and re-appends the remaining tail, so a symlinked parent
+/// cannot escape an `--allow-write` allow-list.
+priv fn canonicalize_write_path(path: str) -> str needs { std.sys.Fs } {
+    canonicalize_write_path_depth(path, 0u64)
 }
 
 /// Returns `true` when SQL text appears to mutate state or touch the host
@@ -1080,7 +1259,10 @@ priv fn sql_batch_looks_mutating(sql_text: str) -> bool {
         || lower.contains("replace") || lower.contains("drop") || lower.contains("alter")
         || lower.contains("create") || lower.contains("truncate") || lower.contains("vacuum")
         || lower.contains("attach") || lower.contains("detach") || lower.contains("reindex")
+        || lower.contains("begin") || lower.contains("commit") || lower.contains("rollback")
+        || lower.contains("savepoint") || lower.contains("release") || lower.contains("analyze")
         || (lower.contains("pragma") && lower.contains("="))
+        || (lower.contains("pragma") && lower.contains("("))
 }
 
 /// Permission gate for SQLite host ops 18/25: `:memory:` and empty paths
@@ -1099,8 +1281,14 @@ priv fn check_sqlite_perm(perms: vaeljs.module_policy.Permissions, db_path: str,
     if check_perm(perms, "read", canon.clone()) is .Some(msg) {
         return .Some(msg)
     }
-    if sql_batch_looks_mutating(sql_text) {
-        return check_perm(perms, "write", canon)
+    // `open_rw` creates a nonexistent database file, so a query batch
+    // against a missing file (or any mutating batch) also requires
+    // `write`, checked against the write-canonicalized path.
+    let db_exists = std.sys.Fs.exists(canon.clone()) catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !db_exists || sql_batch_looks_mutating(sql_text) {
+        return check_perm(perms, "write", canonicalize_write_path(db_path))
     }
     .None
 }
@@ -1126,7 +1314,7 @@ priv fn file_url_to_path(url_or_path: str) -> str {
 /// a forbidden external module specifier, otherwise `.None`.
 priv fn check_node_modules_external_specifier(from_path: str, specifier: str) -> Option<str> needs { std.sys.Fs } {
     let canon_from = canonicalize_path(from_path)
-    if is_inside_node_modules(canon_from) && is_forbidden_external_specifier(specifier) {
+    if (is_inside_node_modules(from_path.clone()) || is_inside_node_modules(canon_from)) && is_forbidden_external_specifier(specifier) {
         return .Some("external module specifier '$specifier' is not permitted inside npm/jsr packages")
     }
     .None
@@ -1180,6 +1368,7 @@ priv fn handle_cjs_require_op(
             env: perms.env.clone(),
             net: perms.net.clone(),
             run: perms.run.clone(),
+            sys: perms.sys.clone(),
             ffi: perms.ffi,
         }
     } else {
@@ -2189,7 +2378,10 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         ""
                     }
                     if module == "os_dirs" {
-                        if check_perm(perms, "env", "HOME") is .Some(msg) { info.set_error(msg); return -1i32 }
+                        if perms.env != .AllowAll {
+                            info.set_error("VAEL_PERMISSION_DENIED: env access is denied by policy")
+                            return -1i32
+                        }
                     }
                     if module == "template" && op == "render_with_options" {
                         if template_requests_non_hermetic(arg2) {
@@ -2619,6 +2811,13 @@ pub fn vael_lite_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                         let resolved = resolve_dyn_import_path(referrer, specifier)
                         if check_perm(perms, "read", canonicalize_path(resolved.clone())) is .Some(msg) {
                             info.set_error(msg)
+                            return -1i32
+                        }
+                        let st45 = std.sys.Fs.stat(resolved.clone()) catch {
+                            std.sys.IoError { .. } => { info.set_error("I/O error reading module file"); return -1i32 }
+                        }
+                        if st45.len > 67108864u64 {
+                            info.set_error("module file exceeds 64 MiB limit")
                             return -1i32
                         }
                         let raw_bytes = std.sys.Fs.read(resolved) catch {
@@ -4602,6 +4801,9 @@ priv fn dispatch_ext_host_ops(op_id: u64, perm_slot: u64, info: vaeljs.quickjs.C
                 defer r.close()
                 info.set_return(r)
                 0i32
+            } else if rc48 == -3i32 {
+                info.set_error("file exceeds 64 MiB limit or is not a regular file")
+                -1i32
             } else if rc48 == -2i32 {
                 let bytes = std.sys.Fs.read(canon_p) catch {
                     std.sys.IoError { .. } => { info.set_error("I/O error reading file"); return -1i32 }

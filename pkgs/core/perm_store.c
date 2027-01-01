@@ -895,20 +895,22 @@ int32_t vael_core_fs_read_alloc(const uint8_t *path, size_t path_len, uint64_t *
     }
     if (!S_ISREG(st.st_mode)) {
         close(fd);
-        return -2;
+        return -3;
     }
     /* Zero-size regular files and virtual filesystems (/proc, /sys)
        report st_size == 0 regardless of readable content. Return -2 so
        the caller falls back to std.sys.Fs.read, which reads those
        streams correctly (and yields empty bytes for a truly empty
-       regular file). */
+       regular file). Non-regular and oversized (>64 MiB) files return
+       -3 instead, so the caller fails closed rather than falling back
+       to an uncapped std.sys.Fs.read. */
     if (st.st_size == 0) {
         close(fd);
         return -2;
     }
     if (st.st_size < 0 || (uint64_t)st.st_size > 64ull * 1024ull * 1024ull) {
         close(fd);
-        return -2;
+        return -3;
     }
     size_t size = (size_t)st.st_size;
     uint8_t *buf = (uint8_t *)malloc(size);
@@ -977,7 +979,7 @@ int32_t vael_core_fs_write_ptr(const uint8_t *path, size_t path_len, uint64_t sr
    value is exactly "allow", so AllowList entries containing
    allow-shaped text can never false-positive.
    bit0=read AllowAll, bit1=write AllowAll, bit2=run AllowAll,
-   bit3=env AllowAll, bit4=net AllowAll. */
+   bit3=env AllowAll, bit4=net AllowAll, bit5=sys AllowAll. */
 static size_t vael_perm_json_skip_ws(const uint8_t *s, size_t len, size_t i) {
     while (i < len && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r')) i++;
     return i;
@@ -1018,12 +1020,12 @@ static uint32_t vael_perm_compute_quick_flags(const uint8_t *json, size_t len) {
             size_t vlen = 0;
             i = vael_perm_json_skip_string(json, len, i, &vstart, &vlen);
             is_allow = (vlen == 5 && vstart != NULL && memcmp(vstart, "allow", 5) == 0);
-        } else if (i < len && json[i] == '[') {
+        } else if (i < len && (json[i] == '[' || json[i] == '{')) {
             int depth = 0;
             while (i < len) {
                 if (json[i] == '"') { i = vael_perm_json_skip_string(json, len, i, NULL, NULL); continue; }
-                if (json[i] == '[') depth++;
-                else if (json[i] == ']') { depth--; i++; if (depth == 0) break; continue; }
+                if (json[i] == '[' || json[i] == '{') depth++;
+                else if (json[i] == ']' || json[i] == '}') { depth--; i++; if (depth == 0) break; continue; }
                 i++;
             }
         } else {
@@ -1035,6 +1037,7 @@ static uint32_t vael_perm_compute_quick_flags(const uint8_t *json, size_t len) {
             else if (klen == 3 && memcmp(kstart, "run", 3) == 0) flags |= 4u;
             else if (klen == 3 && memcmp(kstart, "env", 3) == 0) flags |= 8u;
             else if (klen == 3 && memcmp(kstart, "net", 3) == 0) flags |= 16u;
+            else if (klen == 3 && memcmp(kstart, "sys", 3) == 0) flags |= 32u;
         }
         i = vael_perm_json_skip_ws(json, len, i);
         if (i < len && json[i] == ',') { i++; continue; }

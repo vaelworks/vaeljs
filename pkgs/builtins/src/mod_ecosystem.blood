@@ -2171,7 +2171,7 @@ export default _defaultExport;
 """
 
 pub const MOD_ARCHIVE_JS: str = """
-import { readFileSync as _fsReadFileSync, writeFileSync as _fsWriteFileSync, statSync as _fsStatSync, readdirSync as _fsReaddirSync, mkdirSync as _fsMkdirSync } from "vael:fs";
+import { readFileSync as _fsReadFileSync, writeFileSync as _fsWriteFileSync, statSync as _fsStatSync, readdirSync as _fsReaddirSync, mkdirSync as _fsMkdirSync, lstatSync as _fsLstatSync } from "vael:fs";
 
 const _textEncoder = new TextEncoder();
 const _textDecoder = new TextDecoder();
@@ -2382,6 +2382,9 @@ function _parseTar(bytes, limits) {
     while (sizeEnd < off + 136 && bytes[sizeEnd] !== 0 && bytes[sizeEnd] !== 0x20) sizeEnd++;
     const sizeStr = _textDecoder.decode(bytes.subarray(off + 124, sizeEnd)).trim();
     const size = sizeStr ? parseInt(sizeStr, 8) : 0;
+    if (Number.isNaN(size) || size < 0) {
+      throw new ArchiveError("VAEL_ARCHIVE_INVALID_ARCHIVE", "Invalid tar entry size: " + safePath);
+    }
     off += 512;
     totalBytes += size;
     if (limits && typeof limits.maxTotalBytes === "number" && totalBytes > limits.maxTotalBytes) {
@@ -2740,6 +2743,8 @@ export function extractSync(archivePath, destDir, options = {}) {
     const target = outRoot + "/" + e.path;
     try {
       if (e.isDir) {
+        const dirParent = target.slice(0, target.lastIndexOf("/"));
+        if (dirParent && _pathExists(dirParent)) assertContained(dirParent);
         _fsMkdirSync(target, { recursive: true });
         assertContained(target);
       } else {
@@ -2747,9 +2752,17 @@ export function extractSync(archivePath, destDir, options = {}) {
           throw new ArchiveError("VAEL_ARCHIVE_ALREADY_EXISTS", "Destination file already exists: " + target);
         }
         const parentDir = target.slice(0, target.lastIndexOf("/"));
+        if (parentDir && _pathExists(parentDir)) assertContained(parentDir);
         if (parentDir) _fsMkdirSync(parentDir, { recursive: true });
         if (parentDir) assertContained(parentDir);
-        if (_pathExists(target)) assertContained(target);
+        if (_pathExists(target)) {
+          const lst = _fsLstatSync(target);
+          const isLink = lst.isSymlink === true || (typeof lst.isSymbolicLink === "function" && lst.isSymbolicLink());
+          if (isLink) {
+            throw new ArchiveError("VAEL_ARCHIVE_UNSAFE_PATH", "Archive entry target is a symbolic link: " + target);
+          }
+          assertContained(target);
+        }
         _fsWriteFileSync(target, e.data);
         filesExtracted++;
         totalBytes += e.data.length;

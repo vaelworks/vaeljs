@@ -971,6 +971,7 @@ test "core runtime vael:http static serving containment without run permission (
                 env: .DenyAll,
                 net: .DenyAll,
                 run: .DenyAll,
+                sys: .DenyAll,
                 ffi: false,
             }
             let rt = Runtime.new(perms)?
@@ -1570,6 +1571,7 @@ test "core runtime deny-env blocks secret env ops and VAEL_SECRET_KEY fallback (
             env: .DenyAll,
             net: .DenyAll,
             run: .AllowAll,
+            sys: .DenyAll,
             ffi: false,
         }
         let rt = Runtime.new(perms)?

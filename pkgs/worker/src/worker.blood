@@ -193,11 +193,17 @@ priv const MAX_U64_DIV_10: u64 = 1_844_674_407_370_955_161u64
 priv const MAX_U64_MOD_10: u64 = 5u64
 priv const MAX_U64: u64 = 18_446_744_073_709_551_615u64
 
+/// Hard upper bound for a worker heap limit: `maxOldGenerationSizeMb` is
+/// capped at 1024 MiB (1 GiB) however large a value `worker_data_json`
+/// requests, so untrusted worker meta cannot exhaust host memory.
+priv const MAX_WORKER_HEAP_BYTES: u64 = 1073741824u64
+
 /// Extracts the effective `maxOldGenerationSizeMb` heap limit (in bytes) from the
 /// worker meta JSON (`worker_data_json`) produced by `node:worker_threads`.
 /// Returns 0 (no limit) when the key is absent or malformed; the JS layer has
 /// already applied the engine floor, and the 64 KiB minimum is re-applied here
-/// so direct `run_worker` callers cannot set a sub-floor limit either.
+/// so direct `run_worker` callers cannot set a sub-floor limit either. Values
+/// above the 1 GiB hard cap are clamped to the cap.
 priv fn worker_memory_limit_bytes(meta_json: str) -> u64 {
     if meta_json.is_empty() {
         return 0
@@ -221,6 +227,9 @@ priv fn worker_memory_limit_bytes(meta_json: str) -> u64 {
             return 0
         }
         let bytes = fv * 1048576.0
+        if bytes > 1073741824.0 {
+            return MAX_WORKER_HEAP_BYTES
+        }
         if bytes < 65536.0 {
             return 65536u64
         }
@@ -319,6 +328,9 @@ pub fn run_worker(cfg: WorkerConfig) -> WorkerResult needs { vaeljs.quickjs.Nati
     defer rt.close()
 
     let mem_limit = worker_memory_limit_bytes(cfg.worker_data_json)
+    if mem_limit > MAX_WORKER_HEAP_BYTES {
+        mem_limit = MAX_WORKER_HEAP_BYTES
+    }
     if mem_limit == 0u64 {
         // Default 256 MiB QuickJS heap cap when the worker meta JSON sets
         // no explicit `maxOldGenerationSizeMb` limit.

@@ -89,6 +89,7 @@ test "permissions allow-list path matching enforces separator boundary" {
         env: .DenyAll,
         net: .DenyAll,
         run: .DenyAll,
+        sys: .DenyAll,
         ffi: false,
     }
     scoped.check_read("/tmp/foo")?
@@ -114,6 +115,7 @@ test "permissions allow-list path matching enforces separator boundary" {
         env: .DenyAll,
         net: .DenyAll,
         run: .DenyAll,
+        sys: .DenyAll,
         ffi: false,
     }
     deny_scoped.check_read("/tmp/other")?
