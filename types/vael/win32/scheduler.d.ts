@@ -29,6 +29,12 @@
  */
 declare module "vael:win32/scheduler" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Discriminated schedule trigger definition for `RegisterTaskOptions`.
    *
    * @since 0.0.0-alpha.8

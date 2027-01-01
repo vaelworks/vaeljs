@@ -607,24 +607,31 @@ declare module "vael:db/migrate" {
   ): Promise<MigrationApplyResult>;
 
   /**
-   * Verify local migration files and optionally verify consistency with a target database ledger.
+   * Verify local migration files and optionally verify consistency with a
+   * target database ledger.
    *
+   * The canonical argument order matches `status`/`plan`/`up`/`down`:
+   * `(target, migrations, opts)`. The legacy reversed order
+   * `(migrations, target, opts)` is also accepted and detected from the
+   * argument shapes (array migrations, DSN string target, or a
+   * handle/config target).
+   *
+   * @param target Open `Database` handle, `DbConfig` object, or DSN string.
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
-   * @param target Optional `Database` handle, `DbConfig` object, or DSN string.
    * @param opts Optional ledger, schema, module, and binding configuration.
    * @returns Verification summary; throws `DbError` on drift, dirty state, or invalid files.
-   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_DRIFT"`, `"MIGRATION_DIRTY"`, `"IO"`, `"DATABASE"`) when validation, checksums, or ledger verification fails.
-   * @example
-   * ```ts
-   * import { openSqlite } from "vael:db";
-   * import { verify } from "vael:db/migrate";
+   */
+  export function verify(
+    target: MigrationTarget,
+    migrations: string | readonly LoadedMigration[],
+    opts?: MigrateOptions,
+  ): Promise<MigrationVerifyResult>;
+
+  /**
+   * Legacy reversed-order overload of `verify`, accepted for backwards
+   * compatibility: `(migrations, target, opts)`.
    *
-   * const offline = await verify("./migrations");
-   * await using db = await openSqlite("./app.db");
-   * const live = await verify("./migrations", db);
-   * console.log(offline.localCount, live.pendingCount);
-   * ```
-   * @since 0.0.0-alpha.2
+   * @deprecated Prefer `verify(target, migrations, opts)`.
    */
   export function verify(
     migrations: string | readonly LoadedMigration[],
@@ -673,4 +680,38 @@ declare module "vael:db/migrate" {
    * @since 0.0.0-alpha.2
    */
   export function flatten(target: MigrationTarget, manifest: FlattenOptions): Promise<void>;
+
+  /**
+   * Stateful migration runner bound to one target and migration set;
+   * each method delegates to the corresponding module-level function
+   * with the constructor arguments.
+   */
+  export class Migrator {
+    constructor(target: MigrationTarget, migrations: string | readonly LoadedMigration[], opts?: MigrateOptions);
+    readonly target: MigrationTarget;
+    readonly migrations: string | readonly LoadedMigration[];
+    readonly opts?: MigrateOptions;
+    status(opts?: MigrateOptions): Promise<MigrationStatus>;
+    plan(opts?: MigratePlanOptions): Promise<MigrationPlan>;
+    up(opts?: MigrateUpOptions): Promise<MigrationApplyResult>;
+    down(opts?: MigrateDownOptions): Promise<MigrationApplyResult>;
+    verify(opts?: MigrateOptions): Promise<MigrationVerifyResult>;
+    reconcile(opts?: ReconcileOptions): Promise<void>;
+    flatten(manifest?: FlattenOptions): Promise<void>;
+  }
+
+  const _default: {
+    DbError: typeof DbError;
+    loadMigrations: typeof loadMigrations;
+    status: typeof status;
+    plan: typeof plan;
+    up: typeof up;
+    down: typeof down;
+    verify: typeof verify;
+    reconcile: typeof reconcile;
+    flatten: typeof flatten;
+    Migrator: typeof Migrator;
+    parseMigrationFilename: (name: string) => { version: number; name: string; direction?: "up" | "down" };
+  };
+  export default _default;
 }

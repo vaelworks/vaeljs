@@ -314,7 +314,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function get(key: string): string | undefined;
+  export function get(key: string): string | import("vael:secrets").SecretValue | undefined;
 
   /**
    * Set environment variable `key` to `value`.
@@ -332,7 +332,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function set(key: string, value: string): void;
+  export function set(key: string, value: string | import("vael:secrets").SecretValue): void;
 
   /**
    * Check whether environment variable `key` is set (including empty strings).
@@ -383,7 +383,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function toObject(): Record<string, string>;
+  export function toObject(): Record<string, string | import("vael:secrets").SecretValue>;
 
   /**
    * Apply multiple environment updates; keys mapped to `undefined` are removed.
@@ -721,4 +721,94 @@ declare module "vael:os/env" {
    * @since 0.0.0-alpha.8
    */
   export function expandAsync(template: string, options?: ExpandAsyncOptions): Promise<string>;
+
+  /**
+   * Seal `value` as a secret env var in the host vault. `get(key)` then
+   * returns an opaque `SecretValue` handle (never plaintext), while
+   * authorized sinks (fs writes, child env) receive the real value host-side.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function setSecret(key: string, value: string | Uint8Array | import("vael:secrets").SecretValue, opts?: import("vael:secrets").SealOptions): import("vael:secrets").SecretValue;
+
+  /**
+   * Returns the `SecretValue` handle for a secret-marked env var, or
+   * `undefined` when the key is not secret.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function getSecret(key: string): import("vael:secrets").SecretValue | undefined;
+
+  /**
+   * Explicitly clears the secret env var `key` from memory: its vault
+   * entry is zeroized and removed and the env binding dropped, so the
+   * old handle fails with `VAEL_SECRET_CLEARED`.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function clearSecret(key: string): boolean;
+
+  /**
+   * Clears every secret env var from memory and rotates the vault key.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function clearAllSecrets(): boolean;
+
+  /**
+   * Seals an existing env var value as a secret in place.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function markSecret(key: string, opts?: import("vael:secrets").SealOptions): import("vael:secrets").SecretValue | undefined;
+
+  /**
+   * Whether `key` is currently marked secret.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function isSecret(key: string): boolean;
+
+  /**
+   * Non-secret metadata for an env var (`label`/`allowedHosts` only, never
+   * the value), or `undefined` when unset.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function meta(key: string): { name: string; isSecret: boolean; label: string | null; allowedHosts: string[] } | undefined;
+
+  /**
+   * `[key, value]` pairs for all known env vars; secret values are
+   * `SecretValue` handles.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function entries(): [string, string | import("vael:secrets").SecretValue][];
+
+  /**
+   * Snapshot with every secret value replaced by `"********"`.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function toRedactedObject(): Record<string, string>;
+
+  /**
+   * Alias of `remove`. Declared as a re-export because `delete` is a
+   * reserved word and cannot name a function declaration.
+   */
+  export { remove as delete };
+
+  /**
+   * Render the shell commands that transform environment `before` into
+   * `after` for `shellName` (default `"bash"`).
+   *
+   * Values of secret-marked keys (see `isSecret`) and `SecretValue`
+   * entries are redacted to `"********"` in the rendered output; the
+   * plaintext values never appear in the result.
+   */
+  export function diff(
+    before: Record<string, string | undefined>,
+    after: Record<string, string | undefined>,
+    shellName?: Shell,
+  ): string;
 }

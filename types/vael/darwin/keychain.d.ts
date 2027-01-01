@@ -422,64 +422,6 @@ declare module "vael:darwin/keychain" {
   ): boolean;
 
   /**
-   * Asynchronously list generic password metadata in the Keychain.
-   *
-   * @param service Optional service filter.
-   * @param options Optional `accessGroup` filter.
-   * @returns Promise resolving to an array of `KeychainItem` metadata records.
-   * @throws {TypeError} when `service` is provided and not a string, or
-   *   `options` has invalid field types.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
-   *   `"VAEL_DARWIN_INTERACTION_REQUIRED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecrets } from "vael:darwin/keychain";
-   *
-   * if (isAvailable()) {
-   *   console.log(await listSecrets("com.example.app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecrets(
-    service?: string,
-    options?: KeychainOptions,
-  ): Promise<readonly KeychainItem[]>;
-
-  /**
-   * Synchronously list generic password metadata in the Keychain.
-   *
-   * @param service Optional service filter.
-   * @param options Optional `accessGroup` filter.
-   * @returns Frozen array of `KeychainItem` metadata records.
-   * @throws {TypeError} when `service` is provided and not a string, or
-   *   `options` has invalid field types.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
-   *   `"VAEL_DARWIN_INTERACTION_REQUIRED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecretsSync } from "vael:darwin/keychain";
-   *
-   * if (isAvailable()) {
-   *   console.log(listSecretsSync("com.example.app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecretsSync(
-    service?: string,
-    options?: KeychainOptions,
-  ): readonly KeychainItem[];
-
-  /**
    * Asynchronously list distinct account names stored under `service`.
    *
    * @param service Service identifier.

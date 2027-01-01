@@ -1660,6 +1660,60 @@ test "core runtime sqlite host ops enforce permissions (V86 P0)" {
 }
 
 
+test "core runtime vael:sqlite prepare binds parameters safely (V89)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { Database } from "vael:sqlite";
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            const db = new Database(":memory:");
+            const row = db.prepare("SELECT ? AS v").get("O'Reilly; DROP TABLE x");
+            check(row && row.v === "O'Reilly; DROP TABLE x");
+            const byNum = db.prepare("SELECT $$1 AS v").all(42);
+            check(byNum.length === 1 && byNum[0].v === 42);
+            const named = db.prepare("SELECT :x AS v").get({ x: "named-value" });
+            check(named && named.v === "named-value");
+            const lit = db.prepare("SELECT '?' AS v").get();
+            check(lit && lit.v === "?");
+            db.exec("CREATE TABLE t (v TEXT, b BLOB)");
+            db.prepare("INSERT INTO t VALUES (?, ?)").run("a'b; DROP TABLE t", new Uint8Array([222, 173]));
+            const stored = db.prepare("SELECT v, length(b) AS n FROM t").get();
+            check(stored && stored.v === "a'b; DROP TABLE t" && stored.n === 2);
+            let missingThrew = false;
+            try { db.prepare("SELECT ? AS v").get(); } catch (e) { missingThrew = Boolean(e && e.code === "VAEL_SQLITE_MISSING_PARAMETER"); }
+            check(missingThrew);
+            let nulThrew = false;
+            try { db.query("SELECT ? AS v", "a\\u0000b"); } catch (e) { nulThrew = Boolean(e && e.code === "VAEL_SQLITE_INVALID_PARAMETER"); }
+            check(nulThrew);
+            db.close();
+            export const out = failures;
+            """,
+            "sqlite_bind_v89.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
+
+test "core runtime vael:win32 isAvailable stays false until host ops land (V89)" {
+    provide { vaeljs.v8.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import { isAvailable as accountsAvailable } from "vael:win32/accounts";
+            import { isAvailable as credAvailable } from "vael:win32/cred";
+            import { isAvailable as peAvailable, canVerifySignature } from "vael:win32/pe";
+            export const out = accountsAvailable() === false && credAvailable() === false && peAvailable() === false && canVerifySignature() === false;
+            """,
+            "win32_avail_v89.mjs",
+        )?
+        assert(ns == "{\"out\":true}")
+    }
+}
+
 test "core runtime secret sinks phase 2: http op58, crypto op59, db/keyring/template/telemetry (V87)" {
     provide { vaeljs.v8.Native, HostOps } {
         let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?

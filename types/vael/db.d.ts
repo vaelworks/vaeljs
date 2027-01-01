@@ -5495,4 +5495,106 @@ declare module "vael:db" {
   export function openSqlite<DB = DbSchema>(
     database?: string,
   ): Promise<Database<DB>>;
+
+  /**
+   * Alias of `DbError` (same constructor), kept for callers that used the
+   * longer name.
+   */
+  export const DatabaseError: typeof DbError;
+
+  /** Parsed DSN descriptor returned by `parseDsn`. */
+  export interface ParsedDsn {
+    /** Database dialect name (for example `"postgres"`). */
+    readonly dialect: string;
+    /** Original DSN target text. */
+    readonly target: string;
+    /** DSN with any password redacted to `***`. */
+    readonly redacted: string;
+  }
+
+  /**
+   * Parse and validate a database DSN string.
+   *
+   * @throws {DbError} (`"CONFIG"`) on an unsupported or malformed DSN.
+   */
+  export function parseDsn(dsn: string): ParsedDsn;
+
+  /**
+   * Return `dsn` with any embedded password redacted to `***`, safe for
+   * logging and error messages.
+   */
+  export function redactDsn(dsn: string): string;
+
+  /** Validated parts of a `<version>_<name>.sql` migration filename. */
+  export interface MigrationFilenameSpec {
+    /** Positive integer version parsed from the filename prefix. */
+    readonly version: number;
+    /** Migration name suffix (without direction markers). */
+    readonly name: string;
+    /** `"up"` / `"down"` when the filename carries a direction suffix. */
+    readonly direction?: "up" | "down";
+  }
+
+  /**
+   * Parse a migration filename of the form `<version>_<name>.sql`
+   * (optionally `<version>_<name>.up.sql` / `.down.sql`).
+   *
+   * @throws {DbError} (`"INVALID_PARAM"`) on path separators, traversal,
+   *   or a filename that does not match the expected shape.
+   */
+  export function parseMigrationFilename(name: string): MigrationFilenameSpec;
+
+  /**
+   * Alias of `registerDbProvider`: register a custom provider (branded
+   * handle or plain spec) under its `name`.
+   */
+  export function registerProvider<TOptions = Record<string, unknown>>(
+    provider: DbProvider<TOptions> | DbProviderSpec<TOptions>,
+    opts?: { readonly replace?: boolean },
+  ): DbProvider<TOptions>;
+
+  /** Alias of `unregisterDbProvider`: remove a registered provider by name. */
+  export function unregisterProvider(name: string): boolean;
+
+  /** Alias of `listDbProviders`: registered provider names in order. */
+  export function listProviders(): readonly string[];
+
+  /**
+   * Look up a registered custom provider by name.
+   *
+   * @returns The branded provider, or `null` when no provider is
+   *   registered under `name`.
+   */
+  export function getProvider(name: string): DbProvider | null;
+
+  /** Alias of `getProvider`. */
+  export function getDbProvider(name: string): DbProvider | null;
+
+  const _default: {
+    DbError: typeof DbError;
+    DatabaseError: typeof DatabaseError;
+    open: typeof open;
+    openSqlite: typeof openSqlite;
+    sql: typeof sql;
+    table: typeof table;
+    col: typeof col;
+    func: typeof func;
+    select: typeof select;
+    insertInto: typeof insertInto;
+    update: typeof update;
+    deleteFrom: typeof deleteFrom;
+    defineDbProvider: typeof defineDbProvider;
+    registerDbProvider: typeof registerDbProvider;
+    unregisterDbProvider: typeof unregisterDbProvider;
+    listDbProviders: typeof listDbProviders;
+    registerProvider: typeof registerProvider;
+    unregisterProvider: typeof unregisterProvider;
+    listProviders: typeof listProviders;
+    getProvider: typeof getProvider;
+    getDbProvider: typeof getDbProvider;
+    parseDsn: typeof parseDsn;
+    redactDsn: typeof redactDsn;
+    parseMigrationFilename: typeof parseMigrationFilename;
+  };
+  export default _default;
 }

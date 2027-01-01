@@ -25,6 +25,12 @@
  */
 declare module "vael:win32/service" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Normalized Windows service runtime state (`SERVICE_STATUS_CURRENT_STATE`).
    *
    * @since 0.0.0-alpha.8

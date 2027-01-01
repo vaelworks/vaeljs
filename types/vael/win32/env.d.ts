@@ -24,6 +24,12 @@
  */
 declare module "vael:win32/env" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Persistent Windows Registry environment scope.
    *
    * - `"user"` targets `HKCU\Environment`

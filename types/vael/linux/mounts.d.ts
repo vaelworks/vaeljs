@@ -244,4 +244,10 @@ declare module "vael:linux/mounts" {
    * @since 0.0.0-alpha.8
    */
   export function parseMountinfo(text: string): readonly MountInfo[];
+
+  /**
+   * Parse `/proc/mounts`-format text (six-field lines) into mount
+   * records. Pure and synchronous; invalid or comment lines are skipped.
+   */
+  export function parseMounts(text: string): readonly MountInfo[];
 }

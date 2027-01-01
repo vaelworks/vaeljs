@@ -13473,6 +13473,43 @@ function __migConvertTarget(target) {
   return target;
 }
 
+function __migIsDsnString(v) {
+  if (typeof v !== "string") return false;
+  return /^(sqlite|postgres|postgresql|mysql|mariadb|mssql|sqlserver|sqlsrv):/i.test(v);
+}
+function __migNormalizeVerifyArgs(a, b, opts) {
+  // verify() historically took (migrations, target, opts) while
+  // status/plan/up/down take (target, migrations, opts). Accept both
+  // orders (V89): an array argument is always the migrations, a DSN
+  // string is always the target, and a handle/config object first
+  // argument is always the target.
+  let migrations = a;
+  let target = b;
+  if (Array.isArray(a)) {
+    // Legacy order: (migrations, target, opts).
+  } else if (Array.isArray(b)) {
+    migrations = b;
+    target = a;
+  } else if (b === undefined || b === null) {
+    if (a !== null && typeof a === "object") {
+      migrations = undefined;
+      target = a;
+    }
+    // Single string/array argument: legacy offline migrations.
+  } else if (typeof a === "string" && typeof b === "string") {
+    if (__migIsDsnString(a)) {
+      migrations = b;
+      target = a;
+    }
+    // Otherwise legacy order: (migrations path, target, opts).
+  } else if (a !== null && typeof a === "object") {
+    migrations = b;
+    target = a;
+  }
+  // Remaining case (string migrations path, object target) is legacy.
+  return { migrations: migrations, target: target, opts: opts };
+}
+
 function installVaelDbMigrate(host) {
     "use strict";
 
@@ -16188,6 +16225,8 @@ function installVaelDbMigrate(host) {
         return dbFreeze(res);
     }
 
+    // Internal legacy order (migrations, target, opts); the public
+    // wrapper above normalizes both argument orders (V89).
     async function verify(migrations, target, opts) {
         if (target !== undefined && target !== null) {
             const classified = classifyTarget(target);
@@ -16280,9 +16319,13 @@ export async function up(target, migrations, opts) {
 export async function down(target, migrations, opts) {
   return __migModuleInner.down(__migConvertTarget(target), migrations, opts);
 }
-export async function verify(migrations, target, opts) {
+export async function verify(targetOrMigrations, migrationsOrTarget, opts) {
+  // Accept both verify(target, migrations, opts) (consistent with
+  // status/plan/up/down) and legacy verify(migrations, target, opts).
+  const normalized = __migNormalizeVerifyArgs(targetOrMigrations, migrationsOrTarget, opts);
+  const target = normalized.target;
   const converted = target === undefined || target === null ? target : __migConvertTarget(target);
-  return __migModuleInner.verify(migrations, converted, opts);
+  return __migModuleInner.verify(normalized.migrations, converted, normalized.opts);
 }
 export async function reconcile(target, opts) {
   return __migModuleInner.reconcile(__migConvertTarget(target), opts);
@@ -16309,7 +16352,7 @@ export class Migrator {
     return down(this.target, this.migrations, opts === undefined ? this.opts : opts);
   }
   async verify(opts) {
-    return verify(this.migrations, this.target, opts === undefined ? this.opts : opts);
+    return verify(this.target, this.migrations, opts === undefined ? this.opts : opts);
   }
   async reconcile(opts) {
     return reconcile(this.target, opts === undefined ? this.opts : opts);

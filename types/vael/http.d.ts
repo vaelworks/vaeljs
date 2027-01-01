@@ -24,169 +24,25 @@
  */
 declare module "vael:http" {
   /**
-   * Read-only URL query or `application/x-www-form-urlencoded` parameter bag.
-   *
-   * @since 0.0.0-alpha.0
+   * URL query parameter bag, constructible from a query string, an
+   * entry sequence, or a plain record. Also the type of
+   * `HttpRequest.query`.
    */
-  export interface QueryParams {
-    /** Number of parameter entries. @since 0.0.0-alpha.0 */
-    readonly size: number;
-
-    /**
-     * Return the first value associated with `name`, or `null` if absent.
-     *
-     * @param name Parameter name.
-     * @returns First parameter value, or `null`.
-     * @example
-     * ```ts
-     * import { createRouter, text } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/search", (req) => text(req.query.get("q") ?? ""));
-     * const res = await router.fetch("/search?q=vael");
-     * console.log(res.text()); // "vael"
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+  export class QueryParams {
+    constructor(init?: string | ReadonlyArray<readonly [string, string]> | Record<string, string>);
+    /** Return the first value associated with `name`, or `null` if absent. */
     get(name: string): string | null;
-
-    /**
-     * Return all values associated with `name` in insertion order.
-     *
-     * @param name Parameter name.
-     * @returns Array of matching parameter values.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/items", (req) => json(req.query.getAll("tag")));
-     * const res = await router.fetch("/items?tag=a&tag=b");
-     * console.log(res.json()); // ["a", "b"]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+    /** Return all values associated with `name` in insertion order. */
     getAll(name: string): string[];
-
-    /**
-     * Return `true` if `name` is present at least once.
-     *
-     * @param name Parameter name.
-     * @returns `true` if `name` exists.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/items", (req) => json({ debug: req.query.has("debug") }));
-     * const res = await router.fetch("/items?debug=1");
-     * console.log(res.json()); // { debug: true }
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+    /** Return `true` if `name` is present at least once. */
     has(name: string): boolean;
-
-    /**
-     * Iterate parameter names in insertion order.
-     *
-     * @returns Iterator over parameter names.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json([...req.query.keys()]));
-     * const res = await router.fetch("/echo?a=1&b=2");
-     * console.log(res.json()); // ["a", "b"]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    keys(): IterableIterator<string>;
-
-    /**
-     * Iterate parameter values in insertion order.
-     *
-     * @returns Iterator over parameter values.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json([...req.query.values()]));
-     * const res = await router.fetch("/echo?a=1&b=2");
-     * console.log(res.json()); // ["1", "2"]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    values(): IterableIterator<string>;
-
-    /**
-     * Iterate `[name, value]` pairs in insertion order.
-     *
-     * @returns Iterator over `[name, value]` entries.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json([...req.query.entries()]));
-     * const res = await router.fetch("/echo?a=1");
-     * console.log(res.json()); // [["a", "1"]]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    entries(): IterableIterator<[string, string]>;
-
-    /**
-     * Default iterator yielding `[name, value]` pairs in insertion order.
-     *
-     * @returns Iterator over `[name, value]` entries.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json(Object.fromEntries(req.query)));
-     * const res = await router.fetch("/echo?a=1&b=2");
-     * console.log(res.json()); // { a: "1", b: "2" }
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    [Symbol.iterator](): IterableIterator<[string, string]>;
-
-    /**
-     * Invoke `callback` once for each `[name, value]` entry in insertion order.
-     *
-     * @param callback Callback receiving `(value, key, parent)`.
-     * @example
-     * ```ts
-     * import { createRouter, text } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/log", (req) => {
-     *   req.query.forEach((value, key) => console.log(key, value));
-     *   return text("ok");
-     * });
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    forEach(callback: (value: string, key: string, parent: QueryParams) => void): void;
-
-    /**
-     * Serialize all parameters as a URL-encoded query string.
-     *
-     * @returns URL-encoded query string without a leading `"?"`.
-     * @example
-     * ```ts
-     * import { createRouter, text } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/qs", (req) => text(req.query.toString()));
-     * const res = await router.fetch("/qs?a=1&b=hello+world");
-     * console.log(res.text());
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+    /** Parameter names in insertion order. */
+    keys(): string[];
+    /** Parameter values in insertion order. */
+    values(): string[];
+    /** `[name, value]` pairs in insertion order. */
+    entries(): Array<[string, string]>;
+    /** Serialize all parameters as a URL-encoded query string. */
     toString(): string;
   }
 
@@ -1675,4 +1531,41 @@ declare module "vael:http" {
   export const Headers: typeof globalThis.Headers;
   export const Request: typeof globalThis.Request;
   export const Response: typeof globalThis.Response;
+
+  const _default: {
+    fetch: typeof fetch;
+    Headers: typeof Headers;
+    Request: typeof Request;
+    Response: typeof Response;
+    serve: typeof serve;
+    text: typeof text;
+    json: typeof json;
+    html: typeof html;
+    response: typeof response;
+    redirect: typeof redirect;
+    noContent: typeof noContent;
+    setCookie: typeof setCookie;
+    formatSetCookie: typeof formatSetCookie;
+    parseCookies: typeof parseCookies;
+    HttpError: typeof HttpError;
+    HttpRequest: typeof HttpRequest;
+    HttpResponse: typeof HttpResponse;
+    ServeMux: typeof ServeMux;
+    QueryParams: typeof QueryParams;
+    createRouter: typeof createRouter;
+    compose: typeof compose;
+    recover: typeof recover;
+    requestId: typeof requestId;
+    logger: typeof logger;
+    securityHeaders: typeof securityHeaders;
+    cors: typeof cors;
+    httpError: typeof httpError;
+    badRequest: typeof badRequest;
+    unauthorized: typeof unauthorized;
+    forbidden: typeof forbidden;
+    notFound: typeof notFound;
+    conflict: typeof conflict;
+    methodNotAllowed: typeof methodNotAllowed;
+  };
+  export default _default;
 }

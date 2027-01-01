@@ -48,14 +48,20 @@ pub fn Profile.name(p: Profile) -> str {
 }
 
 /// Returns the ambient global `.d.ts` declarations (`Vael` and `console`) for `profile`.
+///
+/// The `engine` type is a union covering both profiles (`"v8"` for the
+/// V8-backed `vjs` runtime, `"quickjs"`/`"vael-lite"` for the QuickJS-backed
+/// `vjs-lite` runtime) plus plain `string`, so one globals text serves
+/// both profiles and future engines.
 pub fn globals_dts(profile: Profile) -> str {
-    let eng = profile.engine()
     """
 /// <reference lib="esnext.disposable" />
 
 declare namespace Vael {
-  export const engine: "$eng";
+  export const engine: "v8" | "quickjs" | "vael-lite" | string;
   export const version: string;
+  export function getBuiltInModule<T = unknown>(specifier: string): T | undefined;
+  export function getBuiltInModulesList(): string[];
 }
 
 declare interface Console {
@@ -8302,6 +8308,46 @@ declare module "vael:config" {
    * @since 0.0.0-alpha.19
    */
   export function createBuilder(): ConfigBuilder;
+
+  /**
+   * Legacy host-op helper (deprecated): merge layered config sources into
+   * a `{ values, redacted }` pair, with secret leaves masked in `redacted`.
+   * Prefer `buildConfig` / `buildConfigSync`.
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; scheduled for
+   *   removal once parity-test callers migrate to `buildConfigSync`.
+   */
+  export function merge(layers: readonly Record<string, unknown>[] | string): { values: Record<string, unknown>; redacted: Record<string, unknown> };
+
+  /**
+   * Legacy host-op helper (deprecated): read a dot-path from a merged
+   * config object or JSON string.
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; scheduled for
+   *   removal once parity-test callers migrate to `ConfigSnapshot.get`.
+   */
+  export function get(config: Record<string, unknown> | string, dotPath: string): unknown;
+
+  const _default: {
+    ConfigError: typeof ConfigError;
+    SecretValue: typeof SecretValue;
+    ConfigSnapshot: typeof ConfigSnapshot;
+    ConfigBuilder: typeof ConfigBuilder;
+    createBuilder: typeof createBuilder;
+    buildConfig: typeof buildConfig;
+    buildConfigSync: typeof buildConfigSync;
+    map: typeof map;
+    env: typeof env;
+    dotenvFile: typeof dotenvFile;
+    jsonFile: typeof jsonFile;
+    jsoncFile: typeof jsoncFile;
+    tomlFile: typeof tomlFile;
+    yamlFile: typeof yamlFile;
+    defineProvider: typeof defineProvider;
+    merge: typeof merge;
+    get: typeof get;
+  };
+  export default _default;
 }
 """,
     })
@@ -10995,64 +11041,6 @@ declare module "vael:darwin/keychain" {
   ): boolean;
 
   /**
-   * Asynchronously list generic password metadata in the Keychain.
-   *
-   * @param service Optional service filter.
-   * @param options Optional `accessGroup` filter.
-   * @returns Promise resolving to an array of `KeychainItem` metadata records.
-   * @throws {TypeError} when `service` is provided and not a string, or
-   *   `options` has invalid field types.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
-   *   `"VAEL_DARWIN_INTERACTION_REQUIRED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecrets } from "vael:darwin/keychain";
-   *
-   * if (isAvailable()) {
-   *   console.log(await listSecrets("com.example.app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecrets(
-    service?: string,
-    options?: KeychainOptions,
-  ): Promise<readonly KeychainItem[]>;
-
-  /**
-   * Synchronously list generic password metadata in the Keychain.
-   *
-   * @param service Optional service filter.
-   * @param options Optional `accessGroup` filter.
-   * @returns Frozen array of `KeychainItem` metadata records.
-   * @throws {TypeError} when `service` is provided and not a string, or
-   *   `options` has invalid field types.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_PERMISSION_DENIED"`,
-   *   `"VAEL_DARWIN_INTERACTION_REQUIRED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecretsSync } from "vael:darwin/keychain";
-   *
-   * if (isAvailable()) {
-   *   console.log(listSecretsSync("com.example.app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecretsSync(
-    service?: string,
-    options?: KeychainOptions,
-  ): readonly KeychainItem[];
-
-  /**
    * Asynchronously list distinct account names stored under `service`.
    *
    * @param service Service identifier.
@@ -11612,114 +11600,6 @@ declare module "vael:darwin/launchd" {
   ): void;
 
   /**
-   * Asynchronously enable `label` in `domain` (`launchctl enable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { enable, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   await enable("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function enable(domain: LaunchdDomain, label: string): Promise<void>;
-
-  /**
-   * Synchronously enable `label` in `domain` (`launchctl enable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { enableSync, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   enableSync("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function enableSync(domain: LaunchdDomain, label: string): void;
-
-  /**
-   * Asynchronously disable `label` in `domain` (`launchctl disable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { disable, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   await disable("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function disable(domain: LaunchdDomain, label: string): Promise<void>;
-
-  /**
-   * Synchronously disable `label` in `domain` (`launchctl disable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { disableSync, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   disableSync("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function disableSync(domain: LaunchdDomain, label: string): void;
-
-  /**
    * Render a validated `LaunchdPlistSpec` into XML property list bytes
    * (pure Rust, available on all platforms).
    *
@@ -11784,6 +11664,42 @@ declare module "vael:darwin/launchd" {
    * @since 0.0.0-alpha.8
    */
   export function parseLaunchctlPrint(label: string, text: string): LaunchdStatus;
+
+  /**
+   * Asynchronously start a job by label (`launchctl start <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function start(label: string): Promise<void>;
+
+  /**
+   * Synchronously start a job by label (`launchctl start <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function startSync(label: string): void;
+
+  /**
+   * Asynchronously stop a job by label (`launchctl stop <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function stop(label: string): Promise<void>;
+
+  /**
+   * Synchronously stop a job by label (`launchctl stop <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function stopSync(label: string): void;
 }
 """,
     })
@@ -17624,6 +17540,108 @@ declare module "vael:db" {
   export function openSqlite<DB = DbSchema>(
     database?: string,
   ): Promise<Database<DB>>;
+
+  /**
+   * Alias of `DbError` (same constructor), kept for callers that used the
+   * longer name.
+   */
+  export const DatabaseError: typeof DbError;
+
+  /** Parsed DSN descriptor returned by `parseDsn`. */
+  export interface ParsedDsn {
+    /** Database dialect name (for example `"postgres"`). */
+    readonly dialect: string;
+    /** Original DSN target text. */
+    readonly target: string;
+    /** DSN with any password redacted to `***`. */
+    readonly redacted: string;
+  }
+
+  /**
+   * Parse and validate a database DSN string.
+   *
+   * @throws {DbError} (`"CONFIG"`) on an unsupported or malformed DSN.
+   */
+  export function parseDsn(dsn: string): ParsedDsn;
+
+  /**
+   * Return `dsn` with any embedded password redacted to `***`, safe for
+   * logging and error messages.
+   */
+  export function redactDsn(dsn: string): string;
+
+  /** Validated parts of a `<version>_<name>.sql` migration filename. */
+  export interface MigrationFilenameSpec {
+    /** Positive integer version parsed from the filename prefix. */
+    readonly version: number;
+    /** Migration name suffix (without direction markers). */
+    readonly name: string;
+    /** `"up"` / `"down"` when the filename carries a direction suffix. */
+    readonly direction?: "up" | "down";
+  }
+
+  /**
+   * Parse a migration filename of the form `<version>_<name>.sql`
+   * (optionally `<version>_<name>.up.sql` / `.down.sql`).
+   *
+   * @throws {DbError} (`"INVALID_PARAM"`) on path separators, traversal,
+   *   or a filename that does not match the expected shape.
+   */
+  export function parseMigrationFilename(name: string): MigrationFilenameSpec;
+
+  /**
+   * Alias of `registerDbProvider`: register a custom provider (branded
+   * handle or plain spec) under its `name`.
+   */
+  export function registerProvider<TOptions = Record<string, unknown>>(
+    provider: DbProvider<TOptions> | DbProviderSpec<TOptions>,
+    opts?: { readonly replace?: boolean },
+  ): DbProvider<TOptions>;
+
+  /** Alias of `unregisterDbProvider`: remove a registered provider by name. */
+  export function unregisterProvider(name: string): boolean;
+
+  /** Alias of `listDbProviders`: registered provider names in order. */
+  export function listProviders(): readonly string[];
+
+  /**
+   * Look up a registered custom provider by name.
+   *
+   * @returns The branded provider, or `null` when no provider is
+   *   registered under `name`.
+   */
+  export function getProvider(name: string): DbProvider | null;
+
+  /** Alias of `getProvider`. */
+  export function getDbProvider(name: string): DbProvider | null;
+
+  const _default: {
+    DbError: typeof DbError;
+    DatabaseError: typeof DatabaseError;
+    open: typeof open;
+    openSqlite: typeof openSqlite;
+    sql: typeof sql;
+    table: typeof table;
+    col: typeof col;
+    func: typeof func;
+    select: typeof select;
+    insertInto: typeof insertInto;
+    update: typeof update;
+    deleteFrom: typeof deleteFrom;
+    defineDbProvider: typeof defineDbProvider;
+    registerDbProvider: typeof registerDbProvider;
+    unregisterDbProvider: typeof unregisterDbProvider;
+    listDbProviders: typeof listDbProviders;
+    registerProvider: typeof registerProvider;
+    unregisterProvider: typeof unregisterProvider;
+    listProviders: typeof listProviders;
+    getProvider: typeof getProvider;
+    getDbProvider: typeof getDbProvider;
+    parseDsn: typeof parseDsn;
+    redactDsn: typeof redactDsn;
+    parseMigrationFilename: typeof parseMigrationFilename;
+  };
+  export default _default;
 }
 """,
     })
@@ -18240,24 +18258,31 @@ declare module "vael:db/migrate" {
   ): Promise<MigrationApplyResult>;
 
   /**
-   * Verify local migration files and optionally verify consistency with a target database ledger.
+   * Verify local migration files and optionally verify consistency with a
+   * target database ledger.
    *
+   * The canonical argument order matches `status`/`plan`/`up`/`down`:
+   * `(target, migrations, opts)`. The legacy reversed order
+   * `(migrations, target, opts)` is also accepted and detected from the
+   * argument shapes (array migrations, DSN string target, or a
+   * handle/config target).
+   *
+   * @param target Open `Database` handle, `DbConfig` object, or DSN string.
    * @param migrations Directory path or pre-loaded `LoadedMigration[]`.
-   * @param target Optional `Database` handle, `DbConfig` object, or DSN string.
    * @param opts Optional ledger, schema, module, and binding configuration.
    * @returns Verification summary; throws `DbError` on drift, dirty state, or invalid files.
-   * @throws {DbError} (`"CLOSED"`, `"CONFIG"`, `"DRIVER_UNAVAILABLE"`, `"INVALID_PARAM"`, `"MIGRATION_INVALID"`, `"MIGRATION_DRIFT"`, `"MIGRATION_DIRTY"`, `"IO"`, `"DATABASE"`) when validation, checksums, or ledger verification fails.
-   * @example
-   * ```ts
-   * import { openSqlite } from "vael:db";
-   * import { verify } from "vael:db/migrate";
+   */
+  export function verify(
+    target: MigrationTarget,
+    migrations: string | readonly LoadedMigration[],
+    opts?: MigrateOptions,
+  ): Promise<MigrationVerifyResult>;
+
+  /**
+   * Legacy reversed-order overload of `verify`, accepted for backwards
+   * compatibility: `(migrations, target, opts)`.
    *
-   * const offline = await verify("./migrations");
-   * await using db = await openSqlite("./app.db");
-   * const live = await verify("./migrations", db);
-   * console.log(offline.localCount, live.pendingCount);
-   * ```
-   * @since 0.0.0-alpha.2
+   * @deprecated Prefer `verify(target, migrations, opts)`.
    */
   export function verify(
     migrations: string | readonly LoadedMigration[],
@@ -18306,6 +18331,40 @@ declare module "vael:db/migrate" {
    * @since 0.0.0-alpha.2
    */
   export function flatten(target: MigrationTarget, manifest: FlattenOptions): Promise<void>;
+
+  /**
+   * Stateful migration runner bound to one target and migration set;
+   * each method delegates to the corresponding module-level function
+   * with the constructor arguments.
+   */
+  export class Migrator {
+    constructor(target: MigrationTarget, migrations: string | readonly LoadedMigration[], opts?: MigrateOptions);
+    readonly target: MigrationTarget;
+    readonly migrations: string | readonly LoadedMigration[];
+    readonly opts?: MigrateOptions;
+    status(opts?: MigrateOptions): Promise<MigrationStatus>;
+    plan(opts?: MigratePlanOptions): Promise<MigrationPlan>;
+    up(opts?: MigrateUpOptions): Promise<MigrationApplyResult>;
+    down(opts?: MigrateDownOptions): Promise<MigrationApplyResult>;
+    verify(opts?: MigrateOptions): Promise<MigrationVerifyResult>;
+    reconcile(opts?: ReconcileOptions): Promise<void>;
+    flatten(manifest?: FlattenOptions): Promise<void>;
+  }
+
+  const _default: {
+    DbError: typeof DbError;
+    loadMigrations: typeof loadMigrations;
+    status: typeof status;
+    plan: typeof plan;
+    up: typeof up;
+    down: typeof down;
+    verify: typeof verify;
+    reconcile: typeof reconcile;
+    flatten: typeof flatten;
+    Migrator: typeof Migrator;
+    parseMigrationFilename: (name: string) => { version: number; name: string; direction?: "up" | "down" };
+  };
+  export default _default;
 }
 """,
     })
@@ -31197,50 +31256,6 @@ declare module "vael:freebsd/jails" {
   export function isAvailable(): boolean;
 
   /**
-   * Return `true` when the caller is running inside a FreeBSD jail
-   * (`sysctlbyname("security.jail.jailed") !== 0`).
-   *
-   * @returns `true` if jailed, `false` on the FreeBSD host.
-   * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` (non-FreeBSD) or
-   *   `"VAEL_FREEBSD_SYSTEM"` (`sysctlbyname` failure).
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, isJailed } from "vael:freebsd/jails";
-   *
-   * if (isAvailable()) {
-   *   console.log("Inside jail:", isJailed());
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function isJailed(): boolean;
-
-  /**
-   * Return the current FreeBSD jail ID (`0` on host, `> 0` inside a jail) via
-   * `sysctlbyname("security.jail.jid")`.
-   *
-   * @returns Numeric jail ID.
-   * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` (non-FreeBSD) or
-   *   `"VAEL_FREEBSD_SYSTEM"` (`sysctlbyname` failure).
-   *
-   * @example
-   * ```ts
-   * import { currentJid, isAvailable } from "vael:freebsd/jails";
-   *
-   * if (isAvailable()) {
-   *   console.log("JID:", currentJid());
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function currentJid(): number;
-
-  /**
    * Asynchronously enumerate active jails via `jls --libxo=json -v`.
    *
    * @returns Promise resolving to an array of `JailInfo` records.
@@ -31362,6 +31377,34 @@ declare module "vael:freebsd/jails" {
    * @since 0.0.0-alpha.8
    */
   export function parseJlsJson(text: string): readonly JailInfo[];
+
+  /** Result of running a command inside a jail via `jexec`. */
+  export interface JailExecResult {
+    /** Process exit code. */
+    readonly code: number;
+    /** Captured standard output. */
+    readonly stdout: string;
+    /** Captured standard error. */
+    readonly stderr: string;
+  }
+
+  /**
+   * Asynchronously run a command inside a jail (`jexec <jid> <command>`).
+   *
+   * @param jidOrName Jail ID (number) or jail name.
+   * @param command Command to run: a single executable string, or an
+   *   argv array whose first element is the executable.
+   */
+  export function exec(jidOrName: number | string, command: string | readonly string[]): Promise<JailExecResult>;
+
+  /**
+   * Synchronously run a command inside a jail (`jexec <jid> <command>`).
+   *
+   * @param jidOrName Jail ID (number) or jail name.
+   * @param command Command to run: a single executable string, or an
+   *   argv array whose first element is the executable.
+   */
+  export function execSync(jidOrName: number | string, command: string | readonly string[]): JailExecResult;
 }
 """,
     })
@@ -32043,102 +32086,6 @@ declare module "vael:freebsd/rc" {
    * @since 0.0.0-alpha.8
    */
   export function rcvarSync(service: string): readonly RcVarEntry[];
-
-  /**
-   * Asynchronously read an `rc.conf` variable via `sysrc -n <key>`.
-   *
-   * @param key Validated `[A-Za-z0-9_]+` variable name.
-   * @returns Promise resolving to the configured value, or `null` if unset.
-   * @throws {TypeError} when `key` is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_LIMIT_EXCEEDED"`,
-   *   `"VAEL_FREEBSD_COMMAND_FAILED"`, `"VAEL_FREEBSD_TIMEOUT"`, or
-   *   `"VAEL_FREEBSD_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { getSysrc, isAvailable } from "vael:freebsd/rc";
-   *
-   * if (isAvailable()) {
-   *   console.log(await getSysrc("sshd_enable"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function getSysrc(key: string): Promise<string | null>;
-
-  /**
-   * Synchronously read an `rc.conf` variable via `sysrc -n <key>`.
-   *
-   * @param key Validated `[A-Za-z0-9_]+` variable name.
-   * @returns Configured value, or `null` if unset.
-   * @throws {TypeError} when `key` is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_LIMIT_EXCEEDED"`,
-   *   `"VAEL_FREEBSD_COMMAND_FAILED"`, `"VAEL_FREEBSD_TIMEOUT"`, or
-   *   `"VAEL_FREEBSD_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { getSysrcSync, isAvailable } from "vael:freebsd/rc";
-   *
-   * if (isAvailable()) {
-   *   console.log(getSysrcSync("sshd_enable"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function getSysrcSync(key: string): string | null;
-
-  /**
-   * Asynchronously set an `rc.conf` variable via `sysrc <key>=<value>`.
-   *
-   * @param key Validated `[A-Za-z0-9_]+` variable name.
-   * @param value Variable value without control characters.
-   * @throws {TypeError} when `key` or `value` is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_PERMISSION_DENIED"`,
-   *   `"VAEL_FREEBSD_LIMIT_EXCEEDED"`, `"VAEL_FREEBSD_COMMAND_FAILED"`,
-   *   `"VAEL_FREEBSD_TIMEOUT"`, or `"VAEL_FREEBSD_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, setSysrc } from "vael:freebsd/rc";
-   *
-   * if (isAvailable()) {
-   *   await setSysrc("sshd_enable", "YES");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function setSysrc(key: string, value: string): Promise<void>;
-
-  /**
-   * Synchronously set an `rc.conf` variable via `sysrc <key>=<value>`.
-   *
-   * @param key Validated `[A-Za-z0-9_]+` variable name.
-   * @param value Variable value without control characters.
-   * @throws {TypeError} when `key` or `value` is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_FREEBSD_INVALID_INPUT"`, `"VAEL_FREEBSD_PERMISSION_DENIED"`,
-   *   `"VAEL_FREEBSD_LIMIT_EXCEEDED"`, `"VAEL_FREEBSD_COMMAND_FAILED"`,
-   *   `"VAEL_FREEBSD_TIMEOUT"`, or `"VAEL_FREEBSD_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, setSysrcSync } from "vael:freebsd/rc";
-   *
-   * if (isAvailable()) {
-   *   setSysrcSync("sshd_enable", "YES");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function setSysrcSync(key: string, value: string): void;
 
   /**
    * Pure parser for `service -l` output.
@@ -36835,6 +36782,24 @@ declare module "vael:html" {
    * @since 0.0.0-alpha.8
    */
   export function parseFragment(html: string, options?: ParseOptions): HtmlDocument;
+
+  /** Escape text for safe interpolation into HTML markup. */
+  export function escapeHtml(text: string): string;
+
+  /** Decode HTML entities produced by `escapeHtml` and common named entities. */
+  export function unescapeHtml(text: string): string;
+
+  /**
+   * Return the text content of every element matching `selector`, in
+   * document order.
+   */
+  export function selectText(html: string, selector: string): string[];
+
+  /**
+   * Return the `attr` attribute value of every element matching
+   * `selector`, in document order (`null` where the attribute is absent).
+   */
+  export function selectAttr(html: string, selector: string, attr: string): Array<string | null>;
 }
 """,
     })
@@ -36868,169 +36833,25 @@ declare module "vael:html" {
  */
 declare module "vael:http" {
   /**
-   * Read-only URL query or `application/x-www-form-urlencoded` parameter bag.
-   *
-   * @since 0.0.0-alpha.0
+   * URL query parameter bag, constructible from a query string, an
+   * entry sequence, or a plain record. Also the type of
+   * `HttpRequest.query`.
    */
-  export interface QueryParams {
-    /** Number of parameter entries. @since 0.0.0-alpha.0 */
-    readonly size: number;
-
-    /**
-     * Return the first value associated with `name`, or `null` if absent.
-     *
-     * @param name Parameter name.
-     * @returns First parameter value, or `null`.
-     * @example
-     * ```ts
-     * import { createRouter, text } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/search", (req) => text(req.query.get("q") ?? ""));
-     * const res = await router.fetch("/search?q=vael");
-     * console.log(res.text()); // "vael"
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+  export class QueryParams {
+    constructor(init?: string | ReadonlyArray<readonly [string, string]> | Record<string, string>);
+    /** Return the first value associated with `name`, or `null` if absent. */
     get(name: string): string | null;
-
-    /**
-     * Return all values associated with `name` in insertion order.
-     *
-     * @param name Parameter name.
-     * @returns Array of matching parameter values.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/items", (req) => json(req.query.getAll("tag")));
-     * const res = await router.fetch("/items?tag=a&tag=b");
-     * console.log(res.json()); // ["a", "b"]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+    /** Return all values associated with `name` in insertion order. */
     getAll(name: string): string[];
-
-    /**
-     * Return `true` if `name` is present at least once.
-     *
-     * @param name Parameter name.
-     * @returns `true` if `name` exists.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/items", (req) => json({ debug: req.query.has("debug") }));
-     * const res = await router.fetch("/items?debug=1");
-     * console.log(res.json()); // { debug: true }
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+    /** Return `true` if `name` is present at least once. */
     has(name: string): boolean;
-
-    /**
-     * Iterate parameter names in insertion order.
-     *
-     * @returns Iterator over parameter names.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json([...req.query.keys()]));
-     * const res = await router.fetch("/echo?a=1&b=2");
-     * console.log(res.json()); // ["a", "b"]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    keys(): IterableIterator<string>;
-
-    /**
-     * Iterate parameter values in insertion order.
-     *
-     * @returns Iterator over parameter values.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json([...req.query.values()]));
-     * const res = await router.fetch("/echo?a=1&b=2");
-     * console.log(res.json()); // ["1", "2"]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    values(): IterableIterator<string>;
-
-    /**
-     * Iterate `[name, value]` pairs in insertion order.
-     *
-     * @returns Iterator over `[name, value]` entries.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json([...req.query.entries()]));
-     * const res = await router.fetch("/echo?a=1");
-     * console.log(res.json()); // [["a", "1"]]
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    entries(): IterableIterator<[string, string]>;
-
-    /**
-     * Default iterator yielding `[name, value]` pairs in insertion order.
-     *
-     * @returns Iterator over `[name, value]` entries.
-     * @example
-     * ```ts
-     * import { createRouter, json } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/echo", (req) => json(Object.fromEntries(req.query)));
-     * const res = await router.fetch("/echo?a=1&b=2");
-     * console.log(res.json()); // { a: "1", b: "2" }
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    [Symbol.iterator](): IterableIterator<[string, string]>;
-
-    /**
-     * Invoke `callback` once for each `[name, value]` entry in insertion order.
-     *
-     * @param callback Callback receiving `(value, key, parent)`.
-     * @example
-     * ```ts
-     * import { createRouter, text } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/log", (req) => {
-     *   req.query.forEach((value, key) => console.log(key, value));
-     *   return text("ok");
-     * });
-     * ```
-     * @since 0.0.0-alpha.0
-     */
-    forEach(callback: (value: string, key: string, parent: QueryParams) => void): void;
-
-    /**
-     * Serialize all parameters as a URL-encoded query string.
-     *
-     * @returns URL-encoded query string without a leading `"?"`.
-     * @example
-     * ```ts
-     * import { createRouter, text } from "vael:http";
-     *
-     * const router = createRouter();
-     * router.get("/qs", (req) => text(req.query.toString()));
-     * const res = await router.fetch("/qs?a=1&b=hello+world");
-     * console.log(res.text());
-     * ```
-     * @since 0.0.0-alpha.0
-     */
+    /** Parameter names in insertion order. */
+    keys(): string[];
+    /** Parameter values in insertion order. */
+    values(): string[];
+    /** `[name, value]` pairs in insertion order. */
+    entries(): Array<[string, string]>;
+    /** Serialize all parameters as a URL-encoded query string. */
     toString(): string;
   }
 
@@ -38519,6 +38340,43 @@ declare module "vael:http" {
   export const Headers: typeof globalThis.Headers;
   export const Request: typeof globalThis.Request;
   export const Response: typeof globalThis.Response;
+
+  const _default: {
+    fetch: typeof fetch;
+    Headers: typeof Headers;
+    Request: typeof Request;
+    Response: typeof Response;
+    serve: typeof serve;
+    text: typeof text;
+    json: typeof json;
+    html: typeof html;
+    response: typeof response;
+    redirect: typeof redirect;
+    noContent: typeof noContent;
+    setCookie: typeof setCookie;
+    formatSetCookie: typeof formatSetCookie;
+    parseCookies: typeof parseCookies;
+    HttpError: typeof HttpError;
+    HttpRequest: typeof HttpRequest;
+    HttpResponse: typeof HttpResponse;
+    ServeMux: typeof ServeMux;
+    QueryParams: typeof QueryParams;
+    createRouter: typeof createRouter;
+    compose: typeof compose;
+    recover: typeof recover;
+    requestId: typeof requestId;
+    logger: typeof logger;
+    securityHeaders: typeof securityHeaders;
+    cors: typeof cors;
+    httpError: typeof httpError;
+    badRequest: typeof badRequest;
+    unauthorized: typeof unauthorized;
+    forbidden: typeof forbidden;
+    notFound: typeof notFound;
+    conflict: typeof conflict;
+    methodNotAllowed: typeof methodNotAllowed;
+  };
+  export default _default;
 }
 """,
     })
@@ -40272,90 +40130,27 @@ declare module "vael:keepass" {
    */
   export function openFileSync(path: string, credentials: KeePassCredentials, options?: OpenOptions): Database;
 
-  /**
-   * Parses an `otpauth://` URI. The result has no secret.
-   *
-   * @example
-   * ```ts
-   * import { parseOtpUri } from "vael:keepass";
-   * const config = parseOtpUri("otpauth://totp/Example:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
-   * void config;
-   * ```
-   * @throws {TypeError} when `uri` is not a string.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for an invalid URI. The
-   * URI is not echoed.
-   * @since 0.0.0-alpha.10
-   */
-  export function parseOtpUri(uri: string): OtpConfig;
 
   /**
-   * Generates a TOTP code. `timestamp` is Unix seconds, not milliseconds.
+   * Seal a set of entries into an opaque envelope string under
+   * `password`, for later recovery with the legacy envelope form of
+   * `open(password, envelope)`.
    *
-   * @example
-   * ```ts
-   * import { totp } from "vael:keepass";
-   * const code = totp({ secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }, 59);
-   * void code;
-   * ```
-   * @throws {TypeError} for an unknown option.
-   * @throws {KeePassError} with `VAEL_KEEPASS_INVALID` for a zero period or a
-   * Steam encoder whose digit count is not five, and `VAEL_KEEPASS_MALFORMED`
-   * for a bad secret.
-   * @since 0.0.0-alpha.10
+   * @returns The sealed envelope text (never contains plaintext entries).
    */
-  export function totp(params: TotpParams, timestamp?: number): string;
+  export function seal(password: string, entries: readonly EntryInput[] | string): string;
 
-  /**
-   * Generates an HOTP code without incrementing the counter.
-   *
-   * @example
-   * ```ts
-   * import { hotp } from "vael:keepass";
-   * const code = hotp({ secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", counter: 0 });
-   * void code;
-   * ```
-   * @throws {TypeError} for a missing counter or an unknown option.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret.
-   * @since 0.0.0-alpha.10
-   */
-  export function hotp(params: HotpParams): string;
-
-  /**
-   * Verifies a TOTP code. `timestamp` is Unix seconds. The fourth argument is the
-   * number of past/future steps to accept, defaults to 1, and is at most 5.
-   *
-   * @example
-   * ```ts
-   * import { verifyTotp } from "vael:keepass";
-   * const params = { secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" };
-   * const ok = verifyTotp("287082", params, 59, 1);
-   * void ok;
-   * ```
-   * @throws {TypeError} when the step count is above 5 or an option is unknown.
-   * @throws {KeePassError} with `VAEL_KEEPASS_INVALID` for a zero period, a
-   * Steam encoder whose digit count is not five, or a decoded secret under 16
-   * bytes (128 bits), and `VAEL_KEEPASS_MALFORMED` for a bad secret.
-   * @since 0.0.0-alpha.10
-   */
-  export function verifyTotp(code: string, params: TotpParams, timestamp?: number, window?: number): boolean;
-
-  /**
-   * Verifies an HOTP code within a forward lookahead. `lookahead` defaults to
-   * 0 and is at most 10.
-   *
-   * @example
-   * ```ts
-   * import { hotp, verifyHotp } from "vael:keepass";
-   * const params = { secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", counter: 0 };
-   * const ok = verifyHotp(hotp(params), params, 0);
-   * void ok;
-   * ```
-   * @throws {TypeError} when `lookahead` is above 10 or an option is invalid.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret, or
-   * `VAEL_KEEPASS_INVALID` when the decoded secret is under 16 bytes (128 bits).
-   * @since 0.0.0-alpha.10
-   */
-  export function verifyHotp(code: string, params: HotpParams, lookahead?: number): boolean;
+  const _default: {
+    Database: typeof Database;
+    KeePassError: typeof KeePassError;
+    create: typeof create;
+    open: typeof open;
+    openSync: typeof openSync;
+    openFile: typeof openFile;
+    openFileSync: typeof openFileSync;
+    seal: typeof seal;
+  };
+  export default _default;
 }
 """,
     })
@@ -41284,56 +41079,6 @@ declare module "vael:linux/libsecret" {
   export function removeSecretSync(service: string, account: string, options?: LibsecretLookupOptions): boolean;
 
   /**
-   * Asynchronously list stored generic secret metadata, optionally filtered by
-   * `service`.
-   *
-   * @param service Optional service filter.
-   * @returns Promise resolving to an array of `LibsecretEntry` records.
-   * @throws {TypeError} when `service` is provided and is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecrets } from "vael:linux/libsecret";
-   *
-   * if (isAvailable()) {
-   *   console.log(await listSecrets("my-app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecrets(service?: string, options?: LibsecretLookupOptions): Promise<readonly LibsecretEntry[]>;
-
-  /**
-   * Synchronously list stored generic secret metadata, optionally filtered by
-   * `service`.
-   *
-   * @param service Optional service filter.
-   * @returns Frozen array of `LibsecretEntry` records.
-   * @throws {TypeError} when `service` is provided and is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecretsSync } from "vael:linux/libsecret";
-   *
-   * if (isAvailable()) {
-   *   console.log(listSecretsSync("my-app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecretsSync(service?: string, options?: LibsecretLookupOptions): readonly LibsecretEntry[];
-
-  /**
    * Asynchronously list distinct account names stored under `service`.
    *
    * @param service Service identifier.
@@ -41633,6 +41378,12 @@ declare module "vael:linux/mounts" {
    * @since 0.0.0-alpha.8
    */
   export function parseMountinfo(text: string): readonly MountInfo[];
+
+  /**
+   * Parse `/proc/mounts`-format text (six-field lines) into mount
+   * records. Pure and synchronous; invalid or comment lines are skipped.
+   */
+  export function parseMounts(text: string): readonly MountInfo[];
 }
 """,
     })
@@ -42202,60 +41953,6 @@ declare module "vael:linux/systemd" {
   export function listSync(scope: SystemdScope, options?: SystemctlOptions): readonly SystemdUnitSummary[];
 
   /**
-   * Asynchronously query detailed unit properties (`systemctl show`).
-   *
-   * @param scope `"system"` or `"user"`.
-   * @param unit Validated systemd unit name.
-   * @returns Promise resolving to a `SystemdUnitStatus` descriptor.
-   * @throws {TypeError} when `scope` is not `"system"` or `"user"`, or `unit`
-   *   is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_NOT_FOUND"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`,
-   *   `"VAEL_LINUX_COMMAND_FAILED"`, `"VAEL_LINUX_TIMEOUT"`, or
-   *   `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, unitStatus } from "vael:linux/systemd";
-   *
-   * if (isAvailable()) {
-   *   console.log(await unitStatus("system", "systemd-journald.service"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function unitStatus(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<SystemdUnitStatus>;
-
-  /**
-   * Synchronously query detailed unit properties (`systemctl show`).
-   *
-   * @param scope `"system"` or `"user"`.
-   * @param unit Validated systemd unit name.
-   * @returns `SystemdUnitStatus` descriptor.
-   * @throws {TypeError} when `scope` is not `"system"` or `"user"`, or `unit`
-   *   is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_NOT_FOUND"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`,
-   *   `"VAEL_LINUX_COMMAND_FAILED"`, `"VAEL_LINUX_TIMEOUT"`, or
-   *   `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, unitStatusSync } from "vael:linux/systemd";
-   *
-   * if (isAvailable()) {
-   *   console.log(unitStatusSync("system", "systemd-journald.service").activeState);
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function unitStatusSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): SystemdUnitStatus;
-
-  /**
    * Asynchronously check whether `unit` is active (`systemctl is-active`).
    *
    * @param scope `"system"` or `"user"`.
@@ -42760,6 +42457,24 @@ declare module "vael:linux/systemd" {
    * @since 0.0.0-alpha.8
    */
   export function parseSystemctlList(text: string): readonly SystemdUnitSummary[];
+
+  /**
+   * Asynchronously query detailed properties of a unit
+   * (`systemctl show <unit>`).
+   *
+   * @param unit Validated systemd unit name.
+   * @param scope `"system"` (default) or `"user"`.
+   */
+  export function status(unit: string, scope?: SystemdScope): Promise<SystemdUnitStatus>;
+
+  /**
+   * Synchronously query detailed properties of a unit
+   * (`systemctl show <unit>`).
+   *
+   * @param unit Validated systemd unit name.
+   * @param scope `"system"` (default) or `"user"`.
+   */
+  export function statusSync(unit: string, scope?: SystemdScope): SystemdUnitStatus;
 }
 """,
     })
@@ -47449,6 +47164,26 @@ declare module "vael:os/env" {
    * @since 0.0.0-alpha.18
    */
   export function toRedactedObject(): Record<string, string>;
+
+  /**
+   * Alias of `remove`. Declared as a re-export because `delete` is a
+   * reserved word and cannot name a function declaration.
+   */
+  export { remove as delete };
+
+  /**
+   * Render the shell commands that transform environment `before` into
+   * `after` for `shellName` (default `"bash"`).
+   *
+   * Values of secret-marked keys (see `isSecret`) and `SecretValue`
+   * entries are redacted to `"********"` in the rendered output; the
+   * plaintext values never appear in the result.
+   */
+  export function diff(
+    before: Record<string, string | undefined>,
+    after: Record<string, string | undefined>,
+    shellName?: Shell,
+  ): string;
 }
 """,
     })
@@ -56054,17 +55789,6 @@ declare module "vael:results" {
  * @since 0.0.0-alpha.19
  */
 declare module "vael:s3" {
-  /** Default multipart upload threshold in bytes (8 MiB). */
-  export const DEFAULT_MULTIPART_THRESHOLD_BYTES: 8388608;
-  /** Default multipart part size in bytes (8 MiB). */
-  export const DEFAULT_PART_SIZE_BYTES: 8388608;
-  /** Maximum number of parts in one multipart upload. */
-  export const MAX_PART_COUNT: 10000;
-  /** Default buffered-read limit in bytes (64 MiB). */
-  export const DEFAULT_MAX_READ_BYTES: 67108864;
-  /** Default `max-keys` for a single list page. */
-  export const DEFAULT_MAX_KEYS: 1000;
-
   /**
    * Stable machine-readable `VAEL_S3_*` error codes exposed on `S3Error.code`.
    *
@@ -56407,7 +56131,7 @@ declare module "vael:s3" {
    * Streaming multipart writer with bounded buffering. Obtained from
    * `S3File.writer()` / `S3Client.writer(key)`.
    */
-  export class S3MultipartWriter {
+  class S3MultipartWriter {
     readonly key: string;
     readonly bucket: string;
     readonly bytesWritten: number;
@@ -56450,7 +56174,7 @@ declare module "vael:s3" {
   }
 
   /** A branded, immutable view of one object (optionally a byte range). */
-  export class S3File {
+  class S3File {
     readonly key: string;
     readonly bucket: string;
     readonly range?: { readonly start: number; readonly end?: number };
@@ -56867,6 +56591,37 @@ declare module "vael:s3" {
      */
     [Symbol.dispose](): void;
   }
+
+  /**
+   * Parsed `ListBucketResult` document returned by `parseListXml`.
+   * The class-shaped results of `S3Client.file()` / `writer()` are
+   * typed by the (non-exported) `S3File` / `S3MultipartWriter`
+   * declarations above; those classes are not importable values.
+   */
+  export interface ParsedListXml {
+    readonly name?: string;
+    readonly prefix?: string;
+    readonly isTruncated?: boolean;
+    readonly contents: readonly Record<string, unknown>[];
+  }
+
+  /**
+   * Legacy host-op helper (deprecated): build a SigV4 presigned URL
+   * from a spec object (or its JSON text).
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; prefer
+   *   `S3Client.presign` where available.
+   */
+  export function presignUrl(spec: string | Record<string, unknown>): string;
+
+  /**
+   * Legacy host-op helper (deprecated): parse a `ListBucketResult`
+   * XML document into a plain object.
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; prefer
+   *   `S3Client.list` where available.
+   */
+  export function parseListXml(xml: string): ParsedListXml;
 }
 """,
     })
@@ -58090,16 +57845,31 @@ declare module "vael:secrets" {
         rel_path: "vael/sqlite.d.ts",
         content: """
 declare module "vael:sqlite" {
+  /** Scalar value bound to a `?` / `$$N` / `:name` sqlite placeholder. */
+  export type SqliteBindingValue = string | number | boolean | null | Uint8Array;
+
+  /**
+   * Arguments accepted by `exec`/`query`/`PreparedStatement` methods:
+   * positional values for `?`/`$$N` placeholders, one array of positional
+   * values, or one record of named values for `:name`/`@name`/`$$name`
+   * placeholders. Strings are quoted safely (single quotes doubled, NUL
+   * rejected); `Uint8Array` binds as a blob.
+   */
+  export type SqliteParams =
+    | SqliteBindingValue
+    | Record<string, SqliteBindingValue>
+    | readonly SqliteBindingValue[];
+
   export interface PreparedStatement {
-    all(): Record<string, unknown>[];
-    get(): Record<string, unknown> | undefined;
-    run(): { changes: number };
+    all(...params: SqliteParams[]): Record<string, unknown>[];
+    get(...params: SqliteParams[]): Record<string, unknown> | undefined;
+    run(...params: SqliteParams[]): { changes: number };
   }
   export class Database {
     constructor(path?: string);
     readonly path: string;
-    exec(sql: string): number;
-    query(sql: string): Record<string, unknown>[];
+    exec(sql: string, ...params: SqliteParams[]): number;
+    query(sql: string, ...params: SqliteParams[]): Record<string, unknown>[];
     prepare(sql: string): PreparedStatement;
     close(): void;
   }
@@ -60692,6 +60462,28 @@ declare module "vael:test" {
    * @since 0.0.0-alpha.0
    */
   export default test;
+
+  /**
+   * Group tests under a named suite; `beforeEach`/`afterEach` hooks
+   * registered inside `fn` apply to tests in the suite.
+   */
+  export function describe(name: string, fn: () => void): void;
+
+  /** Register a hook run before each test in the current suite. */
+  export function beforeEach(fn: TestCallback): void;
+
+  /** Register a hook run after each test in the current suite. */
+  export function afterEach(fn: TestCallback): void;
+
+  /** Alias of `test` that records suite prefixes and applies suite hooks. */
+  export function it(name: string, fn?: TestCallback, options?: TestOptions): void;
+
+  /**
+   * Run all registered tests now and resolve with aggregate counts
+   * (`failed` aggregates failures, pending, unhandled, and unsettled).
+   * Never throws for individual test failures.
+   */
+  export function runTests(): Promise<{ passed: number; failed: number; skipped: number; total: number }>;
 }
 """,
     })
@@ -61830,6 +61622,19 @@ declare module "vael:unix/rlimit" {
     soft: number | null,
     hard: number | null,
   ): void;
+
+  /** Resource identifiers accepted by `get`/`set`, in canonical order. */
+  export function listResources(): string[];
+
+  /** Synchronous alias of `get`. */
+  export function getSync(resource: RLimitResource): RLimit;
+
+  /** Synchronous alias of `set`. */
+  export function setSync(
+    resource: RLimitResource,
+    soft: number | null,
+    hard: number | null,
+  ): void;
 }
 """,
     })
@@ -62693,6 +62498,12 @@ declare module "vael:vaults" {
  */
 declare module "vael:win32/accounts" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Local Windows user account descriptor.
    *
    * @since 0.0.0-alpha.8
@@ -63491,6 +63302,12 @@ declare module "vael:win32/accounts" {
  */
 declare module "vael:win32/cred" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Windows Credential Manager persistence scope (`CRED_PERSIST_*`).
    * Unrecognized OS values surface as `` `unknown(<raw u32>)` `` and
    * round-trip verbatim on save; they are never silently reported
@@ -63948,6 +63765,12 @@ declare module "vael:win32/cred" {
  * @since 0.0.0-alpha.8
  */
 declare module "vael:win32/env" {
+  /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
   /**
    * Persistent Windows Registry environment scope.
    *
@@ -64434,6 +64257,12 @@ declare module "vael:win32/env" {
  */
 declare module "vael:win32/pe" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()` and `canVerifySignature()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Binary `VS_FIXEDFILEINFO` metadata extracted from `RT_VERSION`.
    *
    * @since 0.0.0-alpha.8
@@ -64808,6 +64637,12 @@ declare module "vael:win32/pe" {
  * @since 0.0.0-alpha.8
  */
 declare module "vael:win32/registry" {
+  /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
   /**
    * Predefined Windows Registry root hive names.
    *
@@ -65955,6 +65790,12 @@ declare module "vael:win32/registry" {
  */
 declare module "vael:win32/scheduler" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Discriminated schedule trigger definition for `RegisterTaskOptions`.
    *
    * @since 0.0.0-alpha.8
@@ -66643,6 +66484,12 @@ declare module "vael:win32/scheduler" {
  * @since 0.0.0-alpha.8
  */
 declare module "vael:win32/service" {
+  /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
   /**
    * Normalized Windows service runtime state (`SERVICE_STATUS_CURRENT_STATE`).
    *
@@ -67359,6 +67206,12 @@ declare module "vael:win32/service" {
  * @since 0.0.0-alpha.8
  */
 declare module "vael:win32/shortcut" {
+  /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
   /**
    * Initial show state stored inside a `.lnk` shell shortcut.
    *

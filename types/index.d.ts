@@ -86,6 +86,7 @@
 /// <reference path="./vael/resilience.d.ts" />
 /// <reference path="./vael/results.d.ts" />
 /// <reference path="./vael/s3.d.ts" />
+/// <reference path="./vael/secrets.d.ts" />
 /// <reference path="./vael/slices.d.ts" />
 /// <reference path="./vael/sqlite.d.ts" />
 /// <reference path="./vael/ssh.d.ts" />

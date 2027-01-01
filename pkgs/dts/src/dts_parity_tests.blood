@@ -13,6 +13,101 @@ test "V8 and Lite profiles both declare core vael:* modules without drift" {
     }
 }
 
+/// V89: declared exports for the 17 previously drifted modules match the
+/// runtime surface (phantom declarations removed, missing runtime exports
+/// declared), and `vael:sqlite` statements accept bound parameters.
+test "declared exports match reconciled runtime surface (V89)" {
+    let bundle = render_bundle(.V8)
+    let declared = parse_declared_exports(bundle)
+    // Runtime exports that were missing from the declarations.
+    for spec_name in [
+        "vael:config|get",
+        "vael:config|merge",
+        "vael:db|DatabaseError",
+        "vael:db|getDbProvider",
+        "vael:db|getProvider",
+        "vael:db|listProviders",
+        "vael:db|parseDsn",
+        "vael:db|parseMigrationFilename",
+        "vael:db|redactDsn",
+        "vael:db|registerProvider",
+        "vael:db|unregisterProvider",
+        "vael:db/migrate|Migrator",
+        "vael:freebsd/jails|exec",
+        "vael:freebsd/jails|execSync",
+        "vael:html|escapeHtml",
+        "vael:html|selectAttr",
+        "vael:html|selectText",
+        "vael:html|unescapeHtml",
+        "vael:http|QueryParams",
+        "vael:keepass|seal",
+        "vael:linux/mounts|parseMounts",
+        "vael:linux/systemd|status",
+        "vael:linux/systemd|statusSync",
+        "vael:os/env|diff",
+        "vael:s3|parseListXml",
+        "vael:s3|presignUrl",
+        "vael:test|afterEach",
+        "vael:test|beforeEach",
+        "vael:test|describe",
+        "vael:test|it",
+        "vael:test|runTests",
+        "vael:unix/rlimit|getSync",
+        "vael:unix/rlimit|listResources",
+        "vael:unix/rlimit|setSync",
+        "vael:darwin/launchd|start",
+        "vael:darwin/launchd|stop",
+    ] {
+        let parts = spec_name.split("|")
+        let found = false
+        for m in declared {
+            if m.specifier == parts[0] && m.exports.contains(parts[1]) {
+                found = true
+            }
+        }
+        assert(found)
+    }
+    // Phantom declarations with no runtime export were removed.
+    for spec_name in [
+        "vael:darwin/keychain|listSecrets",
+        "vael:darwin/keychain|listSecretsSync",
+        "vael:darwin/launchd|disable",
+        "vael:darwin/launchd|enable",
+        "vael:freebsd/jails|currentJid",
+        "vael:freebsd/jails|isJailed",
+        "vael:freebsd/rc|getSysrc",
+        "vael:freebsd/rc|setSysrc",
+        "vael:keepass|hotp",
+        "vael:keepass|parseOtpUri",
+        "vael:keepass|totp",
+        "vael:keepass|verifyHotp",
+        "vael:keepass|verifyTotp",
+        "vael:linux/libsecret|listSecrets",
+        "vael:linux/systemd|unitStatus",
+        "vael:s3|DEFAULT_MAX_KEYS",
+        "vael:s3|DEFAULT_PART_SIZE_BYTES",
+        "vael:s3|S3File",
+        "vael:s3|S3MultipartWriter",
+    ] {
+        let parts = spec_name.split("|")
+        let found = false
+        for m in declared {
+            if m.specifier == parts[0] && m.exports.contains(parts[1]) {
+                found = true
+            }
+        }
+        assert(!found)
+    }
+    // `delete` is declared as a re-export alias (reserved word), which the
+    // line-based export parser cannot count as a function declaration.
+    assert(bundle.contains("remove as delete"))
+    // sqlite statements accept bound parameters.
+    assert(bundle.contains("all(...params"))
+    assert(bundle.contains("exec(sql: string, ...params"))
+    // db/migrate verify accepts the canonical (target, migrations) order.
+    assert(bundle.contains("target: MigrationTarget"))
+}
+
 test "write_types_dir writes Lite profile and rejects empty or traversal paths" {
     provide { std.sys.MemFs } {
         write_types_dir(.Lite, "/out/types")?

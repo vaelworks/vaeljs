@@ -29,6 +29,12 @@
  */
 declare module "vael:win32/pe" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()` and `canVerifySignature()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Binary `VS_FIXEDFILEINFO` metadata extracted from `RT_VERSION`.
    *
    * @since 0.0.0-alpha.8

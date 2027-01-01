@@ -1744,88 +1744,25 @@ declare module "vael:keepass" {
    */
   export function openFileSync(path: string, credentials: KeePassCredentials, options?: OpenOptions): Database;
 
-  /**
-   * Parses an `otpauth://` URI. The result has no secret.
-   *
-   * @example
-   * ```ts
-   * import { parseOtpUri } from "vael:keepass";
-   * const config = parseOtpUri("otpauth://totp/Example:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
-   * void config;
-   * ```
-   * @throws {TypeError} when `uri` is not a string.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for an invalid URI. The
-   * URI is not echoed.
-   * @since 0.0.0-alpha.10
-   */
-  export function parseOtpUri(uri: string): OtpConfig;
 
   /**
-   * Generates a TOTP code. `timestamp` is Unix seconds, not milliseconds.
+   * Seal a set of entries into an opaque envelope string under
+   * `password`, for later recovery with the legacy envelope form of
+   * `open(password, envelope)`.
    *
-   * @example
-   * ```ts
-   * import { totp } from "vael:keepass";
-   * const code = totp({ secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" }, 59);
-   * void code;
-   * ```
-   * @throws {TypeError} for an unknown option.
-   * @throws {KeePassError} with `VAEL_KEEPASS_INVALID` for a zero period or a
-   * Steam encoder whose digit count is not five, and `VAEL_KEEPASS_MALFORMED`
-   * for a bad secret.
-   * @since 0.0.0-alpha.10
+   * @returns The sealed envelope text (never contains plaintext entries).
    */
-  export function totp(params: TotpParams, timestamp?: number): string;
+  export function seal(password: string, entries: readonly EntryInput[] | string): string;
 
-  /**
-   * Generates an HOTP code without incrementing the counter.
-   *
-   * @example
-   * ```ts
-   * import { hotp } from "vael:keepass";
-   * const code = hotp({ secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", counter: 0 });
-   * void code;
-   * ```
-   * @throws {TypeError} for a missing counter or an unknown option.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret.
-   * @since 0.0.0-alpha.10
-   */
-  export function hotp(params: HotpParams): string;
-
-  /**
-   * Verifies a TOTP code. `timestamp` is Unix seconds. The fourth argument is the
-   * number of past/future steps to accept, defaults to 1, and is at most 5.
-   *
-   * @example
-   * ```ts
-   * import { verifyTotp } from "vael:keepass";
-   * const params = { secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ" };
-   * const ok = verifyTotp("287082", params, 59, 1);
-   * void ok;
-   * ```
-   * @throws {TypeError} when the step count is above 5 or an option is unknown.
-   * @throws {KeePassError} with `VAEL_KEEPASS_INVALID` for a zero period, a
-   * Steam encoder whose digit count is not five, or a decoded secret under 16
-   * bytes (128 bits), and `VAEL_KEEPASS_MALFORMED` for a bad secret.
-   * @since 0.0.0-alpha.10
-   */
-  export function verifyTotp(code: string, params: TotpParams, timestamp?: number, window?: number): boolean;
-
-  /**
-   * Verifies an HOTP code within a forward lookahead. `lookahead` defaults to
-   * 0 and is at most 10.
-   *
-   * @example
-   * ```ts
-   * import { hotp, verifyHotp } from "vael:keepass";
-   * const params = { secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ", counter: 0 };
-   * const ok = verifyHotp(hotp(params), params, 0);
-   * void ok;
-   * ```
-   * @throws {TypeError} when `lookahead` is above 10 or an option is invalid.
-   * @throws {KeePassError} with `VAEL_KEEPASS_MALFORMED` for a bad secret, or
-   * `VAEL_KEEPASS_INVALID` when the decoded secret is under 16 bytes (128 bits).
-   * @since 0.0.0-alpha.10
-   */
-  export function verifyHotp(code: string, params: HotpParams, lookahead?: number): boolean;
+  const _default: {
+    Database: typeof Database;
+    KeePassError: typeof KeePassError;
+    create: typeof create;
+    open: typeof open;
+    openSync: typeof openSync;
+    openFile: typeof openFile;
+    openFileSync: typeof openFileSync;
+    seal: typeof seal;
+  };
+  export default _default;
 }

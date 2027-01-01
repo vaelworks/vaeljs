@@ -92,6 +92,8 @@ export function v7() {
 pub const MOD_DOTENV_JS: str = """
 import * as _env from "vael:os/env";
 
+const _DOTENV_CMD_ALLOWLIST = Symbol("vael.dotenv.commandAllowlist");
+
 function _dotenvError(code, message) {
   const err = new Error(message);
   err.code = code;
@@ -982,20 +984,120 @@ export function stringify(input) {
   return lines.join("\\n");
 }
 
-function _expandVarValue(varName, current, lookup, store, depth, stack) {
+function _dotenvCmdError(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+
+function _findDotenvCmdEnd(raw, start) {
+  let depth = 1;
+  let inSingle = false;
+  let inDouble = false;
+  for (let i = start; i < raw.length; i += 1) {
+    const ch = raw.charAt(i);
+    if (inSingle) { if (ch === "'") inSingle = false; continue; }
+    if (inDouble) {
+      if (ch === "\\\\") { i += 1; continue; }
+      if (ch === '"') inDouble = false;
+      continue;
+    }
+    if (ch === "'") { inSingle = true; continue; }
+    if (ch === '"') { inDouble = true; continue; }
+    if (ch === "(") depth += 1;
+    else if (ch === ")") { depth -= 1; if (depth === 0) return i; }
+  }
+  return -1;
+}
+
+function _parseDotenvCommandWords(cmd) {
+  const words = [];
+  let cur = null;
+  let i = 0;
+  const n = cmd.length;
+  while (i < n) {
+    const ch = cmd.charAt(i);
+    if (ch === " " || ch === "\t") {
+      if (cur !== null) { words.push(cur); cur = null; }
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      if (cur === null) cur = "";
+      i += 1;
+      let closed = false;
+      while (i < n) {
+        const c = cmd.charAt(i);
+        if (c === quote) { closed = true; i += 1; break; }
+        if (quote === '"' && c === "\\\\" && i + 1 < n) { cur += cmd.charAt(i + 1); i += 2; continue; }
+        cur += c;
+        i += 1;
+      }
+      if (!closed) throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+      continue;
+    }
+    if (ch === "\\\\") {
+      if (cur === null) cur = "";
+      if (i + 1 < n) { cur += cmd.charAt(i + 1); i += 2; }
+      else { cur += ch; i += 1; }
+      continue;
+    }
+    if (ch === ";" || ch === "&" || ch === "|" || ch === "<" || ch === ">" || ch === String.fromCharCode(10) || ch === String.fromCharCode(13)) {
+      throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+    }
+    if (ch === "$$" && i + 1 < n && cmd.charAt(i + 1) === "(") {
+      throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+    }
+    if (cur === null) cur = "";
+    cur += ch;
+    i += 1;
+  }
+  if (cur !== null) words.push(cur);
+  return words;
+}
+
+function _runDotenvCommand(inner, lookup, store, depth, stack, cfg) {
+  const expanded = _expandValue(inner, lookup, store, depth + 1, stack, null);
+  const words = _parseDotenvCommandWords(expanded);
+  if (words.length === 0) throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+  let ok = false;
+  for (let a = 0; a < cfg.allowed.length; a += 1) {
+    const rule = cfg.allowed[a];
+    if (words.length < rule.length) continue;
+    let match = true;
+    for (let b = 0; b < rule.length; b += 1) {
+      if (words[b] !== rule[b]) { match = false; break; }
+    }
+    if (match) { ok = true; break; }
+  }
+  if (!ok) throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+  const timeoutSec = Math.max(0.001, cfg.timeout / 1000);
+  const wrapped = "timeout " + timeoutSec.toFixed(3) + "s " + expanded;
+  let res;
+  try { res = JSON.parse(globalThis.__vael_op(17, wrapped)); }
+  catch { throw _dotenvCmdError("VAEL_ENV_COMMAND_FAILED", "Command substitution failed."); }
+  if (res.code === 124) throw _dotenvCmdError("VAEL_ENV_COMMAND_TIMEOUT", "Command substitution timed out.");
+  if (res.code !== 0) throw _dotenvCmdError("VAEL_ENV_COMMAND_FAILED", "Command substitution failed with exit code " + res.code + ".");
+  const out = String(res.stdout || "");
+  if (out.length > cfg.maxSize) throw _dotenvCmdError("VAEL_ENV_OUTPUT_TOO_LARGE", "Command substitution output exceeded maxSize.");
+  return out.replace(/(\\r?\\n)+$$/, "");
+}
+
+function _expandVarValue(varName, current, lookup, store, depth, stack, cmdCfg) {
   const activeStack = stack || new Set();
   if (activeStack.has(varName)) {
     throw _dotenvError("VAEL_DOTENV_EXPAND_CYCLE", "dotenv expansion cycle detected involving " + varName);
   }
   activeStack.add(varName);
   try {
-    return _expandValue(current, lookup, store, depth, activeStack);
+    return _expandValue(current, lookup, store, depth, activeStack, cmdCfg);
   } finally {
     activeStack.delete(varName);
   }
 }
 
-function _expandValue(raw, lookup, store, depth, stack) {
+function _expandValue(raw, lookup, store, depth, stack, cmdCfg) {
   if (depth > 64) return raw;
   const activeStack = stack || new Set();
   let out = "";
@@ -1008,6 +1110,16 @@ function _expandValue(raw, lookup, store, depth, stack) {
       continue;
     }
     if (raw[i] === "$") {
+      if (i + 1 < len && raw[i + 1] === "(") {
+        if (cmdCfg) {
+          const cmdEnd = _findDotenvCmdEnd(raw, i + 2);
+          if (cmdEnd !== -1) {
+            out += _runDotenvCommand(raw.slice(i + 2, cmdEnd), lookup, store, depth, activeStack, cmdCfg);
+            i = cmdEnd + 1;
+            continue;
+          }
+        }
+      }
       if (i + 1 < len && raw[i + 1] === "{") {
         // Find matching closing brace supporting nested brace expressions
         let braceDepth = 1;
@@ -1029,41 +1141,41 @@ function _expandValue(raw, lookup, store, depth, stack) {
             const isSet = current !== undefined;
             const isNonEmpty = current !== undefined && current !== "";
             if (op === "") {
-              out += isSet ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack) : "";
+              out += isSet ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack, cmdCfg) : "";
             } else if (op === ":-") {
               out += isNonEmpty
-                ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack)
-                : _expandValue(arg, lookup, store, depth + 1, activeStack);
+                ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack, cmdCfg)
+                : _expandValue(arg, lookup, store, depth + 1, activeStack, cmdCfg);
             } else if (op === "-") {
               out += isSet
-                ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack)
-                : _expandValue(arg, lookup, store, depth + 1, activeStack);
+                ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack, cmdCfg)
+                : _expandValue(arg, lookup, store, depth + 1, activeStack, cmdCfg);
             } else if (op === ":=") {
               if (isNonEmpty) {
-                out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack);
+                out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack, cmdCfg);
               } else {
-                const resolved = _expandValue(arg, lookup, store, depth + 1, activeStack);
+                const resolved = _expandValue(arg, lookup, store, depth + 1, activeStack, cmdCfg);
                 store(varName, resolved);
                 out += resolved;
               }
             } else if (op === "=") {
               if (isSet) {
-                out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack);
+                out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack, cmdCfg);
               } else {
-                const resolved = _expandValue(arg, lookup, store, depth + 1, activeStack);
+                const resolved = _expandValue(arg, lookup, store, depth + 1, activeStack, cmdCfg);
                 store(varName, resolved);
                 out += resolved;
               }
             } else if (op === ":+") {
-              out += isNonEmpty ? _expandValue(arg, lookup, store, depth + 1, activeStack) : "";
+              out += isNonEmpty ? _expandValue(arg, lookup, store, depth + 1, activeStack, cmdCfg) : "";
             } else if (op === "+") {
-              out += isSet ? _expandValue(arg, lookup, store, depth + 1, activeStack) : "";
+              out += isSet ? _expandValue(arg, lookup, store, depth + 1, activeStack, cmdCfg) : "";
             } else if (op === ":?" || op === "?") {
               const ok = op === ":?" ? isNonEmpty : isSet;
               if (!ok) {
                 throw new Error(arg || (varName + " is not set"));
               }
-              out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack);
+              out += _expandVarValue(varName, current, lookup, store, depth + 1, activeStack, cmdCfg);
             }
             i = j + 1;
             continue;
@@ -1074,7 +1186,7 @@ function _expandValue(raw, lookup, store, depth, stack) {
         while (j < len && /[A-Za-z0-9_]/.test(raw[j])) j += 1;
         const varName = raw.slice(i + 1, j);
         const current = lookup(varName);
-        out += current !== undefined ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack) : "";
+        out += current !== undefined ? _expandVarValue(varName, current, lookup, store, depth + 1, activeStack, cmdCfg) : "";
         i = j;
         continue;
       }
@@ -1092,9 +1204,11 @@ function _expandValue(raw, lookup, store, depth, stack) {
 
 export function expand(data, options = {}) {
   const optsArg = options || {};
-  if (Object.prototype.hasOwnProperty.call(optsArg, "commands")) {
+  const internalCmd = optsArg[_DOTENV_CMD_ALLOWLIST];
+  if (internalCmd === undefined && Object.prototype.hasOwnProperty.call(optsArg, "commands")) {
     throw new TypeError("expand options.commands is not supported; use load with a command allowlist");
   }
+  const cmdCfg = internalCmd === undefined ? null : internalCmd;
   const src = data instanceof DotenvDocument ? data.toObject() : data;
   if (src === null || typeof src !== "object") {
     throw new TypeError("expand requires an object or DotenvDocument");
@@ -1116,7 +1230,7 @@ export function expand(data, options = {}) {
     const k = keys[i];
     const v = src[k];
     if (v === undefined) continue;
-    out[k] = _expandValue(String(v), lookup, store, 0, new Set([k]));
+    out[k] = _expandValue(String(v), lookup, store, 0, new Set([k]), cmdCfg);
   }
   return out;
 }
@@ -1174,8 +1288,20 @@ export function load(source, options = {}) {
   }
   let commandsRequested = false;
   let commandsAllowed = null;
+  let commandsTimeout = 5000;
+  let commandsMaxSize = 1048576;
   if (expandOpt && typeof expandOpt === "object") {
-    if (expandOpt.commands === true) commandsRequested = true;
+    const cmdOpt = Object.prototype.hasOwnProperty.call(expandOpt, "commands") ? expandOpt.commands : undefined;
+    if (cmdOpt === true) commandsRequested = true;
+    else if (cmdOpt !== null && typeof cmdOpt === "object") {
+      if (cmdOpt.enabled === true) commandsRequested = true;
+      if (Array.isArray(cmdOpt.allowed)) commandsAllowed = cmdOpt.allowed;
+      if (Number.isInteger(cmdOpt.timeout) && cmdOpt.timeout >= 1 && cmdOpt.timeout <= 86400000) commandsTimeout = cmdOpt.timeout;
+      if (Number.isInteger(cmdOpt.maxSize) && cmdOpt.maxSize >= 1 && cmdOpt.maxSize <= 67108864) commandsMaxSize = cmdOpt.maxSize;
+      if (cmdOpt.shell === true && commandsAllowed !== null) {
+        throw new TypeError("commands.allowed cannot be combined with commands.shell: true");
+      }
+    }
     if (Array.isArray(expandOpt.allowedCommands)) commandsAllowed = expandOpt.allowedCommands;
     else if (Array.isArray(expandOpt.allowCommands)) commandsAllowed = expandOpt.allowCommands;
     else if (Array.isArray(expandOpt.allowed)) commandsAllowed = expandOpt.allowed;
@@ -1191,7 +1317,29 @@ export function load(source, options = {}) {
   for (let i = 0; i < entries.length; i += 1) {
     if (entries[i].quote !== "'" && !entries[i].secretDirective) expandable[entries[i].key] = entries[i].value;
   }
-  const expanded = shouldExpand ? expand(expandable) : expandable;
+  let normalizedAllowed = null;
+  if (commandsRequested && commandsAllowed !== null) {
+    normalizedAllowed = [];
+    for (let i = 0; i < commandsAllowed.length; i += 1) {
+      const item = commandsAllowed[i];
+      if (typeof item === "string") normalizedAllowed.push([item]);
+      else if (Array.isArray(item) && item.length > 0) {
+        const rule = [];
+        for (let j = 0; j < item.length; j += 1) {
+          if (typeof item[j] !== "string") throw new TypeError("commands.allowed prefix entries must be dense string arrays");
+          rule.push(item[j]);
+        }
+        normalizedAllowed.push(rule);
+      } else {
+        throw new TypeError("commands.allowed entries must be strings or string arrays");
+      }
+    }
+  }
+  const expandArg = {};
+  if (normalizedAllowed !== null) {
+    expandArg[_DOTENV_CMD_ALLOWLIST] = { allowed: normalizedAllowed, timeout: commandsTimeout, maxSize: commandsMaxSize };
+  }
+  const expanded = shouldExpand ? expand(expandable, expandArg) : expandable;
   const finalData = {};
   const lastEntryByKey = {};
   for (let i = 0; i < entries.length; i += 1) {
@@ -7122,6 +7270,151 @@ export async function lockFile(path, options = {}) {
 """
 
 pub const MOD_SQLITE_JS: str = """
+function _sqliteFail(code, message) {
+  const err = new Error(message);
+  err.code = code;
+  return err;
+}
+function _sqliteLiteral(v) {
+  if (v === null || v === undefined) return "NULL";
+  const t = typeof v;
+  if (t === "boolean") return v ? "1" : "0";
+  if (t === "number") {
+    if (!Number.isFinite(v)) throw _sqliteFail("VAEL_SQLITE_INVALID_PARAMETER", "sqlite parameter must be a finite number");
+    return String(v);
+  }
+  if (t === "bigint") return String(v);
+  if (t === "string") {
+    if (v.indexOf(String.fromCharCode(0)) !== -1) throw _sqliteFail("VAEL_SQLITE_INVALID_PARAMETER", "sqlite string parameter must not contain NUL bytes");
+    return "'" + v.replace(/'/g, "''") + "'";
+  }
+  if (v instanceof Uint8Array) {
+    let hex = "";
+    for (let i = 0; i < v.length; i += 1) {
+      const b = v[i];
+      hex += "0123456789abcdef".charAt((b >> 4) & 15) + "0123456789abcdef".charAt(b & 15);
+    }
+    return "X'" + hex + "'";
+  }
+  if (v instanceof ArrayBuffer || ArrayBuffer.isView(v)) {
+    const buf = v instanceof ArrayBuffer ? v : v.buffer.slice(v.byteOffset, v.byteOffset + v.byteLength);
+    return _sqliteLiteral(new Uint8Array(buf));
+  }
+  throw _sqliteFail("VAEL_SQLITE_INVALID_PARAMETER", "unsupported sqlite parameter type: " + t);
+}
+function _sqliteBindArgs(args) {
+  if (!args || args.length === 0) return { positional: [], named: null };
+  if (args.length === 1) {
+    const only = args[0];
+    if (Array.isArray(only)) return { positional: only, named: null };
+    if (only !== null && typeof only === "object" && !(only instanceof Uint8Array) && !ArrayBuffer.isView(only)) {
+      return { positional: [], named: only };
+    }
+  }
+  return { positional: args, named: null };
+}
+function _sqliteIsDigit(ch) {
+  const c = ch.charCodeAt(0);
+  return c >= 48 && c <= 57;
+}
+function _sqliteIsNameStart(ch) {
+  const c = ch.charCodeAt(0);
+  return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c === 95;
+}
+function _sqliteIsNameChar(ch) {
+  if (_sqliteIsDigit(ch) || _sqliteIsNameStart(ch)) return true;
+  return false;
+}
+function _bindSql(sql, args) {
+  const bound = _sqliteBindArgs(args);
+  const positional = bound.positional;
+  const named = bound.named;
+  let posNext = 0;
+  let out = "";
+  let i = 0;
+  const n = sql.length;
+  while (i < n) {
+    const ch = sql.charAt(i);
+    if (ch === "'" || ch === '"' || ch === "`") {
+      let j = i + 1;
+      while (j < n) {
+        if (sql.charAt(j) === ch) {
+          if (j + 1 < n && sql.charAt(j + 1) === ch) { j += 2; continue; }
+          j += 1;
+          break;
+        }
+        j += 1;
+      }
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "[") {
+      let j = i + 1;
+      while (j < n && sql.charAt(j) !== "]") j += 1;
+      if (j < n) j += 1;
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "-" && i + 1 < n && sql.charAt(i + 1) === "-") {
+      let j = i + 2;
+      while (j < n && sql.charAt(j) !== String.fromCharCode(10)) j += 1;
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "/" && i + 1 < n && sql.charAt(i + 1) === "*") {
+      let j = i + 2;
+      while (j + 1 < n && !(sql.charAt(j) === "*" && sql.charAt(j + 1) === "/")) j += 1;
+      j = j + 1 < n ? j + 2 : n;
+      out += sql.slice(i, j);
+      i = j;
+      continue;
+    }
+    if (ch === "?") {
+      let j = i + 1;
+      let num = "";
+      while (j < n && _sqliteIsDigit(sql.charAt(j))) { num += sql.charAt(j); j += 1; }
+      let idx;
+      if (num !== "") idx = parseInt(num, 10);
+      else { posNext += 1; idx = posNext; }
+      if (idx < 1 || idx > positional.length) throw _sqliteFail("VAEL_SQLITE_MISSING_PARAMETER", "missing sqlite parameter at index " + idx);
+      out += _sqliteLiteral(positional[idx - 1]);
+      i = j;
+      continue;
+    }
+    if (ch === "$$" || ch === ":" || ch === "@") {
+      let j = i + 1;
+      if (j < n && _sqliteIsDigit(sql.charAt(j))) {
+        if (ch !== "$$") { out += ch; i += 1; continue; }
+        let num = "";
+        while (j < n && _sqliteIsDigit(sql.charAt(j))) { num += sql.charAt(j); j += 1; }
+        const idx = parseInt(num, 10);
+        if (idx < 1 || idx > positional.length) throw _sqliteFail("VAEL_SQLITE_MISSING_PARAMETER", "missing sqlite parameter at index " + idx);
+        out += _sqliteLiteral(positional[idx - 1]);
+        i = j;
+        continue;
+      }
+      if (j < n && _sqliteIsNameStart(sql.charAt(j))) {
+        let name = "";
+        while (j < n && _sqliteIsNameChar(sql.charAt(j))) { name += sql.charAt(j); j += 1; }
+        if (named === null || !Object.prototype.hasOwnProperty.call(named, name)) {
+          throw _sqliteFail("VAEL_SQLITE_MISSING_PARAMETER", "missing sqlite parameter: " + ch + name);
+        }
+        out += _sqliteLiteral(named[name]);
+        i = j;
+        continue;
+      }
+      out += ch;
+      i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
 export class Database {
   constructor(path = ":memory:") {
     this.path = String(path);
@@ -7131,9 +7424,9 @@ export class Database {
   _ensureOpen() {
     if (this._closed) throw new Error("SQLite database is closed");
   }
-  exec(sql) {
+  exec(sql, ...params) {
     this._ensureOpen();
-    const s = String(sql);
+    const s = _bindSql(String(sql), params);
     if (this.path === ":memory:" || this.path === "") {
       const setup = this._memLog.join("\\n--VAEL_STMT--\\n");
       const res = Number(globalThis.__vael_op(18, this.path, s, setup));
@@ -7142,18 +7435,18 @@ export class Database {
     }
     return Number(globalThis.__vael_op(18, this.path, s, ""));
   }
-  query(sql) {
+  query(sql, ...params) {
     this._ensureOpen();
     const setup = (this.path === ":memory:" || this.path === "") ? this._memLog.join("\\n--VAEL_STMT--\\n") : "";
-    return JSON.parse(globalThis.__vael_op(25, this.path, setup, String(sql)));
+    return JSON.parse(globalThis.__vael_op(25, this.path, setup, _bindSql(String(sql), params)));
   }
   prepare(sql) {
     const self = this;
     const stmtSql = String(sql);
     return {
-      all() { return self.query(stmtSql); },
-      get() { const rows = self.query(stmtSql); return rows.length > 0 ? rows[0] : undefined; },
-      run() { return { changes: self.exec(stmtSql) }; },
+      all(...params) { return self.query(stmtSql, ...params); },
+      get(...params) { const rows = self.query(stmtSql, ...params); return rows.length > 0 ? rows[0] : undefined; },
+      run(...params) { return { changes: self.exec(stmtSql, ...params) }; },
     };
   }
   close() { this._closed = true; this._memLog = []; }

@@ -172,6 +172,14 @@ declare module "vael:config" {
      * @since 0.0.0-alpha.19
      */
     toJSON(): "[REDACTED]";
+    /**
+     * Seal this value into the host vault and return the canonical
+     * `vael:secrets` `SecretValue` handle. The `"[REDACTED]"` mask is
+     * unchanged.
+     *
+     * @since 0.0.0-alpha.19
+     */
+    toSecretValue(): import("vael:secrets").SecretValue;
   }
 
   /** Context passed to a custom provider's `load`/`loadSync`. @since 0.0.0-alpha.19 */
@@ -1652,4 +1660,44 @@ declare module "vael:config" {
    * @since 0.0.0-alpha.19
    */
   export function createBuilder(): ConfigBuilder;
+
+  /**
+   * Legacy host-op helper (deprecated): merge layered config sources into
+   * a `{ values, redacted }` pair, with secret leaves masked in `redacted`.
+   * Prefer `buildConfig` / `buildConfigSync`.
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; scheduled for
+   *   removal once parity-test callers migrate to `buildConfigSync`.
+   */
+  export function merge(layers: readonly Record<string, unknown>[] | string): { values: Record<string, unknown>; redacted: Record<string, unknown> };
+
+  /**
+   * Legacy host-op helper (deprecated): read a dot-path from a merged
+   * config object or JSON string.
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; scheduled for
+   *   removal once parity-test callers migrate to `ConfigSnapshot.get`.
+   */
+  export function get(config: Record<string, unknown> | string, dotPath: string): unknown;
+
+  const _default: {
+    ConfigError: typeof ConfigError;
+    SecretValue: typeof SecretValue;
+    ConfigSnapshot: typeof ConfigSnapshot;
+    ConfigBuilder: typeof ConfigBuilder;
+    createBuilder: typeof createBuilder;
+    buildConfig: typeof buildConfig;
+    buildConfigSync: typeof buildConfigSync;
+    map: typeof map;
+    env: typeof env;
+    dotenvFile: typeof dotenvFile;
+    jsonFile: typeof jsonFile;
+    jsoncFile: typeof jsoncFile;
+    tomlFile: typeof tomlFile;
+    yamlFile: typeof yamlFile;
+    defineProvider: typeof defineProvider;
+    merge: typeof merge;
+    get: typeof get;
+  };
+  export default _default;
 }
