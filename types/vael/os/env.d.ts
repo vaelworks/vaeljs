@@ -807,8 +807,8 @@ declare module "vael:os/env" {
    * plaintext values never appear in the result.
    */
   export function diff(
-    before: Record<string, string | undefined>,
-    after: Record<string, string | undefined>,
+    before: Record<string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | undefined>,
+    after: Record<string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | undefined>,
     shellName?: Shell,
   ): string;
 }

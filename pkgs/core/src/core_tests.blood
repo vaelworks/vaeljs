@@ -1688,6 +1688,15 @@ test "core runtime vael:sqlite prepare binds parameters safely (V89)" {
             let nulThrew = false;
             try { db.query("SELECT ? AS v", "a\\u0000b"); } catch (e) { nulThrew = Boolean(e && e.code === "VAEL_SQLITE_INVALID_PARAMETER"); }
             check(nulThrew);
+            const frag = db.prepare("SELECT ? AS v").get("a\\n--VAEL_STMT--\\nb");
+            check(frag && frag.v === "a\\n--VAEL_STMT--\\nb");
+            db.prepare("INSERT INTO t VALUES (?, ?)").run("a\\n--VAEL_STMT--\\nb", new Uint8Array([1]));
+            const fragStored = db.prepare("SELECT v FROM t WHERE v = ?").get("a\\n--VAEL_STMT--\\nb");
+            check(fragStored && fragStored.v === "a\\n--VAEL_STMT--\\nb");
+            const abLen = db.prepare("SELECT length(?) AS n").get(new ArrayBuffer(4));
+            check(abLen && abLen.n === 4);
+            const afterFrag = db.prepare("SELECT ? AS v").get("still-ok");
+            check(afterFrag && afterFrag.v === "still-ok");
             db.close();
             export const out = failures;
             """,

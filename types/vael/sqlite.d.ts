@@ -1,13 +1,14 @@
 declare module "vael:sqlite" {
   /** Scalar value bound to a `?` / `$N` / `:name` sqlite placeholder. */
-  export type SqliteBindingValue = string | number | boolean | null | Uint8Array;
+  export type SqliteBindingValue = string | number | bigint | boolean | null | Uint8Array | ArrayBuffer | ArrayBufferView;
 
   /**
    * Arguments accepted by `exec`/`query`/`PreparedStatement` methods:
    * positional values for `?`/`$N` placeholders, one array of positional
    * values, or one record of named values for `:name`/`@name`/`$name`
    * placeholders. Strings are quoted safely (single quotes doubled, NUL
-   * rejected); `Uint8Array` binds as a blob.
+   * rejected); `Uint8Array`, other `ArrayBufferView`s, and `ArrayBuffer`
+   * bind as blobs.
    */
   export type SqliteParams =
     | SqliteBindingValue

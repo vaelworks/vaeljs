@@ -92,8 +92,6 @@ export function v7() {
 pub const MOD_DOTENV_JS: str = """
 import * as _env from "vael:os/env";
 
-const _DOTENV_CMD_ALLOWLIST = Symbol("vael.dotenv.commandAllowlist");
-
 function _dotenvError(code, message) {
   const err = new Error(message);
   err.code = code;
@@ -1017,36 +1015,46 @@ function _parseDotenvCommandWords(cmd) {
   const n = cmd.length;
   while (i < n) {
     const ch = cmd.charAt(i);
-    if (ch === " " || ch === "\t") {
+    const code = cmd.charCodeAt(i);
+    if (code < 32 || code === 127) {
+      throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+    }
+    if (ch === " ") {
       if (cur !== null) { words.push(cur); cur = null; }
       i += 1;
       continue;
     }
-    if (ch === "'" || ch === '"') {
+    if (cur === null && (ch === "'" || ch === '"')) {
       const quote = ch;
-      if (cur === null) cur = "";
       i += 1;
+      let token = "";
       let closed = false;
       while (i < n) {
         const c = cmd.charAt(i);
+        const ccode = cmd.charCodeAt(i);
+        if (ccode < 32 || ccode === 127) {
+          throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+        }
+        if (c === "\\\\" && i + 1 < n && (cmd.charAt(i + 1) === "'" || cmd.charAt(i + 1) === '"')) { token += cmd.charAt(i + 1); i += 2; continue; }
+        if (c === "\\\\" && i + 1 < n && cmd.charAt(i + 1) === "\\\\") { token += "\\\\\\\\"; i += 2; continue; }
         if (c === quote) { closed = true; i += 1; break; }
-        if (quote === '"' && c === "\\\\" && i + 1 < n) { cur += cmd.charAt(i + 1); i += 2; continue; }
-        cur += c;
+        token += c;
         i += 1;
       }
       if (!closed) throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
+      words.push(token);
       continue;
     }
     if (ch === "\\\\") {
       if (cur === null) cur = "";
-      if (i + 1 < n) { cur += cmd.charAt(i + 1); i += 2; }
+      if (i + 1 < n && (cmd.charAt(i + 1) === " " || cmd.charAt(i + 1) === "'" || cmd.charAt(i + 1) === '"')) { cur += ch + cmd.charAt(i + 1); i += 2; }
       else { cur += ch; i += 1; }
       continue;
     }
-    if (ch === ";" || ch === "&" || ch === "|" || ch === "<" || ch === ">" || ch === String.fromCharCode(10) || ch === String.fromCharCode(13)) {
+    if (ch === ";" || ch === "&" || ch === "|" || ch === "<" || ch === ">") {
       throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
     }
-    if (ch === "$$" && i + 1 < n && cmd.charAt(i + 1) === "(") {
+    if (ch === "$" && i + 1 < n && cmd.charAt(i + 1) === "(") {
       throw _dotenvCmdError("VAEL_ENV_UNPERMITTED_COMMAND", "Command substitution is not permitted.");
     }
     if (cur === null) cur = "";
@@ -1202,13 +1210,7 @@ function _expandValue(raw, lookup, store, depth, stack, cmdCfg) {
   return out;
 }
 
-export function expand(data, options = {}) {
-  const optsArg = options || {};
-  const internalCmd = optsArg[_DOTENV_CMD_ALLOWLIST];
-  if (internalCmd === undefined && Object.prototype.hasOwnProperty.call(optsArg, "commands")) {
-    throw new TypeError("expand options.commands is not supported; use load with a command allowlist");
-  }
-  const cmdCfg = internalCmd === undefined ? null : internalCmd;
+function _expandImpl(data, options, cmdCfg) {
   const src = data instanceof DotenvDocument ? data.toObject() : data;
   if (src === null || typeof src !== "object") {
     throw new TypeError("expand requires an object or DotenvDocument");
@@ -1233,6 +1235,14 @@ export function expand(data, options = {}) {
     out[k] = _expandValue(String(v), lookup, store, 0, new Set([k]), cmdCfg);
   }
   return out;
+}
+
+export function expand(data, options = {}) {
+  const optsArg = options || {};
+  if (Object.prototype.hasOwnProperty.call(optsArg, "commands")) {
+    throw new TypeError("expand options.commands is not supported; use load with a command allowlist");
+  }
+  return _expandImpl(data, optsArg, null);
 }
 
 export function load(source, options = {}) {
@@ -1291,20 +1301,30 @@ export function load(source, options = {}) {
   let commandsTimeout = 5000;
   let commandsMaxSize = 1048576;
   if (expandOpt && typeof expandOpt === "object") {
+    if (Array.isArray(expandOpt.allowedCommands)) commandsAllowed = expandOpt.allowedCommands;
+    else if (Array.isArray(expandOpt.allowCommands)) commandsAllowed = expandOpt.allowCommands;
+    else if (Array.isArray(expandOpt.allowed)) commandsAllowed = expandOpt.allowed;
     const cmdOpt = Object.prototype.hasOwnProperty.call(expandOpt, "commands") ? expandOpt.commands : undefined;
     if (cmdOpt === true) commandsRequested = true;
     else if (cmdOpt !== null && typeof cmdOpt === "object") {
       if (cmdOpt.enabled === true) commandsRequested = true;
       if (Array.isArray(cmdOpt.allowed)) commandsAllowed = cmdOpt.allowed;
-      if (Number.isInteger(cmdOpt.timeout) && cmdOpt.timeout >= 1 && cmdOpt.timeout <= 86400000) commandsTimeout = cmdOpt.timeout;
-      if (Number.isInteger(cmdOpt.maxSize) && cmdOpt.maxSize >= 1 && cmdOpt.maxSize <= 67108864) commandsMaxSize = cmdOpt.maxSize;
+      if (Object.prototype.hasOwnProperty.call(cmdOpt, "timeout") && cmdOpt.timeout !== undefined) {
+        if (!Number.isInteger(cmdOpt.timeout) || cmdOpt.timeout < 1 || cmdOpt.timeout > 86400000) {
+          throw new RangeError("commands.timeout must be an integer between 1 and 86400000");
+        }
+        commandsTimeout = cmdOpt.timeout;
+      }
+      if (Object.prototype.hasOwnProperty.call(cmdOpt, "maxSize") && cmdOpt.maxSize !== undefined) {
+        if (!Number.isInteger(cmdOpt.maxSize) || cmdOpt.maxSize < 1 || cmdOpt.maxSize > 67108864) {
+          throw new RangeError("commands.maxSize must be an integer between 1 and 67108864");
+        }
+        commandsMaxSize = cmdOpt.maxSize;
+      }
       if (cmdOpt.shell === true && commandsAllowed !== null) {
         throw new TypeError("commands.allowed cannot be combined with commands.shell: true");
       }
     }
-    if (Array.isArray(expandOpt.allowedCommands)) commandsAllowed = expandOpt.allowedCommands;
-    else if (Array.isArray(expandOpt.allowCommands)) commandsAllowed = expandOpt.allowCommands;
-    else if (Array.isArray(expandOpt.allowed)) commandsAllowed = expandOpt.allowed;
   }
   if (commandsRequested && commandsAllowed === null) {
     for (let i = 0; i < entries.length; i += 1) {
@@ -1335,11 +1355,8 @@ export function load(source, options = {}) {
       }
     }
   }
-  const expandArg = {};
-  if (normalizedAllowed !== null) {
-    expandArg[_DOTENV_CMD_ALLOWLIST] = { allowed: normalizedAllowed, timeout: commandsTimeout, maxSize: commandsMaxSize };
-  }
-  const expanded = shouldExpand ? expand(expandable, expandArg) : expandable;
+  const cmdCfg = normalizedAllowed !== null ? { allowed: normalizedAllowed, timeout: commandsTimeout, maxSize: commandsMaxSize } : null;
+  const expanded = shouldExpand ? _expandImpl(expandable, {}, cmdCfg) : expandable;
   const finalData = {};
   const lastEntryByKey = {};
   for (let i = 0; i < entries.length; i += 1) {
@@ -7286,7 +7303,8 @@ function _sqliteLiteral(v) {
   if (t === "bigint") return String(v);
   if (t === "string") {
     if (v.indexOf(String.fromCharCode(0)) !== -1) throw _sqliteFail("VAEL_SQLITE_INVALID_PARAMETER", "sqlite string parameter must not contain NUL bytes");
-    return "'" + v.replace(/'/g, "''") + "'";
+    const esc = v.replace(/'/g, "''").replace(/\\r/g, "' || char(13) || '").replace(/\\n/g, "' || char(10) || '");
+    return "'" + esc + "'";
   }
   if (v instanceof Uint8Array) {
     let hex = "";
@@ -7307,7 +7325,7 @@ function _sqliteBindArgs(args) {
   if (args.length === 1) {
     const only = args[0];
     if (Array.isArray(only)) return { positional: only, named: null };
-    if (only !== null && typeof only === "object" && !(only instanceof Uint8Array) && !ArrayBuffer.isView(only)) {
+    if (only !== null && typeof only === "object" && !(only instanceof Uint8Array) && !ArrayBuffer.isView(only) && !(only instanceof ArrayBuffer)) {
       return { positional: [], named: only };
     }
   }

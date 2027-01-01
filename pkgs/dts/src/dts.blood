@@ -47180,8 +47180,8 @@ declare module "vael:os/env" {
    * plaintext values never appear in the result.
    */
   export function diff(
-    before: Record<string, string | undefined>,
-    after: Record<string, string | undefined>,
+    before: Record<string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | undefined>,
+    after: Record<string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | undefined>,
     shellName?: Shell,
   ): string;
 }
@@ -57846,14 +57846,15 @@ declare module "vael:secrets" {
         content: """
 declare module "vael:sqlite" {
   /** Scalar value bound to a `?` / `$$N` / `:name` sqlite placeholder. */
-  export type SqliteBindingValue = string | number | boolean | null | Uint8Array;
+  export type SqliteBindingValue = string | number | bigint | boolean | null | Uint8Array | ArrayBuffer | ArrayBufferView;
 
   /**
    * Arguments accepted by `exec`/`query`/`PreparedStatement` methods:
    * positional values for `?`/`$$N` placeholders, one array of positional
    * values, or one record of named values for `:name`/`@name`/`$$name`
    * placeholders. Strings are quoted safely (single quotes doubled, NUL
-   * rejected); `Uint8Array` binds as a blob.
+   * rejected); `Uint8Array`, other `ArrayBufferView`s, and `ArrayBuffer`
+   * bind as blobs.
    */
   export type SqliteParams =
     | SqliteBindingValue

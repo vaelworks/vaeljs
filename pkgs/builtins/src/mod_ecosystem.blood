@@ -5249,6 +5249,7 @@ export function diff(before, after, shellName = "bash") {
       if (v === undefined) continue;
       if (_diffSecretValue(k, v)) {
         if (isAfter) out[k] = "********";
+        else if (!after || typeof after !== "object" || !Object.prototype.hasOwnProperty.call(after, k) || after[k] === undefined) out[k] = "********";
         continue;
       }
       out[k] = v;
