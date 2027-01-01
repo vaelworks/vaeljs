@@ -1581,6 +1581,17 @@ export function writeFileSync(path, data, options) {
   const p = _toPath(path);
   const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
   _rejectSyncSignal(opts);
+  try {
+    const _secCore = globalThis[Symbol.for("vael.internal.secrets")];
+    if (_secCore && _secCore.isSecret(data)) {
+      const _info = _secCore.info(data);
+      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append));
+      return;
+    }
+  } catch (e) {
+    const _c2 = (() => { try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return undefined; } })();
+    if (_c2 && _c2.isSecret(data)) throw e;
+  }
   if (!(data instanceof Uint8Array)) {
     throw new TypeError("writeFileSync data must be a Uint8Array");
   }
@@ -1700,6 +1711,17 @@ export function writeTextFileSync(path, data, options) {
   const p = _toPath(path);
   const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
   _rejectSyncSignal(opts);
+  try {
+    const _secCore = globalThis[Symbol.for("vael.internal.secrets")];
+    if (_secCore && _secCore.isSecret(data)) {
+      const _info = _secCore.info(data);
+      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append));
+      return;
+    }
+  } catch (e) {
+    const _c2 = (() => { try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch { return undefined; } })();
+    if (_c2 && _c2.isSecret(data)) throw e;
+  }
   const bytes = _enc.encode(String(data));
   writeFileSync(p, bytes, opts);
 }
@@ -5447,6 +5469,14 @@ function _validateMaxOutputBytes(v) {
   return v;
 }
 
+function _secretDescriptorString(v) {
+  try {
+    const core = globalThis[Symbol.for("vael.internal.secrets")];
+    if (core && core.isSecret(v)) return core.descriptor(v);
+  } catch {}
+  return null;
+}
+
 function _applyEnvEntry(cfg, key, val) {
   const k = _validateNonEmpty(key, "env key");
   if (k.indexOf("=") !== -1) throw _execInvalidArg("env key must not contain '='");
@@ -5454,7 +5484,8 @@ function _applyEnvEntry(cfg, key, val) {
     cfg.envSet.delete(k);
     cfg.envRemove.add(k);
   } else {
-    const v = _validateArgStr(String(val), "env value");
+    const desc = _secretDescriptorString(val);
+    const v = desc !== null ? desc : _validateArgStr(String(val), "env value");
     cfg.envRemove.delete(k);
     cfg.envSet.set(k, v);
   }
@@ -5658,11 +5689,120 @@ function _execPermDeniedError(file) {
   return new CommandError("VAEL_PERMISSION_DENIED: Permission denied: run " + file, "VAEL_PERMISSION_DENIED");
 }
 
+function _cfgHasSecretEnv(cfg) {
+  if (!cfg || !cfg.envSet) return false;
+  let found = false;
+  cfg.envSet.forEach((v) => {
+    if (typeof v === "string" && v.startsWith("{\\"__vael_secret_id\\"")) found = true;
+  });
+  return found;
+}
+
+function _vaultSecretEnvKeys() {
+  if (!_op) return [];
+  try {
+    const arr = JSON.parse(String(_op(57, "list_env_secrets")));
+    return Array.isArray(arr) ? arr : [];
+  } catch { return []; }
+}
+
+function _scrubBytes(bytes) {
+  if (!_op || !(bytes instanceof Uint8Array) || bytes.length === 0) return bytes;
+  try {
+    const text = _decDecode(bytes);
+    const scrubbed = _op(57, "scrub", text);
+    if (typeof scrubbed === "string" && scrubbed !== text) return _enc.encode(scrubbed);
+  } catch {}
+  return bytes;
+}
+
+function _parseNativePacket(bytes) {
+  if (bytes.length < 4) return null;
+  const hlen = (bytes[0] << 24) | (bytes[1] << 16) | (bytes[2] << 8) | bytes[3];
+  if (hlen < 0 || 4 + hlen > bytes.length) return null;
+  let header;
+  try { header = JSON.parse(_decDecode(bytes.subarray(4, 4 + hlen))); } catch { return null; }
+  const outLen = header.outLen || 0;
+  const errLen = header.errLen || 0;
+  return {
+    header: header,
+    out: bytes.slice(4 + hlen, 4 + hlen + outLen),
+    err: bytes.slice(4 + hlen + outLen, 4 + hlen + outLen + errLen),
+  };
+}
+
+// Runs the command through native op 54 so secret env values are decrypted
+// host-side into the child environment (never through a shell script).
+function _runNativeSecret(file, args, cfg) {
+  if (!_op) return null;
+  const items = [];
+  const seen = new Set();
+  const pushItem = (k, v) => {
+    if (seen.has(k)) return;
+    seen.add(k);
+    items.push(k + "=" + v);
+  };
+  if (!cfg.envClear) {
+    try {
+      const pe = _nodeProcess && _nodeProcess.env;
+      if (pe) {
+        for (const k of Object.keys(pe)) {
+          if (cfg.envRemove && cfg.envRemove.has(k)) continue;
+          const v = pe[k];
+          if (typeof v === "string") pushItem(k, v);
+        }
+      }
+    } catch {}
+    try {
+      const keys = _vaultSecretEnvKeys();
+      for (const k of keys) {
+        if (seen.has(k)) continue;
+        if (cfg.envRemove && cfg.envRemove.has(k)) continue;
+        const raw = _op(57, "get_env_secret", k);
+        if (typeof raw === "string" && raw !== "") {
+          const parsed = JSON.parse(raw);
+          pushItem(k, JSON.stringify({ __vael_secret_id: parsed.id, __vael_secret_cap: parsed.cap }));
+        }
+      }
+    } catch {}
+  }
+  if (cfg.envSet) {
+    cfg.envSet.forEach((v, k) => {
+      if (!cfg.envClear && seen.has(k)) {
+        for (let i = 0; i < items.length; i++) {
+          const eq = items[i].indexOf("=");
+          if (eq > 0 && items[i].slice(0, eq) === k) { items[i] = k + "=" + v; break; }
+        }
+      } else {
+        pushItem(k, v);
+      }
+    });
+  }
+  let stdinBytes = null;
+  if (cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined) {
+    stdinBytes = typeof cfg.stdin.data === "string" ? _enc.encode(cfg.stdin.data) : cfg.stdin.data;
+  }
+  const flags = 6 | (stdinBytes ? 1 : 0);
+  const timeoutMs = typeof cfg.timeout === "number" && cfg.timeout > 0 ? Math.floor(cfg.timeout) : 0;
+  const res = _op(54, file, [file].concat(args), items, cfg.cwd ? String(cfg.cwd) : "", stdinBytes, flags, timeoutMs, 0);
+  if (!(res instanceof Uint8Array)) return null;
+  const pkt = _parseNativePacket(res);
+  if (!pkt || pkt.header.unsupported) return null;
+  if (pkt.header.spawnErr) throw new CommandError("spawn failed", "VAEL_EXEC_FAILED");
+  const timedOut = Boolean(pkt.header.timedOut);
+  const tk = pkt.header.termSig && pkt.header.termSig > 0 ? 128 + pkt.header.termSig : pkt.header.exitCode;
+  return new Output(tk, pkt.out, pkt.err, timedOut ? "SIGKILL" : null, timedOut);
+}
+
 function _runDirectOrWrapped(file, args, cfg) {
   // The wrapped form runs file through /bin/sh via op 17, whose host
   // check only covers sh itself; enforce run permission for file here
   // so the wrapped path can never bypass it.
   if (_vaelPermDenied({ name: "run", command: file })) throw _execPermDeniedError(file);
+  if (_cfgHasSecretEnv(cfg) || (!cfg.envClear && _vaultSecretEnvKeys().length > 0)) {
+    const nativeOut = _runNativeSecret(file, args, cfg);
+    if (nativeOut !== null) return nativeOut;
+  }
   const hasCwd = cfg.cwd !== undefined && cfg.cwd !== null;
   const hasEnvOps = cfg.envClear || (cfg.envSet && cfg.envSet.size > 0) || (cfg.envRemove && cfg.envRemove.size > 0);
   const hasStdin = cfg.stdin && typeof cfg.stdin === "object" && cfg.stdin.data !== undefined;
@@ -5791,7 +5931,8 @@ export class Command {
   env(key, value) {
     const k = _validateNonEmpty(key, "env key");
     if (k.indexOf("=") !== -1) throw _execInvalidArg("env key must not contain '='");
-    const v = _validateArgStr(String(value), "env value");
+    const desc = _secretDescriptorString(value);
+    const v = desc !== null ? desc : _validateArgStr(String(value), "env value");
     this._envRemove.delete(k);
     this._envSet.set(k, v);
     return this;
@@ -6043,6 +6184,7 @@ export class ChildProcess {
   }
   _startBackground() {
     if (_isWin || !_op) return false;
+    if (this._cfg && !this._cfg.envClear && (_cfgHasSecretEnv(this._cfg) || _vaultSecretEnvKeys().length > 0)) return false;
     // The supervisor is launched via /bin/sh (op 17), whose host check
     // only covers sh itself; enforce run permission for the program
     // before creating anything or launching the supervisor.
@@ -6186,8 +6328,8 @@ export class ChildProcess {
       const captureErr = this._cfg.stderrMode !== "null" && this._cfg.stderrMode !== "inherit";
       this._result = new Output(
         codeRaw,
-        captureOut ? _bgReadBytes(this._bgOutFile) : new Uint8Array(0),
-        captureErr ? _bgReadBytes(this._bgErrFile) : new Uint8Array(0),
+        captureOut ? _scrubBytes(_bgReadBytes(this._bgOutFile)) : new Uint8Array(0),
+        captureErr ? _scrubBytes(_bgReadBytes(this._bgErrFile)) : new Uint8Array(0),
         timedOut ? "SIGKILL" : null,
         timedOut,
       );

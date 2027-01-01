@@ -980,6 +980,12 @@ function installVaelFmt(host) {
     const toNativeBoolean = pick("toNativeBoolean", () => Boolean);
     const toNativeNumber = pick("toNativeNumber", () => Number);
     const toNativeString = pick("toNativeString", () => String);
+    const _secretRendered = (val) => {
+        try {
+            const core = globalThis[Symbol.for("vael.internal.secrets")];
+            return core ? core.render(val) : undefined;
+        } catch { return undefined; }
+    };
     const numberIsNaN = pick("numberIsNaN", () => Number.isNaN);
     const numberIsFinite = pick("numberIsFinite", () => Number.isFinite);
     const numberIsInteger = pick("numberIsInteger", () => Number.isInteger);
@@ -3541,6 +3547,8 @@ function installVaelFmt(host) {
 
     Printf.prototype.fmtString = function fmtString(s, remaining) {
         if (remaining <= 0) this.failOutputLimit();
+        const _secRendered = _secretRendered(s);
+        if (_secRendered !== undefined) return this.pad(_secRendered, remaining);
         const precision = this.flags.precision;
         let str;
         if (typeof s === "string") {
@@ -3570,6 +3578,12 @@ function installVaelFmt(host) {
     };
 
     Printf.prototype.fmtStringLimited = function fmtStringLimited(s, maxChars, remaining) {
+        const _secRendered2 = _secretRendered(s);
+        if (_secRendered2 !== undefined) {
+            const _b = mathMin(maxChars, remaining);
+            if (_b <= 0 || _secRendered2.length > _b) { this.verbTruncated = true; return ""; }
+            return _secRendered2;
+        }
         const budget = mathMin(maxChars, remaining);
         if (budget <= 0) {
             this.verbTruncated = true;
@@ -4141,6 +4155,8 @@ function installVaelFmt(host) {
 
     Printf.prototype.fmtI = function fmtI(val, compact, remaining) {
         if (remaining <= 0) this.failOutputLimit();
+        const _secRendered3 = _secretRendered(val);
+        if (_secRendered3 !== undefined) return _secRendered3;
         const options = create(null);
         options.colors = detectColorEnabled();
         options.compact = compact;
@@ -4153,6 +4169,12 @@ function installVaelFmt(host) {
     };
 
     Printf.prototype.fmtILimited = function fmtILimited(val, compact, maxChars, remaining) {
+        const _secRendered4 = _secretRendered(val);
+        if (_secRendered4 !== undefined) {
+            const _b4 = mathMin(maxChars, remaining);
+            if (_b4 <= 0 || _secRendered4.length > _b4) { this.verbTruncated = true; return ""; }
+            return _secRendered4;
+        }
         const budget = mathMin(maxChars, remaining);
         if (budget <= 0) {
             this.verbTruncated = true;
@@ -4735,6 +4757,9 @@ const _fmtHost = {
   getEnv(name) {
     if (typeof globalThis.__vael_op !== "function") return undefined;
     const key = String(name);
+    try {
+      if (globalThis.__vael_op(57, "is_env_secret", key) === "1") return "********";
+    } catch {}
     return Boolean(globalThis.__vael_op(12, key)) ? globalThis.__vael_op(11, key) : undefined;
   },
   isStdoutTty() {

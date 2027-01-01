@@ -1018,6 +1018,45 @@ void vael_core_perm_store_remove(uint64_t slot_id) {
     free(to_free);
 }
 
+/* Replaces the payload stored under an existing slot id (used by the
+   pure-Blood secret vault blob, which must update in place). The old
+   buffer is zeroized before being freed. Returns 0 on success. */
+int32_t vael_core_perm_store_replace(uint64_t slot_id, const uint8_t *json, size_t len) {
+    if (slot_id == 0) {
+        return -1;
+    }
+    uint8_t *copy = (uint8_t *)malloc(len > 0 ? len : 1);
+    if (copy == NULL) {
+        return -1;
+    }
+    if (len > 0 && json != NULL) {
+        memcpy(copy, json, len);
+    }
+    uint8_t *to_free = NULL;
+    size_t to_free_len = 0;
+    lock_store();
+    for (size_t i = 0; i < g_cap; i++) {
+        if (g_slots[i].id == slot_id) {
+            to_free = g_slots[i].data;
+            to_free_len = g_slots[i].len;
+            g_slots[i].data = copy;
+            g_slots[i].len = len;
+            g_slots[i].quick_flags = vael_perm_compute_quick_flags(copy, len);
+            break;
+        }
+    }
+    unlock_store();
+    if (to_free != NULL) {
+        if (to_free_len > 0) {
+            memset(to_free, 0, to_free_len);
+        }
+        free(to_free);
+        return 0;
+    }
+    free(copy);
+    return -1;
+}
+
 typedef struct {
     uint64_t id;
     uint64_t owner_slot;

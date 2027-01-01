@@ -46927,7 +46927,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function get(key: string): string | undefined;
+  export function get(key: string): string | import("vael:secrets").SecretValue | undefined;
 
   /**
    * Set environment variable `key` to `value`.
@@ -46945,7 +46945,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function set(key: string, value: string): void;
+  export function set(key: string, value: string | import("vael:secrets").SecretValue): void;
 
   /**
    * Check whether environment variable `key` is set (including empty strings).
@@ -47334,6 +47334,60 @@ declare module "vael:os/env" {
    * @since 0.0.0-alpha.8
    */
   export function expandAsync(template: string, options?: ExpandAsyncOptions): Promise<string>;
+
+  /**
+   * Seal `value` as a secret env var in the host vault. `get(key)` then
+   * returns an opaque `SecretValue` handle (never plaintext), while
+   * authorized sinks (fs writes, child env) receive the real value host-side.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function setSecret(key: string, value: string | Uint8Array | import("vael:secrets").SecretValue, opts?: import("vael:secrets").SealOptions): import("vael:secrets").SecretValue;
+
+  /**
+   * Returns the `SecretValue` handle for a secret-marked env var, or
+   * `undefined` when the key is not secret.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function getSecret(key: string): import("vael:secrets").SecretValue | undefined;
+
+  /**
+   * Seals an existing env var value as a secret in place.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function markSecret(key: string, opts?: import("vael:secrets").SealOptions): import("vael:secrets").SecretValue | undefined;
+
+  /**
+   * Whether `key` is currently marked secret.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function isSecret(key: string): boolean;
+
+  /**
+   * Non-secret metadata for an env var (`label`/`allowedHosts` only, never
+   * the value), or `undefined` when unset.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function meta(key: string): { name: string; isSecret: boolean; label: string | null; allowedHosts: string[] } | undefined;
+
+  /**
+   * `[key, value]` pairs for all known env vars; secret values are
+   * `SecretValue` handles.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function entries(): [string, string | import("vael:secrets").SecretValue][];
+
+  /**
+   * Snapshot with every secret value replaced by `"********"`.
+   *
+   * @since 0.0.0-alpha.18
+   */
+  export function toRedactedObject(): Record<string, string>;
 }
 """,
     })
@@ -57819,6 +57873,105 @@ declare module "vael:slices" {
    * @since 0.0.0-alpha.0
    */
   export function isSlice(value: unknown): boolean;
+}
+""",
+    })
+    list.push(DtsFile {
+        specifier: "vael:secrets",
+        rel_path: "vael/secrets.d.ts",
+        content: """
+/**
+ * Opaque secret handles backed by the host-encrypted vault. Plaintext
+ * never exists on the JS heap: `SecretValue` stringifies, JSON-encodes,
+ * and inspects as `"********"`, while authorized sinks (fs writes,
+ * child-process env, `withPlaintext`) decrypt host-side only.
+ *
+ * @since 0.0.0-alpha.18
+ */
+declare module "vael:secrets" {
+  /** Options accepted by `seal` and env secret creation. */
+  export interface SealOptions {
+    /** Non-secret human-readable label stored with the secret. */
+    label?: string;
+    /** Env var name this secret is bound to, when applicable. */
+    envKey?: string;
+    /** Hosts this secret may be sent to (HTTP sinks). */
+    allowedHosts?: string[];
+    /** Zeroize a `Uint8Array` input after sealing. */
+    wipeInput?: boolean;
+  }
+
+  /** Non-secret metadata for a sealed secret. */
+  export interface SecretMeta {
+    id: number;
+    label: string;
+    envKey: string | null;
+    allowedHosts: string[];
+    revoked: boolean;
+  }
+
+  /**
+   * Frozen handle to a host-vault secret. Every stringification renders
+   * `"********"`; use `withPlaintext` for scoped, zeroized access.
+   */
+  export class SecretValue {
+    toString(): string;
+    valueOf(): string;
+    toJSON(): string;
+    withPlaintext<T>(fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
+    expose(): string;
+    reveal(): string;
+    isRevoked(): boolean;
+    revoke(): boolean;
+  }
+
+  /**
+   * Frozen recipe combining literal text with secret handles (for
+   * composite headers such as `Bearer <token>`). Renders with every
+   * secret slot masked.
+   */
+  export class SecretExpr {
+    toString(): string;
+    valueOf(): string;
+    toJSON(): string;
+  }
+
+  /** Seals a string or byte value into the host vault. */
+  export function seal(value: string | Uint8Array, opts?: SealOptions): SecretValue;
+  /** Tagged-template constructor for composite secret values. */
+  export function secret(strings: TemplateStringsArray, ...values: unknown[]): SecretExpr;
+  /** Builds a secret header expression such as `Bearer <token>`. */
+  export function secretHeader(prefix: string, value: unknown, suffix?: string): SecretExpr;
+  /** Builds a `Basic <base64>` secret expression from user/password. */
+  export function secretBasicAuth(user: string | SecretValue, pass: string | SecretValue): SecretExpr;
+  /** Whether a value is a `SecretValue` handle. */
+  export function isSecret(v: unknown): v is SecretValue;
+  /** Whether a value is a `SecretExpr`. */
+  export function isSecretExpr(v: unknown): v is SecretExpr;
+  /** Runs `fn` with the decrypted bytes, zeroizing them afterwards. */
+  export function withPlaintext<T>(secret: SecretValue, fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
+  /** Alias for `withPlaintext`. */
+  export function useSecret<T>(secret: SecretValue, fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
+  /** Redacts every known secret (raw and encoded forms) from `text`. */
+  export function scrub(text: string): string;
+  /** Non-secret metadata for a `SecretValue`. */
+  export function meta(value: SecretValue): SecretMeta | undefined;
+
+  const _default: {
+    SecretValue: typeof SecretValue;
+    SecretExpr: typeof SecretExpr;
+    seal: typeof seal;
+    secret: typeof secret;
+    secretHeader: typeof secretHeader;
+    secretBasicAuth: typeof secretBasicAuth;
+    isSecret: typeof isSecret;
+    isSecretExpr: typeof isSecretExpr;
+    withPlaintext: typeof withPlaintext;
+    useSecret: typeof useSecret;
+    scrub: typeof scrub;
+    meta: typeof meta;
+  };
+  export default _default;
 }
 """,
     })

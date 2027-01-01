@@ -11,7 +11,7 @@ test "profile bundles render V8 and Lite globals and parse declared exports" {
     assert(lite_bundle.contains("export const engine: \"vael-lite\";"))
 
     let declared = parse_declared_exports(v8_bundle)
-    assert(declared.len() == 112)
+    assert(declared.len() == 113)
     let assert_count = 0u32
     let fs_has_sync_read = false
     let results_has_ok = false
@@ -37,7 +37,7 @@ test "profile bundles render V8 and Lite globals and parse declared exports" {
     assert(fs_has_sync_read)
     assert(results_has_ok)
     assert(http_has_fetch)
-    for spec in ["vael:db", "vael:crypto", "vael:os/env", "vael:test", "vael:redis", "vael:age", "vael:compress", "vael:sqlite", "vael:config/keychain"] {
+    for spec in ["vael:db", "vael:crypto", "vael:os/env", "vael:test", "vael:redis", "vael:age", "vael:compress", "vael:sqlite", "vael:config/keychain", "vael:secrets"] {
         assert(module_dts(.V8, spec).is_some())
     }
 }

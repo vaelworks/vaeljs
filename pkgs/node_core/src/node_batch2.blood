@@ -2480,6 +2480,13 @@ function _spawnSyncNative(program, args, opts, modes, encoding, maxBuffer) {
   } else if (_ownOpt(opts, "env") !== undefined) {
     envList = _envListFromMap(_effectiveEnv(opts).map);
   }
+  if (envList === null) {
+    try {
+      const _rawList = globalThis.__vael_op(57, "list_env_secrets");
+      const _keys = JSON.parse(String(_rawList));
+      if (Array.isArray(_keys) && _keys.length > 0) envList = _envListFromMap(_effectiveEnv(opts).map);
+    } catch {}
+  }
   const input = _ownOpt(opts, "input");
   let stdinBytes = null;
   if (modes[0] === "pipe" && input !== undefined && input !== null) {
@@ -2597,6 +2604,13 @@ function _launchNativeAsync(child, st, command, args, opts, modes) {
   } else if (_ownOpt(opts, "env") !== undefined) {
     envList = _envListFromMap(_effectiveEnv(opts).map);
   }
+  if (envList === null) {
+    try {
+      const _rawList = globalThis.__vael_op(57, "list_env_secrets");
+      const _keys = JSON.parse(String(_rawList));
+      if (Array.isArray(_keys) && _keys.length > 0) envList = _envListFromMap(_effectiveEnv(opts).map);
+    } catch {}
+  }
   const cwdOpt = _ownOpt(opts, "cwd");
   let res = null;
   try {
@@ -2696,6 +2710,11 @@ function _tmpBase() {
 function _scrubEnvEntry(k, v) {
   if (typeof k !== "string" || k.length === 0 || k.indexOf("=") !== -1 || k.indexOf(String.fromCharCode(0)) !== -1) return null;
   if (v === undefined) return null;
+  try {
+    const _core = globalThis[Symbol.for("vael.internal.secrets")];
+    if (_core && _core.isSecret(v)) return _core.descriptor(v);
+    if (_core && _core.isExpr(v)) return null;
+  } catch {}
   let s;
   try { s = String(v); } catch { return null; }
   const zi = s.indexOf(String.fromCharCode(0));
@@ -2725,6 +2744,21 @@ function _effectiveEnv(opts) {
       if (typeof v === "string") {
         const sv = _scrubEnvEntry(keys[i], v);
         if (sv !== null) map.set(keys[i], sv);
+      }
+    }
+  } catch {}
+  try {
+    const _rawList = globalThis.__vael_op(57, "list_env_secrets");
+    const _secretKeys = JSON.parse(String(_rawList));
+    if (Array.isArray(_secretKeys)) {
+      for (let i = 0; i < _secretKeys.length; i++) {
+        const sk = _secretKeys[i];
+        if (map.has(sk)) continue;
+        const _rawSecret = globalThis.__vael_op(57, "get_env_secret", sk);
+        if (typeof _rawSecret === "string" && _rawSecret !== "") {
+          const _parsed = JSON.parse(_rawSecret);
+          map.set(sk, JSON.stringify({ __vael_secret_id: _parsed.id, __vael_secret_cap: _parsed.cap }));
+        }
       }
     }
   } catch {}
@@ -3238,7 +3272,19 @@ function _pollTick(child) {
 
 function _buildCommandTokens(program, args, envMap, uid, gid) {
   const tokens = ["/usr/bin/env", "-i"];
-  envMap.forEach((v, k) => { tokens.push(k + "=" + v); });
+  envMap.forEach((v, k) => {
+    let val = v;
+    if (typeof val === "string" && val.startsWith("{\\"__vael_secret_id\\"")) {
+      try {
+        const _desc = JSON.parse(val);
+        const _b64 = globalThis.__vael_op(57, "unseal_bytes", _desc.__vael_secret_id, _desc.__vael_secret_cap);
+        const _bin = atob(String(_b64));
+        val = "";
+        for (let i = 0; i < _bin.length; i++) val += _bin.charAt(i);
+      } catch {}
+    }
+    tokens.push(k + "=" + val);
+  });
   const ids = _currentIds();
   const isRoot = ids.euid === 0 || ids.uid === 0;
   if (isRoot && ((uid !== undefined && uid !== ids.euid) || (gid !== undefined && gid !== ids.egid))) {

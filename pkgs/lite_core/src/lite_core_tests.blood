@@ -1100,12 +1100,73 @@ test "lite_core runtime vael:template define registration is atomic (P2 review f
     }
 }
 
+test "lite_core runtime secret env vault end-to-end (V85)" {
+    provide { vaeljs.quickjs.Native, HostOps } {
+        let rt = Runtime.new(vaeljs.module_policy.Permissions.allow_all())?
+        defer rt.close()
+        let ns = rt.eval_module(
+            """
+            import * as env from "vael:os/env";
+            import * as proc from "node:process";
+            import { writeTextFileSync, readTextFileSync } from "vael:fs";
+            import { writeFileSync as nodeWriteFileSync, readFileSync as nodeReadFileSync } from "node:fs";
+            import { spawnSync } from "node:child_process";
+            import { cmd } from "vael:exec";
+            import { sprintf } from "vael:fmt";
+            import { seal, isSecret, withPlaintext, scrub, secretHeader } from "vael:secrets";
 
+            let failures = 0;
+            function check(cond) { if (!cond) failures += 1; }
+            const SECRET = "sk-live-supersecret-123456";
+            const handle = env.setSecret("API_KEY", SECRET);
+            check(isSecret(handle));
+            check(String(env.get("API_KEY")) === "********");
+            check(("" + env.get("API_KEY")) === "********");
+            check(JSON.stringify({ k: proc.env.API_KEY }) === '{"k":"********"}');
+            check(sprintf("%s", env.get("API_KEY")) === "********");
+            check(scrub("leak " + SECRET + " end") === "leak ******** end");
+            check(env.isSecret("API_KEY") === true);
+            check(env.meta("API_KEY").isSecret === true);
+            check(env.toRedactedObject().API_KEY === "********");
+            check(String(secretHeader("Bearer ", handle)) === "Bearer ********");
+            let captured = "";
+            const prevSink = globalThis[Symbol.for("vael.internal.writeRaw")];
+            globalThis[Symbol.for("vael.internal.writeRaw")] = (stream, text) => { captured += text; };
+            console.log(handle);
+            console.log({ k: handle });
+            console.log("raw " + SECRET);
+            globalThis[Symbol.for("vael.internal.writeRaw")] = prevSink;
+            check(captured.includes("********"));
+            check(!captured.includes(SECRET));
+            let seen = "";
+            let heldBytes = null;
+            withPlaintext(handle, (bytes) => { heldBytes = bytes; seen = new TextDecoder().decode(bytes); });
+            check(seen === SECRET);
+            check(heldBytes !== null && heldBytes.every((b) => b === 0));
+            const loose = seal("tok-abcdef-999");
+            check(isSecret(loose));
+            check(String(loose) === "********");
+            writeTextFileSync("/tmp/vael_v85_secret_fs.txt", env.get("API_KEY"));
+            check(readTextFileSync("/tmp/vael_v85_secret_fs.txt") === SECRET);
+            nodeWriteFileSync("/tmp/vael_v85_secret_nodefs.txt", proc.env.API_KEY);
+            check(nodeReadFileSync("/tmp/vael_v85_secret_nodefs.txt", "utf8") === SECRET);
+            const childScript = 'printf %s "$$API_KEY" > /tmp/vael_v85_secret_child.txt; printf %s "$$API_KEY"';
+            const childRes = spawnSync("/bin/sh", ["-c", childScript], { encoding: "utf8", env: { API_KEY: env.get("API_KEY"), PATH: "/usr/bin:/bin" } });
+            check(childRes.status === 0);
+            check(nodeReadFileSync("/tmp/vael_v85_secret_child.txt", "utf8") === SECRET);
+            check(childRes.stdout === "********");
+            const inheritRes = spawnSync("/bin/sh", ["-c", 'printf %s "$$API_KEY" > /tmp/vael_v85_secret_inherit.txt'], { encoding: "utf8" });
+            check(inheritRes.status === 0);
+            check(nodeReadFileSync("/tmp/vael_v85_secret_inherit.txt", "utf8") === SECRET);
+            const execOut = cmd("/bin/sh", ["-c", 'printf %s "$$API_KEY" > /tmp/vael_v85_secret_exec.txt; printf %s "$$API_KEY"'], { env: { API_KEY: env.get("API_KEY") } }).execSync();
+            check(execOut.success === true);
+            check(nodeReadFileSync("/tmp/vael_v85_secret_exec.txt", "utf8") === SECRET);
+            check(execOut.text() === "********");
 
-
-
-
-
-
-
-
+            export const out = failures;
+            """,
+            "secret_env.mjs",
+        )?
+        assert(ns == "{\"out\":0}")
+    }
+}
