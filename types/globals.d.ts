@@ -1,8 +1,10 @@
 /// <reference lib="esnext.disposable" />
 
 declare namespace Vael {
-  export const engine: "vael-lite";
+  export const engine: "v8" | "quickjs" | "vael-lite" | string;
   export const version: string;
+  export function getBuiltInModule<T = unknown>(specifier: string): T | undefined;
+  export function getBuiltInModulesList(): string[];
 }
 
 declare interface Console {

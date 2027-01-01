@@ -406,56 +406,6 @@ declare module "vael:linux/libsecret" {
   export function removeSecretSync(service: string, account: string, options?: LibsecretLookupOptions): boolean;
 
   /**
-   * Asynchronously list stored generic secret metadata, optionally filtered by
-   * `service`.
-   *
-   * @param service Optional service filter.
-   * @returns Promise resolving to an array of `LibsecretEntry` records.
-   * @throws {TypeError} when `service` is provided and is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecrets } from "vael:linux/libsecret";
-   *
-   * if (isAvailable()) {
-   *   console.log(await listSecrets("my-app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecrets(service?: string, options?: LibsecretLookupOptions): Promise<readonly LibsecretEntry[]>;
-
-  /**
-   * Synchronously list stored generic secret metadata, optionally filtered by
-   * `service`.
-   *
-   * @param service Optional service filter.
-   * @returns Frozen array of `LibsecretEntry` records.
-   * @throws {TypeError} when `service` is provided and is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_PERMISSION_DENIED"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`
-   *   (listing exceeds `16_384` entries), or `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, listSecretsSync } from "vael:linux/libsecret";
-   *
-   * if (isAvailable()) {
-   *   console.log(listSecretsSync("my-app"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function listSecretsSync(service?: string, options?: LibsecretLookupOptions): readonly LibsecretEntry[];
-
-  /**
    * Asynchronously list distinct account names stored under `service`.
    *
    * @param service Service identifier.

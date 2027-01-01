@@ -651,7 +651,7 @@ declare module "vael:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function encrypt(
-    key: Uint8Array,
+    key: Uint8Array | import("vael:secrets").SecretValue,
     plaintext: Uint8Array,
     associatedData?: Uint8Array,
   ): Uint8Array;
@@ -687,7 +687,7 @@ declare module "vael:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function decrypt(
-    key: Uint8Array,
+    key: Uint8Array | import("vael:secrets").SecretValue,
     envelope: Uint8Array,
     associatedData?: Uint8Array,
   ): Uint8Array;
@@ -808,7 +808,7 @@ declare module "vael:crypto" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function createHmac(algorithm: HmacAlgorithm, key: Uint8Array | string): Hash;
+  export function createHmac(algorithm: HmacAlgorithm, key: Uint8Array | string | import("vael:secrets").SecretValue): Hash;
 
   /**
    * Compute a one-shot SHA-2 digest on the bounded worker pool (max 64 pending
@@ -884,7 +884,7 @@ declare module "vael:crypto" {
    */
   export function hmacAsync(
     algorithm: HmacAlgorithm,
-    key: Uint8Array | string,
+    key: Uint8Array | string | import("vael:secrets").SecretValue,
     data: Uint8Array | string,
   ): Promise<Uint8Array>;
 
@@ -902,10 +902,28 @@ declare module "vael:crypto" {
    */
   export function hmacAsync(
     algorithm: HmacAlgorithm,
-    key: Uint8Array | string,
+    key: Uint8Array | string | import("vael:secrets").SecretValue,
     data: Uint8Array | string,
     encoding: DigestEncoding,
   ): Promise<string>;
+
+  /**
+   * One-shot HMAC-SHA-256. A `SecretValue` key is decrypted, executed,
+   * and zeroized host-side (op 59) without reaching the JS heap.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function hmacSha256(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string): Uint8Array;
+  export function hmacSha256(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string, encoding: DigestEncoding): string;
+
+  /**
+   * One-shot HMAC-SHA-512. A `SecretValue` key is decrypted, executed,
+   * and zeroized host-side (op 59) without reaching the JS heap.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function hmacSha512(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string): Uint8Array;
+  export function hmacSha512(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string, encoding: DigestEncoding): string;
 
   /**
    * Synchronously derive key material using PBKDF2-HMAC-SHA2.
@@ -1234,7 +1252,7 @@ declare module "vael:crypto" {
    */
   export function blake3DeriveKey(
     context: string,
-    keyMaterial: Uint8Array | string,
+    keyMaterial: Uint8Array | string | import("vael:secrets").SecretValue,
     options?: Blake3Options,
   ): Uint8Array;
 

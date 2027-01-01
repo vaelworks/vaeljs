@@ -131,4 +131,17 @@ declare module "vael:unix/rlimit" {
     soft: number | null,
     hard: number | null,
   ): void;
+
+  /** Resource identifiers accepted by `get`/`set`, in canonical order. */
+  export function listResources(): string[];
+
+  /** Synchronous alias of `get`. */
+  export function getSync(resource: RLimitResource): RLimit;
+
+  /** Synchronous alias of `set`. */
+  export function setSync(
+    resource: RLimitResource,
+    soft: number | null,
+    hard: number | null,
+  ): void;
 }

@@ -3,12 +3,14 @@ namespace vaeljs.dts
 
 test "profile bundles render V8 and Lite globals and parse declared exports" {
     let v8_bundle = render_bundle(.V8)
-    assert(v8_bundle.contains("export const engine: \"vael\";"))
+    assert(v8_bundle.contains("export const engine: \"v8\" | \"quickjs\" | \"vael-lite\" | string;"))
+    assert(v8_bundle.contains("export function getBuiltInModule"))
+    assert(v8_bundle.contains("export function getBuiltInModulesList"))
     assert(v8_bundle.contains("export const version: string;"))
     assert(!v8_bundle.contains("readonly engine:"))
 
     let lite_bundle = render_bundle(.Lite)
-    assert(lite_bundle.contains("export const engine: \"vael-lite\";"))
+    assert(lite_bundle.contains("export const engine: \"v8\" | \"quickjs\" | \"vael-lite\" | string;"))
 
     let declared = parse_declared_exports(v8_bundle)
     assert(declared.len() == 113)
@@ -46,7 +48,7 @@ test "write_types_dir materializes .d.ts tree via MemFs and rejects traversal" {
     provide { std.sys.MemFs } {
         write_types_dir(.V8, "/types")?
         let g = std.sys.Fs.read_text("/types/globals.d.ts")?
-        assert(g.contains("export const engine: \"vael\";"))
+        assert(g.contains("export const engine: \"v8\" | \"quickjs\" | \"vael-lite\" | string;"))
         let a = std.sys.Fs.read_text("/types/vael/assert.d.ts")?
         assert(a.contains("declare module \"vael:assert\""))
 

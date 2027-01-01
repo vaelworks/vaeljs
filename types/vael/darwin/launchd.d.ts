@@ -494,114 +494,6 @@ declare module "vael:darwin/launchd" {
   ): void;
 
   /**
-   * Asynchronously enable `label` in `domain` (`launchctl enable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { enable, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   await enable("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function enable(domain: LaunchdDomain, label: string): Promise<void>;
-
-  /**
-   * Synchronously enable `label` in `domain` (`launchctl enable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { enableSync, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   enableSync("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function enableSync(domain: LaunchdDomain, label: string): void;
-
-  /**
-   * Asynchronously disable `label` in `domain` (`launchctl disable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { disable, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   await disable("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function disable(domain: LaunchdDomain, label: string): Promise<void>;
-
-  /**
-   * Synchronously disable `label` in `domain` (`launchctl disable`).
-   *
-   * @param domain Target domain.
-   * @param label Validated reverse-DNS job label.
-   * @throws {TypeError} when `domain` or `label` is not a string.
-   * @throws {Error} with `.code` `"VAEL_DARWIN_INVALID_INPUT"` when
-   *   `domain` is a malformed or overlong (>64 bytes) string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_DARWIN_INVALID_INPUT"`, `"VAEL_DARWIN_NOT_FOUND"`,
-   *   `"VAEL_DARWIN_PERMISSION_DENIED"`, `"VAEL_DARWIN_LIMIT_EXCEEDED"`,
-   *   `"VAEL_DARWIN_COMMAND_FAILED"`, `"VAEL_DARWIN_TIMEOUT"`, or
-   *   `"VAEL_DARWIN_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { disableSync, isAvailable } from "vael:darwin/launchd";
-   *
-   * if (isAvailable()) {
-   *   disableSync("gui/501", "com.example.worker");
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function disableSync(domain: LaunchdDomain, label: string): void;
-
-  /**
    * Render a validated `LaunchdPlistSpec` into XML property list bytes
    * (pure Rust, available on all platforms).
    *
@@ -666,4 +558,40 @@ declare module "vael:darwin/launchd" {
    * @since 0.0.0-alpha.8
    */
   export function parseLaunchctlPrint(label: string, text: string): LaunchdStatus;
+
+  /**
+   * Asynchronously start a job by label (`launchctl start <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function start(label: string): Promise<void>;
+
+  /**
+   * Synchronously start a job by label (`launchctl start <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function startSync(label: string): void;
+
+  /**
+   * Asynchronously stop a job by label (`launchctl stop <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function stop(label: string): Promise<void>;
+
+  /**
+   * Synchronously stop a job by label (`launchctl stop <label>`).
+   *
+   * @param label Reverse-DNS job label (or domain-qualified target).
+   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` or
+   *   `"VAEL_DARWIN_COMMAND_FAILED"` when the command fails.
+   */
+  export function stopSync(label: string): void;
 }

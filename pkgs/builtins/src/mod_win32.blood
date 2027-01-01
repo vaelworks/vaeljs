@@ -118,7 +118,11 @@ function _requireString(v, label) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function listUsersSync() {
@@ -381,7 +385,11 @@ function _requirePlainObject(v, label) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function getSecretSync(target) {
@@ -582,7 +590,11 @@ function _requireString(v, label) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function getSync(scope, name) {
@@ -1172,11 +1184,17 @@ function _parseVsVersionInfo(resBytes, machine, subsystem) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function canVerifySignature() {
-  return WINDOWS;
+  // No native Win32 signature verification is wired yet (V89); see
+  // isAvailable() above.
+  return false;
 }
 
 export function parseVersionInfo(bytes) {
@@ -1463,7 +1481,11 @@ function _parseRootKey(name) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function parseRegistryPath(path) {
@@ -1962,7 +1984,11 @@ function _extractTagText(xml, tag) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function buildTaskXml(options) {
@@ -2313,7 +2339,11 @@ function _requireString(v, label) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function listSync() {
@@ -2571,7 +2601,11 @@ function _requireString(v, label) {
 }
 
 export function isAvailable() {
-  return WINDOWS;
+  // No native Win32 host ops are wired yet (V89): OS-backed methods in
+  // this module throw VAEL_UNSUPPORTED_PLATFORM on every platform, so
+  // availability stays honestly false until a backend exists. Pure-JS
+  // parsers in this module are unaffected.
+  return false;
 }
 
 export function createSync(options) {

@@ -1261,4 +1261,22 @@ declare module "vael:html" {
    * @since 0.0.0-alpha.8
    */
   export function parseFragment(html: string, options?: ParseOptions): HtmlDocument;
+
+  /** Escape text for safe interpolation into HTML markup. */
+  export function escapeHtml(text: string): string;
+
+  /** Decode HTML entities produced by `escapeHtml` and common named entities. */
+  export function unescapeHtml(text: string): string;
+
+  /**
+   * Return the text content of every element matching `selector`, in
+   * document order.
+   */
+  export function selectText(html: string, selector: string): string[];
+
+  /**
+   * Return the `attr` attribute value of every element matching
+   * `selector`, in document order (`null` where the attribute is absent).
+   */
+  export function selectAttr(html: string, selector: string, attr: string): Array<string | null>;
 }

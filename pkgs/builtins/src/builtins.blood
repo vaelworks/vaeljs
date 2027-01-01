@@ -3959,6 +3959,7 @@ pub fn builtin_has_default(specifier: str) -> bool {
         "vael:http" => true,
         "vael:keepass" => true,
         "vael:messaging" => true,
+        "vael:secrets" => true,
         "vael:sqlite" => true,
         "vael:template" => true,
         "vael:test" => true,

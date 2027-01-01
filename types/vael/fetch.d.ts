@@ -146,7 +146,7 @@ declare module "vael:fetch" {
      *
      * @since 0.0.0-alpha.2
      */
-    headers?: Record<string, string> | ReadonlyArray<readonly [string, string]>;
+    headers?: Record<string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | ReadonlyArray<string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr>> | ReadonlyArray<readonly [string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | ReadonlyArray<string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr>]>;
 
     /**
      * Query parameters safely URL-encoded and appended to the request URL.
@@ -214,6 +214,15 @@ declare module "vael:fetch" {
 
     /** Follow `https:` to `http:` redirects. Default `false`. */
     allowInsecureRedirects?: boolean;
+
+    /**
+     * Permit sending secret-bearing headers over plaintext `http://`
+     * (default `false`; loopback hosts are always permitted). Secret
+     * headers are decrypted host-side and never materialize in JS.
+     *
+     * @since 0.0.0-alpha.19
+     */
+    allowInsecureHttp?: boolean;
 
     /** Bounded idle pool and a 30s SSRF-filtered DNS cache. Default `false`. */
     keepAlive?: boolean;

@@ -560,60 +560,6 @@ declare module "vael:linux/systemd" {
   export function listSync(scope: SystemdScope, options?: SystemctlOptions): readonly SystemdUnitSummary[];
 
   /**
-   * Asynchronously query detailed unit properties (`systemctl show`).
-   *
-   * @param scope `"system"` or `"user"`.
-   * @param unit Validated systemd unit name.
-   * @returns Promise resolving to a `SystemdUnitStatus` descriptor.
-   * @throws {TypeError} when `scope` is not `"system"` or `"user"`, or `unit`
-   *   is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_NOT_FOUND"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`,
-   *   `"VAEL_LINUX_COMMAND_FAILED"`, `"VAEL_LINUX_TIMEOUT"`, or
-   *   `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, unitStatus } from "vael:linux/systemd";
-   *
-   * if (isAvailable()) {
-   *   console.log(await unitStatus("system", "systemd-journald.service"));
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function unitStatus(scope: SystemdScope, unit: string, options?: SystemctlOptions): Promise<SystemdUnitStatus>;
-
-  /**
-   * Synchronously query detailed unit properties (`systemctl show`).
-   *
-   * @param scope `"system"` or `"user"`.
-   * @param unit Validated systemd unit name.
-   * @returns `SystemdUnitStatus` descriptor.
-   * @throws {TypeError} when `scope` is not `"system"` or `"user"`, or `unit`
-   *   is not a string.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"`,
-   *   `"VAEL_LINUX_UNAVAILABLE"`, `"VAEL_LINUX_INVALID_INPUT"`,
-   *   `"VAEL_LINUX_NOT_FOUND"`, `"VAEL_LINUX_LIMIT_EXCEEDED"`,
-   *   `"VAEL_LINUX_COMMAND_FAILED"`, `"VAEL_LINUX_TIMEOUT"`, or
-   *   `"VAEL_LINUX_SYSTEM"`.
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, unitStatusSync } from "vael:linux/systemd";
-   *
-   * if (isAvailable()) {
-   *   console.log(unitStatusSync("system", "systemd-journald.service").activeState);
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function unitStatusSync(scope: SystemdScope, unit: string, options?: SystemctlOptions): SystemdUnitStatus;
-
-  /**
    * Asynchronously check whether `unit` is active (`systemctl is-active`).
    *
    * @param scope `"system"` or `"user"`.
@@ -1118,4 +1064,22 @@ declare module "vael:linux/systemd" {
    * @since 0.0.0-alpha.8
    */
   export function parseSystemctlList(text: string): readonly SystemdUnitSummary[];
+
+  /**
+   * Asynchronously query detailed properties of a unit
+   * (`systemctl show <unit>`).
+   *
+   * @param unit Validated systemd unit name.
+   * @param scope `"system"` (default) or `"user"`.
+   */
+  export function status(unit: string, scope?: SystemdScope): Promise<SystemdUnitStatus>;
+
+  /**
+   * Synchronously query detailed properties of a unit
+   * (`systemctl show <unit>`).
+   *
+   * @param unit Validated systemd unit name.
+   * @param scope `"system"` (default) or `"user"`.
+   */
+  export function statusSync(unit: string, scope?: SystemdScope): SystemdUnitStatus;
 }

@@ -106,50 +106,6 @@ declare module "vael:freebsd/jails" {
   export function isAvailable(): boolean;
 
   /**
-   * Return `true` when the caller is running inside a FreeBSD jail
-   * (`sysctlbyname("security.jail.jailed") !== 0`).
-   *
-   * @returns `true` if jailed, `false` on the FreeBSD host.
-   * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` (non-FreeBSD) or
-   *   `"VAEL_FREEBSD_SYSTEM"` (`sysctlbyname` failure).
-   *
-   * @example
-   * ```ts
-   * import { isAvailable, isJailed } from "vael:freebsd/jails";
-   *
-   * if (isAvailable()) {
-   *   console.log("Inside jail:", isJailed());
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function isJailed(): boolean;
-
-  /**
-   * Return the current FreeBSD jail ID (`0` on host, `> 0` inside a jail) via
-   * `sysctlbyname("security.jail.jid")`.
-   *
-   * @returns Numeric jail ID.
-   * @throws {TypeError} when any argument is supplied.
-   * @throws {Error} with `.code` `"VAEL_UNSUPPORTED_PLATFORM"` (non-FreeBSD) or
-   *   `"VAEL_FREEBSD_SYSTEM"` (`sysctlbyname` failure).
-   *
-   * @example
-   * ```ts
-   * import { currentJid, isAvailable } from "vael:freebsd/jails";
-   *
-   * if (isAvailable()) {
-   *   console.log("JID:", currentJid());
-   * }
-   * ```
-   *
-   * @since 0.0.0-alpha.8
-   */
-  export function currentJid(): number;
-
-  /**
    * Asynchronously enumerate active jails via `jls --libxo=json -v`.
    *
    * @returns Promise resolving to an array of `JailInfo` records.
@@ -271,4 +227,32 @@ declare module "vael:freebsd/jails" {
    * @since 0.0.0-alpha.8
    */
   export function parseJlsJson(text: string): readonly JailInfo[];
+
+  /** Result of running a command inside a jail via `jexec`. */
+  export interface JailExecResult {
+    /** Process exit code. */
+    readonly code: number;
+    /** Captured standard output. */
+    readonly stdout: string;
+    /** Captured standard error. */
+    readonly stderr: string;
+  }
+
+  /**
+   * Asynchronously run a command inside a jail (`jexec <jid> <command>`).
+   *
+   * @param jidOrName Jail ID (number) or jail name.
+   * @param command Command to run: a single executable string, or an
+   *   argv array whose first element is the executable.
+   */
+  export function exec(jidOrName: number | string, command: string | readonly string[]): Promise<JailExecResult>;
+
+  /**
+   * Synchronously run a command inside a jail (`jexec <jid> <command>`).
+   *
+   * @param jidOrName Jail ID (number) or jail name.
+   * @param command Command to run: a single executable string, or an
+   *   argv array whose first element is the executable.
+   */
+  export function execSync(jidOrName: number | string, command: string | readonly string[]): JailExecResult;
 }

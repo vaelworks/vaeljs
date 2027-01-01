@@ -59,17 +59,6 @@
  * @since 0.0.0-alpha.19
  */
 declare module "vael:s3" {
-  /** Default multipart upload threshold in bytes (8 MiB). */
-  export const DEFAULT_MULTIPART_THRESHOLD_BYTES: 8388608;
-  /** Default multipart part size in bytes (8 MiB). */
-  export const DEFAULT_PART_SIZE_BYTES: 8388608;
-  /** Maximum number of parts in one multipart upload. */
-  export const MAX_PART_COUNT: 10000;
-  /** Default buffered-read limit in bytes (64 MiB). */
-  export const DEFAULT_MAX_READ_BYTES: 67108864;
-  /** Default `max-keys` for a single list page. */
-  export const DEFAULT_MAX_KEYS: 1000;
-
   /**
    * Stable machine-readable `VAEL_S3_*` error codes exposed on `S3Error.code`.
    *
@@ -412,7 +401,7 @@ declare module "vael:s3" {
    * Streaming multipart writer with bounded buffering. Obtained from
    * `S3File.writer()` / `S3Client.writer(key)`.
    */
-  export class S3MultipartWriter {
+  class S3MultipartWriter {
     readonly key: string;
     readonly bucket: string;
     readonly bytesWritten: number;
@@ -455,7 +444,7 @@ declare module "vael:s3" {
   }
 
   /** A branded, immutable view of one object (optionally a byte range). */
-  export class S3File {
+  class S3File {
     readonly key: string;
     readonly bucket: string;
     readonly range?: { readonly start: number; readonly end?: number };
@@ -872,4 +861,35 @@ declare module "vael:s3" {
      */
     [Symbol.dispose](): void;
   }
+
+  /**
+   * Parsed `ListBucketResult` document returned by `parseListXml`.
+   * The class-shaped results of `S3Client.file()` / `writer()` are
+   * typed by the (non-exported) `S3File` / `S3MultipartWriter`
+   * declarations above; those classes are not importable values.
+   */
+  export interface ParsedListXml {
+    readonly name?: string;
+    readonly prefix?: string;
+    readonly isTruncated?: boolean;
+    readonly contents: readonly Record<string, unknown>[];
+  }
+
+  /**
+   * Legacy host-op helper (deprecated): build a SigV4 presigned URL
+   * from a spec object (or its JSON text).
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; prefer
+   *   `S3Client.presign` where available.
+   */
+  export function presignUrl(spec: string | Record<string, unknown>): string;
+
+  /**
+   * Legacy host-op helper (deprecated): parse a `ListBucketResult`
+   * XML document into a plain object.
+   *
+   * @deprecated Legacy op-41 helper kept for compatibility; prefer
+   *   `S3Client.list` where available.
+   */
+  export function parseListXml(xml: string): ParsedListXml;
 }

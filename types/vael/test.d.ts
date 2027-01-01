@@ -375,4 +375,26 @@ declare module "vael:test" {
    * @since 0.0.0-alpha.0
    */
   export default test;
+
+  /**
+   * Group tests under a named suite; `beforeEach`/`afterEach` hooks
+   * registered inside `fn` apply to tests in the suite.
+   */
+  export function describe(name: string, fn: () => void): void;
+
+  /** Register a hook run before each test in the current suite. */
+  export function beforeEach(fn: TestCallback): void;
+
+  /** Register a hook run after each test in the current suite. */
+  export function afterEach(fn: TestCallback): void;
+
+  /** Alias of `test` that records suite prefixes and applies suite hooks. */
+  export function it(name: string, fn?: TestCallback, options?: TestOptions): void;
+
+  /**
+   * Run all registered tests now and resolve with aggregate counts
+   * (`failed` aggregates failures, pending, unhandled, and unsettled).
+   * Never throws for individual test failures.
+   */
+  export function runTests(): Promise<{ passed: number; failed: number; skipped: number; total: number }>;
 }

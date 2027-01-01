@@ -4381,6 +4381,18 @@ function _getSecretValue(k) {
 function _secretOrRaw(k) {
   return _isSecretKey(k) ? _getSecretValue(k) : undefined;
 }
+function _isSecretValue(v) {
+  try {
+    const core = _secretCore();
+    if (core && typeof core.isSecret === "function" && core.isSecret(v)) return true;
+    if (core && typeof core.isSecretExpr === "function" && core.isSecretExpr(v)) return true;
+  } catch { return false; }
+  return v !== null && typeof v === "object" && typeof v.toSecretValue === "function";
+}
+function _diffSecretValue(key, value) {
+  if (_isSecretValue(value)) return true;
+  try { return _isSecretKey(String(key)); } catch { return false; }
+}
 
 export class UnpermittedCommandError extends Error {
   constructor(command, message) {
@@ -5144,7 +5156,11 @@ export class EnvDiff {
   }
   set(key, value) {
     _validateShellKey(key);
-    this._ops.push({ type: "set", key, value: String(value) });
+    if (_diffSecretValue(key, value)) {
+      this._ops.push({ type: "set", key, value: "********", secret: true });
+    } else {
+      this._ops.push({ type: "set", key, value: String(value) });
+    }
     return this;
   }
   unset(key) {
@@ -5154,19 +5170,35 @@ export class EnvDiff {
   }
   pathPrepend(key, entry) {
     _validateShellKey(key);
-    this._ops.push({ type: "prepend", key, entry: String(entry) });
+    if (_diffSecretValue(key, entry)) {
+      this._ops.push({ type: "prepend", key, entry: "********", secret: true });
+    } else {
+      this._ops.push({ type: "prepend", key, entry: String(entry) });
+    }
     return this;
   }
   pathAppend(key, entry) {
     _validateShellKey(key);
-    this._ops.push({ type: "append", key, entry: String(entry) });
+    if (_diffSecretValue(key, entry)) {
+      this._ops.push({ type: "append", key, entry: "********", secret: true });
+    } else {
+      this._ops.push({ type: "append", key, entry: String(entry) });
+    }
     return this;
   }
   render(shellName = "bash") {
     const sh = String(shellName).toLowerCase();
     const lines = [];
+    const ops = this._ops.map((op) => {
+      if (op.type === "unset") return op;
+      const raw = op.type === "set" ? op.value : op.entry;
+      if (op.secret || _diffSecretValue(op.key, raw)) {
+        return op.type === "set" ? { ...op, value: "********" } : { ...op, entry: "********" };
+      }
+      return op;
+    });
     if (sh === "bash" || sh === "sh" || sh === "zsh") {
-      for (const op of this._ops) {
+      for (const op of ops) {
         if (op.type === "set") lines.push("export " + op.key + "=" + _shellSingleQuote(op.value));
         else if (op.type === "unset") lines.push("unset -v " + op.key);
         else if (op.type === "prepend") lines.push("export " + op.key + "=" + _shellSingleQuote(op.entry) + ':"$' + op.key + '"');
@@ -5176,7 +5208,7 @@ export class EnvDiff {
     }
     if (sh === "fish") {
       const fishQuote = (s) => "'" + s.replace(/\\\\/g, "\\\\\\\\").replace(/'/g, "\\\\'") + "'";
-      for (const op of this._ops) {
+      for (const op of ops) {
         if (op.type === "set") lines.push("set -gx " + op.key + " " + fishQuote(op.value));
         else if (op.type === "unset") lines.push("set -eg " + op.key);
         else if (op.type === "prepend") lines.push("set -gx " + op.key + " " + fishQuote(op.entry) + " $" + op.key);
@@ -5186,7 +5218,7 @@ export class EnvDiff {
     }
     if (sh === "pwsh" || sh === "powershell") {
       const psQuote = (s) => "'" + s.replace(/'/g, "''") + "'";
-      for (const op of this._ops) {
+      for (const op of ops) {
         if (op.type === "set") lines.push("$$env:" + op.key + " = " + psQuote(op.value));
         else if (op.type === "unset") lines.push("Remove-Item Env:" + op.key + " -ErrorAction SilentlyContinue");
         else if (op.type === "prepend") lines.push("$$env:" + op.key + " = " + psQuote(op.entry) + " + ';' + $$env:" + op.key);
@@ -5196,7 +5228,7 @@ export class EnvDiff {
     }
     if (sh === "nushell" || sh === "nu") {
       const nuQuote = (s) => '"' + s.replace(/\\\\/g, "\\\\\\\\").replace(/"/g, '\\\\"') + '"';
-      for (const op of this._ops) {
+      for (const op of ops) {
         if (op.type === "set") lines.push("$$env." + op.key + " = " + nuQuote(op.value));
         else if (op.type === "unset") lines.push("hide-env --ignore-errors " + op.key);
         else if (op.type === "prepend") lines.push("$$env." + op.key + " = ($$env." + op.key + " | prepend " + nuQuote(op.entry) + ")");
@@ -5209,7 +5241,22 @@ export class EnvDiff {
 }
 
 export function diff(before, after, shellName = "bash") {
-  const payload = JSON.stringify({ before: before ?? {}, after: after ?? {} });
+  const redactForDiff = (obj, isAfter) => {
+    const out = {};
+    if (!obj || typeof obj !== "object") return out;
+    for (const k of Object.keys(obj)) {
+      const v = obj[k];
+      if (v === undefined) continue;
+      if (_diffSecretValue(k, v)) {
+        if (isAfter) out[k] = "********";
+        else if (!after || typeof after !== "object" || !Object.prototype.hasOwnProperty.call(after, k) || after[k] === undefined) out[k] = "********";
+        continue;
+      }
+      out[k] = v;
+    }
+    return out;
+  };
+  const payload = JSON.stringify({ before: redactForDiff(before ?? {}, false), after: redactForDiff(after ?? {}, true) });
   return globalThis.__vael_op(41, "env", "diff_render", payload, String(shellName ?? "bash"));
 }
 """

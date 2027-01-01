@@ -146,6 +146,16 @@ declare module "vael:dotenv" {
      * @since 0.0.0-alpha.8
      */
     onInvalid?: (invalid: DotenvInvalid) => void;
+
+    /**
+     * VSHP key used to decrypt `# vsh:encrypted secret` entries into the
+     * secret vault on load (string bytes or raw bytes). When omitted, the
+     * `VAEL_SECRET_KEY` env var is used if set; otherwise encrypted
+     * entries stay envelope-only handles.
+     *
+     * @since 0.0.0-alpha.19
+     */
+    key?: string | Uint8Array;
   }
 
   /**
@@ -243,7 +253,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    get(key: string): string | undefined;
+    get(key: string): string | import("vael:secrets").SecretValue | undefined;
 
     /**
      * Check whether `key` is defined in this `DotenvDocument`.
@@ -279,7 +289,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    set(key: string, value: string): this;
+    set(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Remove all assignments matching `key` while preserving surrounding comments
@@ -395,7 +405,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    addVariable(key: string, value: string): this;
+    addVariable(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Append or update an `export KEY=value` assignment.
@@ -413,7 +423,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    addExportedVariable(key: string, value: string): this;
+    addExportedVariable(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Apply every key from `other` into `this` using `set`.
@@ -462,7 +472,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    toObject(): Record<string, string>;
+    toObject(): Record<string, string | import("vael:secrets").SecretValue>;
 
     /**
      * Render this `DotenvDocument` back into dotenv text preserving comments and
@@ -548,7 +558,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function parse(content: string): Record<string, string>;
+  export function parse(content: string, options?: { key?: string | Uint8Array }): Record<string, string | import("vael:secrets").SecretValue>;
 
   /**
    * Parse dotenv `content` into a source-preserving `DotenvDocument`.
@@ -566,7 +576,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function parseDocument(content: string): DotenvDocument;
+  export function parseDocument(content: string, options?: { key?: string | Uint8Array }): DotenvDocument;
 
   /**
    * Serialize a key-value record or `DotenvDocument` into dotenv text.
@@ -586,7 +596,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function stringify(data: Record<string, string | undefined> | DotenvDocument): string;
+  export function stringify(data: Record<string, string | import("vael:secrets").SecretValue | undefined> | DotenvDocument): string;
 
   /**
    * Serialize a `DotenvDocument` into dotenv text.
@@ -660,5 +670,5 @@ declare module "vael:dotenv" {
   export function load(
     source: string | Record<string, string> | DotenvDocument,
     options?: LoadOptions,
-  ): Record<string, string>;
+  ): Record<string, string | import("vael:secrets").SecretValue>;
 }

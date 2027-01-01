@@ -40,6 +40,12 @@
  */
 declare module "vael:win32/cred" {
   /**
+   * NOTE: no native Win32 host ops are wired yet. `isAvailable()`
+   * returns `false` on every platform until a backend exists, and
+   * OS-backed methods throw `VAEL_UNSUPPORTED_PLATFORM`. Pure-JS
+   * parsers and builders in this module remain functional.
+   */
+  /**
    * Windows Credential Manager persistence scope (`CRED_PERSIST_*`).
    * Unrecognized OS values surface as `` `unknown(<raw u32>)` `` and
    * round-trip verbatim on save; they are never silently reported
