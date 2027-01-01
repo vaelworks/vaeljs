@@ -3269,6 +3269,13 @@ function installVaelTelemetry(host, promiseHooks) {
                     out = arrayJoin(stringSplit(out, secret), REDACTED);
                 }
             }
+            try {
+                const op = globalThis.__vael_op;
+                if (typeof op === "function") {
+                    const scrubbed = op(57, "scrub", out);
+                    if (typeof scrubbed === "string") out = scrubbed;
+                }
+            } catch {}
             return out;
         }
 
@@ -3288,6 +3295,16 @@ function installVaelTelemetry(host, promiseHooks) {
     freeze(TelemetryError.prototype);
 
     const defaultRedactor = new SecretRedactor();
+
+    function _telemetrySecretRender(v) {
+        try {
+            const core = globalThis[Symbol.for("vael.internal.secrets")];
+            if (!core || typeof core.render !== "function") return undefined;
+            return core.render(v);
+        } catch {
+            return undefined;
+        }
+    }
 
     function isSensitiveKey(key) {
         const lower = stringToLowerCase(StringCtor(key));
@@ -3325,6 +3342,8 @@ function installVaelTelemetry(host, promiseHooks) {
             out = stripControl(scrubUrlText(out));
             return truncateUtf8(out, MAX_STRING_BYTES);
         }
+        const _secRendered = _telemetrySecretRender(value);
+        if (_secRendered !== undefined) return _secRendered;
         if (typeof value === "bigint") return StringCtor(value);
         if (typeof value === "function" || typeof value === "symbol") return "[TRUNCATED]";
         if (value === null || typeof value !== "object") return value;
@@ -3390,6 +3409,12 @@ function installVaelTelemetry(host, promiseHooks) {
     }
 
     function cleanMessage(message, redactor) {
+        const _secRendered = _telemetrySecretRender(message);
+        if (_secRendered !== undefined) {
+            let out0 = truncateUtf8(_secRendered, MAX_MESSAGE_BYTES);
+            out0 = stripControl(scrubUrlText(out0));
+            return truncateUtf8(out0, MAX_MESSAGE_BYTES);
+        }
         let raw;
         if (typeof message === "string") {
             raw = message;
@@ -10040,9 +10065,20 @@ function installOtel(ops, internals) {
     function truncatedMarker() {
         return "[TRUNCATED]";
     }
+    function _exportSecretRender(v) {
+        try {
+            const core = globalThis[Symbol.for("vael.internal.secrets")];
+            if (!core || typeof core.render !== "function") return undefined;
+            return core.render(v);
+        } catch {
+            return undefined;
+        }
+    }
     function scrubExportValue(value, depth, budget, seen) {
         if (depth > 5) return truncatedMarker();
         if (value === null) return null;
+        const _secRendered0 = _exportSecretRender(value);
+        if (_secRendered0 !== undefined) return _secRendered0;
         const kind = typeof value;
         if (kind === "string") {
             budget.bytes += mathMin(value.length, 16 * 1024);

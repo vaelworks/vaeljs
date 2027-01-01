@@ -61,6 +61,16 @@ function _isProxy(v) {
   return false;
 }
 
+function _secretRenderT(v) {
+  try {
+    const core = globalThis[Symbol.for("vael.internal.secrets")];
+    if (!core || typeof core.render !== "function") return undefined;
+    return core.render(v);
+  } catch {
+    return undefined;
+  }
+}
+
 function _validateString(val, label) {
   if (typeof val !== "string" || _hasUnpairedSurrogate(val)) {
     throw _tmplError("INVALID_DATA", label + " must be a valid UTF-8 string");
@@ -136,6 +146,8 @@ function _validateDataValue(val, seen, budget) {
   if (_isProxy(val) || _compiledBrand.has(val) || _setBrand.has(val)) {
     throw _tmplError("INVALID_DATA", "Exotic object not allowed in template data");
   }
+  const _secRendered = _secretRenderT(val);
+  if (_secRendered !== undefined) return _secRendered;
   const tag = Object.prototype.toString.call(val);
   if (tag !== "[object Object]" && tag !== "[object Array]") {
     throw _tmplError("INVALID_DATA", "Unsupported object in template data: " + tag);
@@ -5412,6 +5424,22 @@ export class SecretValue {
       throw _invalid("SecretValue requires a scalar value");
     }
     _wmSet(_secretStore, this, value === null ? "null" : _StringCtor(value));
+    try {
+      const _sc = globalThis[Symbol.for("vael.internal.secrets")];
+      if (_sc && typeof _sc.adoptExternal === "function") _sc.adoptExternal(this);
+    } catch {}
+  }
+  toSecretValue() {
+    if (!_wmHas(_secretStore, this)) throw _invalid("Illegal invocation on SecretValue");
+    const core = globalThis[Symbol.for("vael.internal.secrets")];
+    if (!core || typeof core.makeSecret !== "function") throw _invalid("vael:secrets unavailable in this runtime");
+    const bytes = new TextEncoder().encode(_wmGet(_secretStore, this));
+    try {
+      const res = JSON.parse(String(globalThis.__vael_op(57, "seal_b64", core.toB64(bytes), "vael:config", "", "[]")));
+      return core.makeSecret(res.id, res.cap, "vael:config", null, []);
+    } finally {
+      bytes.fill(0);
+    }
   }
   expose() {
     if (!_wmHas(_secretStore, this)) throw _invalid("Illegal invocation on SecretValue");

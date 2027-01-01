@@ -4455,6 +4455,66 @@ function __parseDsn(dsn) {
 function __redactDsn(dsn) {
   return __StringCtor(__vaelOp(26, "redact", __StringCtor(dsn)));
 }
+function __secretCoreDb() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch (e) { return null; }
+}
+function __isSecretDb(v) {
+  const c = __secretCoreDb();
+  return Boolean(c && typeof c.isSecretOrExpr === "function" && c.isSecretOrExpr(v));
+}
+const __DB_SECRET_FIELDS = ["password", "passwd", "pwd", "dsn", "url", "connectionString", "connection_string", "secret", "apiKey", "api_key", "token", "authToken"];
+function __resolveDbObjectSecrets(obj) {
+  if (!obj || typeof obj !== "object" || __isArrayFn(obj) || __adapterIsProxy(obj)) return obj;
+  let changed = false;
+  const out = { __proto__: null };
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    let v = obj[k];
+    if (__DB_SECRET_FIELDS.indexOf(k) !== -1 && __isSecretDb(v)) {
+      const c = __secretCoreDb();
+      v = c.plainTextOf(v);
+      changed = true;
+    } else if (k === "options" && v && typeof v === "object" && !__isArrayFn(v) && !__adapterIsProxy(v)) {
+      const resolvedOptions = __resolveDbObjectSecretsShallow(v);
+      if (resolvedOptions !== v) { v = resolvedOptions; changed = true; }
+    }
+    out[k] = v;
+  }
+  return changed ? out : obj;
+}
+function __resolveDbObjectSecretsShallow(obj) {
+  let changed = false;
+  const out = { __proto__: null };
+  const keys = Object.keys(obj);
+  for (let i = 0; i < keys.length; i++) {
+    const k = keys[i];
+    let v = obj[k];
+    if (__DB_SECRET_FIELDS.indexOf(k) !== -1 && __isSecretDb(v)) {
+      const c = __secretCoreDb();
+      v = c.plainTextOf(v);
+      changed = true;
+    }
+    out[k] = v;
+  }
+  return changed ? out : obj;
+}
+function __resolveDbConfigSecrets(config) {
+  if (!config || typeof config !== "object" || __isArrayFn(config) || __adapterIsProxy(config)) return config;
+  return __resolveDbObjectSecrets(config);
+}
+function __resolveSecretTextDb(v) {
+  const c = __secretCoreDb();
+  if (!c || typeof c.plainTextOf !== "function") throw __adapterError("CONFIG", "secret unavailable");
+  return c.plainTextOf(v);
+}
+function __scrubDbErrorText(text) {
+  try {
+    const scrubbed = globalThis.__vael_op(57, "scrub", __StringCtor(text));
+    if (typeof scrubbed === "string") return scrubbed;
+  } catch (e) {}
+  try { return __redactDsn(__StringCtor(text)); } catch (e) { return __StringCtor(text); }
+}
 function __parseMigrationFilename(name) {
   const raw = __StringCtor(name);
   if (
@@ -12527,6 +12587,13 @@ function installVaelDb(host) {
 
     async function open(config) {
         restoreTrackedPromiseCtor();
+        try {
+            config = __resolveDbConfigSecrets(config);
+        } catch (e) {
+            const msg = __StringCtor(e && e.message ? e.message : e);
+            if (msg.indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+            throw new DbError("CONFIG", __scrubDbErrorText(msg));
+        }
         if (config !== null && typeof config === "object" && !opIsProxy(config) && !dbIsArray(config)) {
             if (dbHasOwn(config, "provider")) {
                 const meta = providerMetaFrom(readConfigDataField(config, "provider"));
@@ -13301,8 +13368,74 @@ function __migDsnToConfig(dsn) {
   }
   return cfg;
 }
+function __migSecretCore() {
+  try { return globalThis[Symbol.for("vael.internal.secrets")]; } catch (e) { return null; }
+}
+function __migIsSecret(v) {
+  const c = __migSecretCore();
+  return Boolean(c && typeof c.isSecretOrExpr === "function" && c.isSecretOrExpr(v));
+}
+function __migScrubErr(text) {
+  try {
+    const scrubbed = globalThis.__vael_op(57, "scrub", __StringCtor(text));
+    if (typeof scrubbed === "string") return scrubbed;
+  } catch (e) {}
+  return __StringCtor(text);
+}
+function __migResolveConfigSecrets(config) {
+  if (!config || typeof config !== "object" || __StringCtor(config) === "") return config;
+  const fields = ["password", "passwd", "pwd", "dsn", "url", "connectionString", "connection_string", "secret", "apiKey", "api_key", "token", "authToken"];
+  let changed = false;
+  const out = { __proto__: null };
+  for (const k of Object.keys(config)) {
+    let v = config[k];
+    if (fields.indexOf(k) !== -1 && __migIsSecret(v)) {
+      v = __migSecretCore().plainTextOf(v);
+      changed = true;
+    } else if (k === "options" && v && typeof v === "object" && !Array.isArray(v)) {
+      let ochanged = false;
+      const oout = { __proto__: null };
+      for (const ok of Object.keys(v)) {
+        let ov = v[ok];
+        if (fields.indexOf(ok) !== -1 && __migIsSecret(ov)) {
+          ov = __migSecretCore().plainTextOf(ov);
+          ochanged = true;
+        }
+        oout[ok] = ov;
+      }
+      if (ochanged) { v = oout; changed = true; }
+    }
+    out[k] = v;
+  }
+  return changed ? out : config;
+}
 function __migConvertTarget(target) {
   if (typeof target === "string") return __migDsnToConfig(target);
+  if (__migIsSecret(target)) {
+    let text;
+    try {
+      text = __migSecretCore().plainTextOf(target);
+    } catch (e) {
+      const msg = __StringCtor(e && e.message ? e.message : e);
+      if (msg.indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+      throw new __DbDbError("CONFIG", "invalid DSN: " + __migScrubErr(msg));
+    }
+    try {
+      return __migDsnToConfig(text);
+    } catch (e) {
+      const msg = __StringCtor(e && e.message ? e.message : e);
+      throw new __DbDbError((e && e.code) || "CONFIG", __migScrubErr(msg));
+    }
+  }
+  if (target && typeof target === "object") {
+    try {
+      return __migResolveConfigSecrets(target);
+    } catch (e) {
+      const msg = __StringCtor(e && e.message ? e.message : e);
+      if (msg.indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+      throw new __DbDbError("CONFIG", __migScrubErr(msg));
+    }
+  }
   return target;
 }
 

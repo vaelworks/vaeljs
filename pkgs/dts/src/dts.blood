@@ -6814,6 +6814,14 @@ declare module "vael:config" {
      * @since 0.0.0-alpha.19
      */
     toJSON(): "[REDACTED]";
+    /**
+     * Seal this value into the host vault and return the canonical
+     * `vael:secrets` `SecretValue` handle. The `"[REDACTED]"` mask is
+     * unchanged.
+     *
+     * @since 0.0.0-alpha.19
+     */
+    toSecretValue(): import("vael:secrets").SecretValue;
   }
 
   /** Context passed to a custom provider's `load`/`loadSync`. @since 0.0.0-alpha.19 */
@@ -9901,7 +9909,7 @@ declare module "vael:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function encrypt(
-    key: Uint8Array,
+    key: Uint8Array | import("vael:secrets").SecretValue,
     plaintext: Uint8Array,
     associatedData?: Uint8Array,
   ): Uint8Array;
@@ -9937,7 +9945,7 @@ declare module "vael:crypto" {
    * @since 0.0.0-alpha.0
    */
   export function decrypt(
-    key: Uint8Array,
+    key: Uint8Array | import("vael:secrets").SecretValue,
     envelope: Uint8Array,
     associatedData?: Uint8Array,
   ): Uint8Array;
@@ -10058,7 +10066,7 @@ declare module "vael:crypto" {
    * ```
    * @since 0.0.0-alpha.0
    */
-  export function createHmac(algorithm: HmacAlgorithm, key: Uint8Array | string): Hash;
+  export function createHmac(algorithm: HmacAlgorithm, key: Uint8Array | string | import("vael:secrets").SecretValue): Hash;
 
   /**
    * Compute a one-shot SHA-2 digest on the bounded worker pool (max 64 pending
@@ -10134,7 +10142,7 @@ declare module "vael:crypto" {
    */
   export function hmacAsync(
     algorithm: HmacAlgorithm,
-    key: Uint8Array | string,
+    key: Uint8Array | string | import("vael:secrets").SecretValue,
     data: Uint8Array | string,
   ): Promise<Uint8Array>;
 
@@ -10152,10 +10160,28 @@ declare module "vael:crypto" {
    */
   export function hmacAsync(
     algorithm: HmacAlgorithm,
-    key: Uint8Array | string,
+    key: Uint8Array | string | import("vael:secrets").SecretValue,
     data: Uint8Array | string,
     encoding: DigestEncoding,
   ): Promise<string>;
+
+  /**
+   * One-shot HMAC-SHA-256. A `SecretValue` key is decrypted, executed,
+   * and zeroized host-side (op 59) without reaching the JS heap.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function hmacSha256(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string): Uint8Array;
+  export function hmacSha256(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string, encoding: DigestEncoding): string;
+
+  /**
+   * One-shot HMAC-SHA-512. A `SecretValue` key is decrypted, executed,
+   * and zeroized host-side (op 59) without reaching the JS heap.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function hmacSha512(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string): Uint8Array;
+  export function hmacSha512(key: Uint8Array | string | import("vael:secrets").SecretValue, data: Uint8Array | string, encoding: DigestEncoding): string;
 
   /**
    * Synchronously derive key material using PBKDF2-HMAC-SHA2.
@@ -10484,7 +10510,7 @@ declare module "vael:crypto" {
    */
   export function blake3DeriveKey(
     context: string,
-    keyMaterial: Uint8Array | string,
+    keyMaterial: Uint8Array | string | import("vael:secrets").SecretValue,
     options?: Blake3Options,
   ): Uint8Array;
 
@@ -29297,7 +29323,7 @@ declare module "vael:fetch" {
      *
      * @since 0.0.0-alpha.2
      */
-    headers?: Record<string, string> | ReadonlyArray<readonly [string, string]>;
+    headers?: Record<string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | ReadonlyArray<string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr>> | ReadonlyArray<readonly [string, string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr | ReadonlyArray<string | import("vael:secrets").SecretValue | import("vael:secrets").SecretExpr>]>;
 
     /**
      * Query parameters safely URL-encoded and appended to the request URL.
@@ -29365,6 +29391,15 @@ declare module "vael:fetch" {
 
     /** Follow `https:` to `http:` redirects. Default `false`. */
     allowInsecureRedirects?: boolean;
+
+    /**
+     * Permit sending secret-bearing headers over plaintext `http://`
+     * (default `false`; loopback hosts are always permitted). Secret
+     * headers are decrypted host-side and never materialize in JS.
+     *
+     * @since 0.0.0-alpha.19
+     */
+    allowInsecureHttp?: boolean;
 
     /** Bounded idle pool and a 30s SSRF-filtered DNS cache. Default `false`. */
     keepAlive?: boolean;
@@ -57994,6 +58029,13 @@ declare module "vael:secrets" {
   export function secretBasicAuth(user: string | SecretValue, pass: string | SecretValue): SecretExpr;
   /** Whether a value is a `SecretValue` handle. */
   export function isSecret(v: unknown): v is SecretValue;
+  /**
+   * Converts a value (including a `vael:config` `SecretValue`) into a
+   * host-vault `SecretValue`; vault-backed secrets pass through.
+   *
+   * @since 0.0.0-alpha.19
+   */
+  export function toSecretValue(v: unknown): SecretValue;
   /** Whether a value is a `SecretExpr`. */
   export function isSecretExpr(v: unknown): v is SecretExpr;
   /** Runs `fn` with the decrypted bytes, zeroizing them afterwards. */
@@ -58030,6 +58072,7 @@ declare module "vael:secrets" {
     secretBasicAuth: typeof secretBasicAuth;
     isSecret: typeof isSecret;
     isSecretExpr: typeof isSecretExpr;
+    toSecretValue: typeof toSecretValue;
     withPlaintext: typeof withPlaintext;
     useSecret: typeof useSecret;
     scrub: typeof scrub;
