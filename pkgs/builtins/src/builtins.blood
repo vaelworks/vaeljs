@@ -160,6 +160,8 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       isRevoked() {
         const info = _store.get(this);
         if (!info) return true;
+        if (_cleared.has(this) || _clearedInfos.has(info)) return true;
+        if (info.envelope && !(Number(info.id) > 0)) return false;
         try { return _op57("meta", info.id) === ""; } catch { return true; }
       }
       revoke() {
@@ -291,12 +293,13 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
       fromB64: _fromB64,
       toB64: _toB64,
     };
+    Object.freeze(_core);
     Object.defineProperty(globalThis, _sym, {
       __proto__: null,
       value: _core,
       writable: false,
       enumerable: false,
-      configurable: true,
+      configurable: false,
     });
   } catch {}
 })();
@@ -312,8 +315,7 @@ pub const BOOTSTRAP_CONSOLE_JS: str = """
           if (typeof scrubbed === "string") t = scrubbed;
         }
       } catch {}
-      const _sink = globalThis[Symbol.for("vael.internal.writeRaw")] || _raw;
-      return _sink(stream, t);
+      return _raw(stream, t);
     };
     _wrapped.__vaelSecretScrub = true;
     globalThis.__vael_write = _wrapped;

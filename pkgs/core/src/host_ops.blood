@@ -1552,16 +1552,22 @@ pub fn vael_core_host_op_cb(perm_slot: u64, raw_info: std.ffi.MutPtr<u8>) -> i32
                     defer a1.close()
                     let key = a1.as_str()?
                     if check_perm(perms, "env", key) is .Some(msg) { info.set_error(msg); return -1i32 }
-                    let v = std.sys.Env.var(key) ?? ""
-                    let r = info.new_string(v)?
-                    defer r.close()
-                    info.set_return(r)
+                    if host_env_key_masked(perm_slot, key.clone()) {
+                        let r = info.new_string("")?
+                        defer r.close()
+                        info.set_return(r)
+                    } else {
+                        let v = std.sys.Env.var(key) ?? ""
+                        let r = info.new_string(v)?
+                        defer r.close()
+                        info.set_return(r)
+                    }
                 } else if op_id == 12 {
                     let a1 = info.arg(1u32)?
                     defer a1.close()
                     let key = a1.as_str()?
                     if check_perm(perms, "env", key) is .Some(msg) { info.set_error(msg); return -1i32 }
-                    let ok = std.sys.Env.var(key).is_some()
+                    let ok = std.sys.Env.var(key).is_some() && !host_env_key_masked(perm_slot, key.clone())
                     let r = info.new_bool(ok)?
                     defer r.close()
                     info.set_return(r)
@@ -3730,6 +3736,17 @@ priv fn load_secret_vault(perm_slot: u64) -> Option<vaeljs.secrets.SecretVault> 
     vaeljs.secrets.SecretVault.from_record(blob)
 }
 
+/// Whether host env reads must hide `key`: it is secret-marked in the
+/// slot vault or was ever sealed as a secret env var (masked keys
+/// survive `delete_entry` / `clear_all` / unmarking), so raw host env
+/// ops never return its plaintext OS env value.
+priv fn host_env_key_masked(perm_slot: u64, key: str) -> bool needs { HostOps } {
+    match load_secret_vault(perm_slot) {
+        .Some(v) => v.is_masked_env_key(key),
+        .None => false,
+    }
+}
+
 /// Loads the slot's vault, creating (but not yet persisting) a fresh one
 /// when none exists. Mutable ops persist via `save_secret_vault`.
 priv fn load_or_new_secret_vault(perm_slot: u64) -> Option<vaeljs.secrets.SecretVault> needs { HostOps, std.sys.Random } {
@@ -3754,7 +3771,9 @@ priv fn save_secret_vault(perm_slot: u64, v: vaeljs.secrets.SecretVault) -> bool
     let rec = v.to_record()
     let buf = std.bytes.Bytes.with_capacity(rec.len())
     buf.push_str(rec.clone())
-    HostOps.perm_store_replace(cfg.secret_vault_slot, buf.view_of()) == 0i32
+    let ok = HostOps.perm_store_replace(cfg.secret_vault_slot, buf.view_of()) == 0i32
+    zeroize_host_bytes(mut buf)
+    ok
 }
 
 /// Scrubs output text through the slot vault (fast path: no vault or no
@@ -3778,13 +3797,9 @@ priv fn scrub_spawn_bytes(perm_slot: u64, data: [u8]) -> std.bytes.Bytes needs {
             if v.count() == 0u64 {
                 return copy_slice_bytes(data)
             }
-            let text = std.text.from_utf8_slice(data) catch {
-                std.Malformed { .. } => return copy_slice_bytes(data),
-            }
-            let scrubbed = v.scrub_text(text)
-            let b = std.bytes.Bytes.with_capacity(scrubbed.len())
-            b.push_str(scrubbed.clone())
-            b
+            // Byte-level scrubbing: never returns unscrubbed bytes, even
+            // for invalid UTF-8 output or non-UTF-8 secrets.
+            v.scrub_bytes(data)
         }
         .None => copy_slice_bytes(data),
     }
@@ -3808,22 +3823,21 @@ priv fn resolve_env_descriptor(v: vaeljs.secrets.SecretVault, val: str) -> Optio
         .Ok(b) => b,
         .Err(e) => return .None,
     }
-    let text = plain.to_str() catch {
-        std.Malformed { .. } => return .None,
+    let text = match (try plain.to_str()) {
+        .Ok(t) => t,
+        .Err(e) => {
+            zeroize_host_bytes(mut plain)
+            return .None
+        },
     }
+    zeroize_host_bytes(mut plain)
     .Some(text)
 }
 
 /// Substitutes decrypted values into child env items: descriptor values and
 /// `"********"` placeholders for secret-marked keys are replaced host-side.
 priv fn resolve_secret_env_items(perm_slot: u64, move items: Vec<str>) -> Vec<str> needs { HostOps } {
-    let v = match load_secret_vault(perm_slot) {
-        .Some(x) => x,
-        .None => return items,
-    }
-    if v.count() == 0u64 {
-        return items
-    }
+    let v_opt = load_secret_vault(perm_slot)
     let out = Vec.new<str>()
     for i in 0..items.len() {
         let item = items[i].clone()
@@ -3836,19 +3850,19 @@ priv fn resolve_secret_env_items(perm_slot: u64, move items: Vec<str>) -> Vec<st
         let key = slice_copy(item.clone(), 0u64, eq)
         let val = slice_copy(item.clone(), eq + 1u64, item.len())
         if val.starts_with("{\"__vael_secret_id\"") {
-            match resolve_env_descriptor(v, val.clone()) {
-                .Some(plain) => out.push("$key=$plain"),
-                .None => out.push(item.clone()),
+            // Only explicit `{__vael_secret_id, __vael_secret_cap}`
+            // descriptors resolve to plaintext. A descriptor that
+            // cannot be verified is omitted entirely: the raw JSON is
+            // never forwarded into the child env, and a bare
+            // `"********"` mask is forwarded literally (never
+            // auto-decrypted into the secret).
+            let resolved: Option<str> = match v_opt {
+                .Some(v) => resolve_env_descriptor(v, val.clone()),
+                .None => .None,
             }
-        } else if val == vaeljs.secrets.REDACTED_MASK && v.is_env_secret(key.clone()) {
-            match v.open_env(key.clone()) {
-                .Some(opened) => {
-                    let plain = opened
-                    let text = plain.to_str() ?? ""
-                    zeroize_host_bytes(mut plain)
-                    out.push("$key=$text")
-                }
-                .None => out.push(item.clone()),
+            match resolved {
+                .Some(plain) => out.push("$key=$plain"),
+                .None => {}
             }
         } else {
             out.push(item.clone())
@@ -3927,7 +3941,7 @@ priv fn secret_error_text(e: vaeljs.secrets.SecretError) -> str {
 /// Resolves VSHP key material for host sub-ops: explicit base64 key bytes
 /// first, then the `VAEL_SECRET_KEY` host env var (UTF-8 bytes), then the
 /// slot vault's own key material. Returns `.None` on malformed base64.
-priv fn resolve_vshp_key(perm_slot: u64, key_b64: str) -> Option<std.bytes.Bytes> needs { HostOps, std.sys.Env, std.sys.Random } {
+priv fn resolve_vshp_key(perm_slot: u64, perms: vaeljs.module_policy.Permissions, key_b64: str) -> Option<std.bytes.Bytes> needs { HostOps, std.sys.Env, std.sys.Random } {
     if !key_b64.is_empty() {
         let raw = std.bytes.Bytes.with_capacity(key_b64.len())
         raw.push_str(key_b64.clone())
@@ -3935,6 +3949,11 @@ priv fn resolve_vshp_key(perm_slot: u64, key_b64: str) -> Option<std.bytes.Bytes
             std.Malformed { .. } => return .None,
         }
         return .Some(std.bytes.Bytes.from_vec(move decoded))
+    }
+    // Reading the `VAEL_SECRET_KEY` host env var is env-permission
+    // gated: a runtime denied env access must never fall back to it.
+    if check_perm(perms, "env", "VAEL_SECRET_KEY").is_some() {
+        return .None
     }
     let env_key = std.sys.Env.var("VAEL_SECRET_KEY") ?? ""
     if !env_key.is_empty() {
@@ -3969,11 +3988,15 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                 raw.push_str(plain_s.clone())
                 let decoded = std.enc.base64_decode_vec(raw.view_of(), std.enc.Base64.Standard) catch {
                     std.Malformed { .. } => {
+                        zeroize_host_bytes(mut raw)
                         info.set_error("invalid base64 plaintext")
                         return -1i32
                     }
                 }
-                plain.push_bytes(decoded.view_of())
+                let decoded_b = std.bytes.Bytes.from_vec(move decoded)
+                plain.push_bytes(decoded_b.view_of())
+                zeroize_host_bytes(mut decoded_b)
+                zeroize_host_bytes(mut raw)
             } else {
                 plain.push_str(plain_s.clone())
             }
@@ -3983,6 +4006,7 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             let env_key: Option<str> = if env_key_s.is_empty() { .None } else { .Some(env_key_s.clone()) }
             let (id, cap) = v.seal(plain.view_of(), label.clone(), env_key, hosts) catch {
                 e => {
+                    zeroize_host_bytes(mut plain)
                     info.set_error(std.text.show(e))
                     return -1i32
                 }
@@ -4000,12 +4024,14 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                 }
             }
             let key = secret_arg_str(info, 2u32)?
+            if check_perm(perms, "env", key.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             let value_s = secret_arg_str(info, 3u32)?
             let hosts = parse_hosts_json(secret_arg_str(info, 4u32)?)
             let value = std.bytes.Bytes.with_capacity(value_s.len())
             value.push_str(value_s.clone())
             let (id, cap) = v.mark_env_secret(key.clone(), value.view_of(), hosts) catch {
                 e => {
+                    zeroize_host_bytes(mut value)
                     info.set_error(std.text.show(e))
                     return -1i32
                 }
@@ -4016,6 +4042,7 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             return secret_return_json(info, json.clone())?
         } else if sub == "get_env_secret" {
             let key = secret_arg_str(info, 2u32)?
+            if check_perm(perms, "env", key.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             let v = match load_secret_vault(perm_slot) {
                 .Some(x) => x,
                 .None => return secret_return_json(info, "")?,
@@ -4029,12 +4056,14 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             }
         } else if sub == "is_env_secret" {
             let key = secret_arg_str(info, 2u32)?
+            if check_perm(perms, "env", key.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             let found = match load_secret_vault(perm_slot) {
                 .Some(v) => v.is_env_secret(key.clone()),
                 .None => false,
             }
             return secret_return_json(info, if found { "1" } else { "0" })?
         } else if sub == "list_env_secrets" {
+            if check_perm(perms, "env", "*") is .Some(msg) { info.set_error(msg); return -1i32 }
             let v = match load_secret_vault(perm_slot) {
                 .Some(x) => x,
                 .None => return secret_return_json(info, "[]")?,
@@ -4050,6 +4079,7 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             return secret_return_json(info, b.to_str() ?? "[]")?
         } else if sub == "unmark_env" {
             let key = secret_arg_str(info, 2u32)?
+            if check_perm(perms, "env", key.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             let v = match load_or_new_secret_vault(perm_slot) {
                 .Some(x) => x,
                 .None => return secret_return_json(info, "0")?,
@@ -4064,6 +4094,7 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             }
             let cap = secret_arg_str(info, 3u32)?
             let key = secret_arg_str(info, 4u32)?
+            if check_perm(perms, "env", key.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             let v = match load_or_new_secret_vault(perm_slot) {
                 .Some(x) => x,
                 .None => return secret_return_json(info, "0")?,
@@ -4160,7 +4191,10 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             }
         } else if sub == "fs_write_secret" {
             let path = secret_arg_str(info, 2u32)?
-            if check_perm(perms, "write", path.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
+            // Canonicalize before the write-permission check so a
+            // symlinked parent or target cannot escape the allow-list.
+            let canon_path = canonicalize_write_path(path.clone())
+            if check_perm(perms, "write", canon_path.clone()) is .Some(msg) { info.set_error(msg); return -1i32 }
             let id = match secret_arg_id(info, 3u32)? {
                 .Some(n) => n,
                 .None => {
@@ -4176,6 +4210,17 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
             } else {
                 false
             }
+            let create_new = if info.argc() >= 7u32 {
+                let a6 = info.arg(6u32)?
+                defer a6.close()
+                a6.as_bool()?
+            } else {
+                false
+            }
+            if create_new && append {
+                info.set_error("createNew and append cannot both be true")
+                return -1i32
+            }
             let v = match load_secret_vault(perm_slot) {
                 .Some(x) => x,
                 .None => {
@@ -4190,10 +4235,15 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                 }
             }
             let plain = opened
-            let existed = std.sys.Fs.exists(path.clone()) catch {
+            let existed = std.sys.Fs.exists(canon_path.clone()) catch {
                 std.sys.IoError { .. } => false,
             }
-            let fd = std.sys.Fs.open(path.clone(), if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }) catch {
+            if create_new && existed {
+                zeroize_host_bytes(mut plain)
+                info.set_error("VAEL_FS_ALREADY_EXISTS: file already exists")
+                return -1i32
+            }
+            let fd = std.sys.Fs.open(canon_path.clone(), if append { std.sys.OpenHow.Append } else { std.sys.OpenHow.Truncate }) catch {
                 std.sys.IoError { .. } => {
                     zeroize_host_bytes(mut plain)
                     info.set_error("I/O error writing secret file")
@@ -4209,9 +4259,9 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                 }
             }
             zeroize_host_bytes(mut plain)
-            if !existed && !append {
+            if !existed {
                 provide { vaeljs.os_native.Native } {
-                    let chmod_res = try vaeljs.os_native.chmod_path(path.clone(), 0o600u32)
+                    let chmod_res = try vaeljs.os_native.chmod_path(canon_path.clone(), 0o600u32)
                     match chmod_res {
                         .Ok(_) => {}
                         .Err(e) => std.sys.Stdio.eprintln("vjs: secret fs_write chmod 0o600 failed (best effort)"),
@@ -4249,9 +4299,24 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                 }
             }
             let plain = std.bytes.Bytes.from_vec(move plain_vec)
-            let payload_type = (parse_u64_decimal_str(secret_arg_str(info, 3u32)?) ?? 1u64).to_u8()
+            zeroize_host_bytes(mut raw_plain)
+            // Validate every numeric field as u64 BEFORE narrowing, so
+            // out-of-range values cannot wrap into valid-looking ones.
+            let payload_parsed = parse_u64_decimal_str(secret_arg_str(info, 3u32)?) ?? 1u64
+            let kdf_parsed = parse_u64_decimal_str(secret_arg_str(info, 5u32)?) ?? 1u64
+            let iter_parsed = parse_u64_decimal_str(secret_arg_str(info, 6u32)?) ?? 0u64
+            let chunk_parsed = parse_u64_decimal_str(secret_arg_str(info, 7u32)?) ?? 0u64
+            if payload_parsed > 255u64 || kdf_parsed > 255u64 || iter_parsed > 10000000u64 || chunk_parsed > vaeljs.secrets.MAX_SECRET_BYTES {
+                zeroize_host_bytes(mut plain)
+                info.set_error("invalid VSHP parameters")
+                return -1i32
+            }
+            let payload_type = payload_parsed.to_u8()
+            let kdf = if kdf_parsed == 0u64 { 1u8 } else { kdf_parsed.to_u8() }
+            let iterations = iter_parsed.to_u32()
+            let chunk_size = chunk_parsed.to_u32()
             let key_b64 = secret_arg_str(info, 4u32)?
-            let key_bytes = match resolve_vshp_key(perm_slot, key_b64.clone()) {
+            let key_bytes = match resolve_vshp_key(perm_slot, perms, key_b64.clone()) {
                 .Some(k) => k,
                 .None => {
                     zeroize_host_bytes(mut plain)
@@ -4259,10 +4324,6 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                     return -1i32
                 }
             }
-            let kdf_parsed = parse_u64_decimal_str(secret_arg_str(info, 5u32)?) ?? 1u64
-            let kdf = if kdf_parsed == 0u64 { 1u8 } else { kdf_parsed.to_u8() }
-            let iterations = (parse_u64_decimal_str(secret_arg_str(info, 6u32)?) ?? 0u64).to_u32()
-            let chunk_size = (parse_u64_decimal_str(secret_arg_str(info, 7u32)?) ?? 0u64).to_u32()
             let envelope = vaeljs.secrets.vshp_protect(plain.view_of(), payload_type, key_bytes.view_of(), kdf, iterations, chunk_size) catch {
                 e => {
                     zeroize_host_bytes(mut plain)
@@ -4284,9 +4345,10 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                     return -1i32
                 }
             }
+            zeroize_host_bytes(mut raw_env)
             let envelope = std.bytes.Bytes.from_vec(move env_vec)
             let key_b64 = secret_arg_str(info, 3u32)?
-            let key_bytes = match resolve_vshp_key(perm_slot, key_b64.clone()) {
+            let key_bytes = match resolve_vshp_key(perm_slot, perms, key_b64.clone()) {
                 .Some(k) => k,
                 .None => {
                     info.set_error("invalid VSHP key")
@@ -4316,9 +4378,10 @@ priv fn host_op_secret(info: vaeljs.v8.CallInfo, perms: vaeljs.module_policy.Per
                     return -1i32
                 }
             }
+            zeroize_host_bytes(mut raw_env)
             let envelope = std.bytes.Bytes.from_vec(move env_vec)
             let key_b64 = secret_arg_str(info, 3u32)?
-            let key_bytes = match resolve_vshp_key(perm_slot, key_b64.clone()) {
+            let key_bytes = match resolve_vshp_key(perm_slot, perms, key_b64.clone()) {
                 .Some(k) => k,
                 .None => {
                     info.set_error("invalid VSHP key")

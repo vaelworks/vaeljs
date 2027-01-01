@@ -3963,6 +3963,7 @@ export const env = new Proxy({}, {
     if (!_isValidEnvKey(prop)) return true;
     const _core = _secretCoreP();
     if (_core && _core.isSecret(value)) {
+      _core.assertNotCleared(value);
       const _info = _core.info(value);
       try { _op57P("mark_env_ref", _info.id, _info.cap, String(prop)); } catch {}
       _SetAdd.call(_trackedKeys, prop);
@@ -3972,6 +3973,7 @@ export const env = new Proxy({}, {
     const scrubbed = _scrubEnvValue(value);
     if (scrubbed === null) return true;
     _envSetRaw(prop, scrubbed);
+    try { _op57P("unmark_env", prop); } catch {}
     return true;
   },
   deleteProperty(_t, prop) {
@@ -3986,6 +3988,7 @@ export const env = new Proxy({}, {
     if (_isValidEnvKey(prop)) {
       const _core = _secretCoreP();
       if (_core && _core.isSecret(desc.value)) {
+        _core.assertNotCleared(desc.value);
         const _info = _core.info(desc.value);
         try { _op57P("mark_env_ref", _info.id, _info.cap, String(prop)); } catch {}
         _SetAdd.call(_trackedKeys, prop);
@@ -3993,6 +3996,7 @@ export const env = new Proxy({}, {
       } else {
         const scrubbed = _scrubEnvValue(desc.value);
         if (scrubbed !== null) _envSetRaw(prop, scrubbed);
+        try { _op57P("unmark_env", prop); } catch {}
       }
     }
     return true;
@@ -6364,7 +6368,8 @@ export function writeFileSync(path, data, opts) {
     if (_secCore && _secCore.isSecret(data)) {
       const _info = _secCore.info(data);
       const _append = Boolean(opts && (opts.flag === "a" || opts.append));
-      globalThis.__vael_op(57, "fs_write_secret", _pathStr(path), _info.id, _info.cap, _append);
+      const _createNew = Boolean(opts && opts.flag === "wx");
+      globalThis.__vael_op(57, "fs_write_secret", _pathStr(path), _info.id, _info.cap, _append, _createNew);
       return;
     }
   } catch (_secErr) {

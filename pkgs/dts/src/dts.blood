@@ -18542,7 +18542,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    get(key: string): string | undefined;
+    get(key: string): string | import("vael:secrets").SecretValue | undefined;
 
     /**
      * Check whether `key` is defined in this `DotenvDocument`.
@@ -18578,7 +18578,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    set(key: string, value: string): this;
+    set(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Remove all assignments matching `key` while preserving surrounding comments
@@ -18694,7 +18694,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    addVariable(key: string, value: string): this;
+    addVariable(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Append or update an `export KEY=value` assignment.
@@ -18712,7 +18712,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    addExportedVariable(key: string, value: string): this;
+    addExportedVariable(key: string, value: string | import("vael:secrets").SecretValue): this;
 
     /**
      * Apply every key from `other` into `this` using `set`.
@@ -18761,7 +18761,7 @@ declare module "vael:dotenv" {
      * ```
      * @since 0.0.0-alpha.8
      */
-    toObject(): Record<string, string>;
+    toObject(): Record<string, string | import("vael:secrets").SecretValue>;
 
     /**
      * Render this `DotenvDocument` back into dotenv text preserving comments and
@@ -18847,7 +18847,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function parse(content: string): Record<string, string>;
+  export function parse(content: string, options?: { key?: string | Uint8Array }): Record<string, string | import("vael:secrets").SecretValue>;
 
   /**
    * Parse dotenv `content` into a source-preserving `DotenvDocument`.
@@ -18865,7 +18865,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function parseDocument(content: string): DotenvDocument;
+  export function parseDocument(content: string, options?: { key?: string | Uint8Array }): DotenvDocument;
 
   /**
    * Serialize a key-value record or `DotenvDocument` into dotenv text.
@@ -18885,7 +18885,7 @@ declare module "vael:dotenv" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function stringify(data: Record<string, string | undefined> | DotenvDocument): string;
+  export function stringify(data: Record<string, string | import("vael:secrets").SecretValue | undefined> | DotenvDocument): string;
 
   /**
    * Serialize a `DotenvDocument` into dotenv text.
@@ -18959,7 +18959,7 @@ declare module "vael:dotenv" {
   export function load(
     source: string | Record<string, string> | DotenvDocument,
     options?: LoadOptions,
-  ): Record<string, string>;
+  ): Record<string, string | import("vael:secrets").SecretValue>;
 }
 """,
     })
@@ -47006,7 +47006,7 @@ declare module "vael:os/env" {
    * ```
    * @since 0.0.0-alpha.8
    */
-  export function toObject(): Record<string, string>;
+  export function toObject(): Record<string, string | import("vael:secrets").SecretValue>;
 
   /**
    * Apply multiple environment updates; keys mapped to `undefined` are removed.
@@ -57944,6 +57944,7 @@ declare module "vael:secrets" {
     toString(): string;
     valueOf(): string;
     toJSON(): string;
+    withPlaintext<T>(fn: (text: string) => T, opts: { encoding: "utf8" }): T;
     withPlaintext<T>(fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
     expose(): string;
     reveal(): string;
@@ -57984,7 +57985,7 @@ declare module "vael:secrets" {
   }
 
   /** Seals a string or byte value into the host vault. */
-  export function seal(value: string | Uint8Array, opts?: SealOptions): SecretValue;
+  export function seal(value: string | Uint8Array | ArrayBuffer | SecretValue, opts?: SealOptions): SecretValue;
   /** Tagged-template constructor for composite secret values. */
   export function secret(strings: TemplateStringsArray, ...values: unknown[]): SecretExpr;
   /** Builds a secret header expression such as `Bearer <token>`. */
@@ -57996,8 +57997,10 @@ declare module "vael:secrets" {
   /** Whether a value is a `SecretExpr`. */
   export function isSecretExpr(v: unknown): v is SecretExpr;
   /** Runs `fn` with the decrypted bytes, zeroizing them afterwards. */
+  export function withPlaintext<T>(secret: SecretValue, fn: (text: string) => T, opts: { encoding: "utf8" }): T;
   export function withPlaintext<T>(secret: SecretValue, fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
   /** Alias for `withPlaintext`. */
+  export function useSecret<T>(secret: SecretValue, fn: (text: string) => T, opts: { encoding: "utf8" }): T;
   export function useSecret<T>(secret: SecretValue, fn: (bytes: Uint8Array) => T, opts?: { encoding?: string }): T;
   /** Redacts every known secret (raw and encoded forms) from `text`. */
   export function scrub(text: string): string;
@@ -58007,12 +58010,14 @@ declare module "vael:secrets" {
    * Encrypts a value into a VaelShell-compatible VSHP envelope: strings
    * (and secrets) return `"vshp1:<base64>"`, bytes return raw envelope bytes.
    */
-  export function protect(value: string | Uint8Array | SecretValue, opts?: ProtectOptions): string | Uint8Array;
+  export function protect(value: string | SecretValue, opts?: ProtectOptions): string;
+  export function protect(value: Uint8Array | ArrayBuffer, opts?: ProtectOptions): Uint8Array;
   /**
    * Decrypts a VSHP envelope (raw base64, `"vshp1:..."`, or
    * `"vsh:enc:v1:..."`) or unmasks a secret; other strings pass through.
    */
-  export function unprotect(value: string | Uint8Array | SecretValue, opts?: ProtectOptions): string | Uint8Array;
+  export function unprotect(value: string | SecretValue, opts?: ProtectOptions): string | Uint8Array;
+  export function unprotect(value: Uint8Array | ArrayBuffer, opts?: ProtectOptions): string | Uint8Array;
   /** Clears every secret from the vault and rotates its key. */
   export function clearAll(): boolean;
 

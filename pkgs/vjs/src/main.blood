@@ -613,32 +613,30 @@ priv fn inject_script_argv(rt: vaeljs.core.Runtime, argv: Vec<str>) needs { std.
 }
 
 /// Seals each `--secret-env` key's host env value into the runtime vault
-/// before user code runs, so plain JS env access only sees the redacted
-/// handle. Best-effort: keys absent from the host env are skipped.
-priv fn inject_secret_env(rt: vaeljs.core.Runtime, keys: Vec<str>) needs { std.sys.Stdio, std.sys.Env, vaeljs.v8.Native } {
+/// host-side (no JavaScript evaluation, so the plaintext never reaches
+/// the JS heap) before user code runs, so plain JS env access only sees
+/// the redacted handle. Keys absent from the host env are skipped.
+/// Returns `false` when sealing fails: the caller must refuse to start
+/// rather than run with a plaintext secret env var.
+priv fn inject_secret_env(rt: vaeljs.core.Runtime, keys: Vec<str>) -> bool needs { std.sys.Stdio, std.sys.Env, std.sys.Random, vaeljs.core.HostOps } {
     let i: u64 = 0u64
     while i < keys.len() {
         let key = keys[i].clone()
         if !key.is_empty() {
             let val = std.sys.Env.var(key.clone()) ?? ""
             if !val.is_empty() {
-                let b = std.bytes.Bytes.with_capacity(128u64)
-                b.push_str("(function(){try{globalThis.__vael_op(57,\"seal_env\",")
-                b.push_str(vaeljs.swc.js_string_literal(key.clone()))
-                b.push_str(",")
-                b.push_str(vaeljs.swc.js_string_literal(val.clone()))
-                b.push_str(",\"[]\");}catch(e){}})();")
-                let code = b.to_str() ?? ""
-                let _ = rt.eval_script(code.clone(), "<secret-env>") catch {
-                    e => {
-                        std.sys.Stdio.eprintln("vjs: secret-env injection failed for a --secret-env key: ${std.text.show(e)}")
-                        ""
-                    }
+                match (try rt.seal_env_secret(key.clone(), val.clone())) {
+                    .Ok(_) => {}
+                    .Err(e) => {
+                        std.sys.Stdio.eprintln("vjs: --secret-env sealing failed for a secret env key: ${std.text.show(e)}")
+                        return false
+                    },
                 }
             }
         }
         i += 1u64
     }
+    true
 }
 
 /// Reads the whole of stdin as UTF-8 source text for a `-` script run.
@@ -1889,7 +1887,9 @@ priv fn run_cli(raw_args: neotales.args.Args) -> u8 needs { std.sys.Fs, std.sys.
 
     let is_stdin = !is_eval && target == "-"
     inject_script_argv(rt, build_script_argv("vjs", target, script_args))
-    inject_secret_env(rt, secret_env_keys)
+    if !inject_secret_env(rt, secret_env_keys) {
+        return 1u8
+    }
 
     if is_eval {
         if as_module || looks_like_esm(target) {

@@ -272,7 +272,7 @@ function _normalizeEncryptedSecret(value) {
   return "vsh:enc:v1:" + _bytesToB64(bytes);
 }
 function _directiveOfComment(text) {
-  let body = String(text).trim().toLowerCase();
+  let body = String(text).trim().toLowerCase().replace(/\\s+/g, " ");
   if (body.startsWith("#")) body = body.slice(1).trim();
   function _word(w) { return body === w || body.startsWith(w + " ") || body.startsWith(w + String.fromCharCode(9)); }
   if (_word("vsh:encrypted secret") || _word("vsh:encrypted-secret")) return "encrypted";
@@ -336,13 +336,13 @@ function _handleForNode(node, opts) {
   meta.envelopeOnly = false;
   return meta.handle;
 }
-function _renderSecretLines(node) {
+function _renderSecretLines(node, forceExport) {
   const meta = _nodeMeta.get(node);
   let envelope = meta && meta.envelope ? meta.envelope : null;
   if (!envelope && node.secretDirective === "encrypted") envelope = _normalizeEncryptedSecret(node.value);
   if (!envelope && meta && meta.handle) envelope = _envelopeForHandle(meta.handle);
   if (!envelope) return [node.raw];
-  const prefix = node.exported ? "export " : "";
+  const prefix = (forceExport || node.exported) ? "export " : "";
   return ["# vsh:encrypted secret", prefix + node.key + '="' + _stripEncPrefix(envelope) + '"'];
 }
 
@@ -540,6 +540,8 @@ function _parseNodes(source) {
       const _directive = _directiveOfComment(_dn.text);
       if (_directive) _pendingDirective = _directive;
     } else if (_dn.kind === "blank") {
+      _pendingDirective = null;
+    } else if (_dn.kind === "invalid") {
       _pendingDirective = null;
     } else if (_dn.kind === "variable") {
       if (_pendingDirective) {
@@ -880,7 +882,7 @@ export class DotenvDocument {
       if (n.kind === "variable") {
         const meta = _nodeMeta.get(n);
         if (n.secretDirective === "encrypted" || (meta && meta.forceEncrypted && meta.handle)) {
-          const secretLines = _renderSecretLines(n);
+          const secretLines = _renderSecretLines(n, forceExport);
           for (let si = 0; si < secretLines.length; si += 1) lines.push(secretLines[si]);
         } else if (forceExport) {
           lines.push(_renderVarLine(n, true));
@@ -1227,10 +1229,14 @@ export function load(source, options = {}) {
         if (e.node) _metaOf(e.node).envelope = _norm;
         if (_loadKeyOpt !== undefined && e.node) {
           finalData[k] = _handleForNode(e.node, { keyOpt: _loadKeyOpt, envKey: k });
+          // Sealing as an env secret must clear any stale overlay /
+          // deleted entry for the key in vael:os/env.
+          _env.set(k, finalData[k]);
         } else if (_loadKeyOpt !== undefined && e.secretHandle) {
           const _coreL = _secretCoreOf();
           const _resL = JSON.parse(String(_op57d("vshp_unprotect_seal", _stripEncPrefix(_norm), _keyToB64(_loadKeyOpt), k, k, "[]")));
           finalData[k] = _coreL.makeSecret(_resL.id, _resL.cap, k, k, [], _norm);
+          _env.set(k, finalData[k]);
         } else {
           const _coreL2 = _secretCoreOf();
           finalData[k] = _coreL2 ? _coreL2.makeSecret(0, "", k, k, [], _norm) : _norm;
@@ -1925,10 +1931,11 @@ export function writeFileSync(path, data, options) {
   const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
   _rejectSyncSignal(opts);
   try {
+    _checkWritePreconditions(p, opts);
     const _secCore = globalThis[Symbol.for("vael.internal.secrets")];
     if (_secCore && _secCore.isSecret(data)) {
       const _info = _secCore.info(data);
-      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append));
+      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append), Boolean(opts.createNew));
       return;
     }
   } catch (e) {
@@ -2055,10 +2062,11 @@ export function writeTextFileSync(path, data, options) {
   const opts = _validateOptions(options, ["create", "createNew", "append", "mode", "maxBytes", "signal"]);
   _rejectSyncSignal(opts);
   try {
+    _checkWritePreconditions(p, opts);
     const _secCore = globalThis[Symbol.for("vael.internal.secrets")];
     if (_secCore && _secCore.isSecret(data)) {
       const _info = _secCore.info(data);
-      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append));
+      _op(57, "fs_write_secret", p, _info.id, _info.cap, Boolean(opts.append), Boolean(opts.createNew));
       return;
     }
   } catch (e) {
@@ -5816,7 +5824,9 @@ function _secretDescriptorString(v) {
   try {
     const core = globalThis[Symbol.for("vael.internal.secrets")];
     if (core && core.isSecret(v)) return core.descriptor(v);
-  } catch {}
+  } catch (e) {
+    if (String(e && e.message ? e.message : e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+  }
   return null;
 }
 

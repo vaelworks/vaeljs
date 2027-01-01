@@ -2714,7 +2714,9 @@ function _scrubEnvEntry(k, v) {
     const _core = globalThis[Symbol.for("vael.internal.secrets")];
     if (_core && _core.isSecret(v)) return _core.descriptor(v);
     if (_core && _core.isExpr(v)) return null;
-  } catch {}
+  } catch (e) {
+    if (String(e && e.message ? e.message : e).indexOf("VAEL_SECRET_CLEARED") !== -1) throw e;
+  }
   let s;
   try { s = String(v); } catch { return null; }
   const zi = s.indexOf(String.fromCharCode(0));
@@ -3275,13 +3277,10 @@ function _buildCommandTokens(program, args, envMap, uid, gid) {
   envMap.forEach((v, k) => {
     let val = v;
     if (typeof val === "string" && val.startsWith("{\\"__vael_secret_id\\"")) {
-      try {
-        const _desc = JSON.parse(val);
-        const _b64 = globalThis.__vael_op(57, "unseal_bytes", _desc.__vael_secret_id, _desc.__vael_secret_cap);
-        const _bin = atob(String(_b64));
-        val = "";
-        for (let i = 0; i < _bin.length; i++) val += _bin.charAt(i);
-      } catch {}
+      // Secrets must never travel via command-line argv (world-readable
+      // through /proc). The host spawn path resolves descriptors into
+      // envp directly; this argv-token fallback refuses them outright.
+      throw new Error("VAEL_SECRET_ARGV_FORBIDDEN: cannot pass secrets via command-line argv");
     }
     tokens.push(k + "=" + val);
   });

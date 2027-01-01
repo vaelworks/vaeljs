@@ -4400,6 +4400,9 @@ export function setSecret(key, value, opts) {
 
 export function clearSecret(key) {
   const k = String(key);
+  // Snapshot into _deleted first so env.get()/process.env can never
+  // fall through to the plaintext OS env value after clearing.
+  _deleted.add(k);
   let ok = false;
   const sv = _getSecretValue(k);
   if (sv !== undefined) {
@@ -4411,6 +4414,9 @@ export function clearSecret(key) {
 }
 
 export function clearAllSecrets() {
+  // Snapshot every secret env key into _deleted BEFORE clearing the
+  // vault, so lookups return undefined instead of plaintext OS env.
+  for (const k of _secretEnvKeys()) _deleted.add(k);
   try { return _op57("clear_all") === "1"; } catch { return false; }
 }
 
@@ -4458,6 +4464,7 @@ export function meta(key) {
 export function has(key) {
   const k = String(key);
   if (_deleted.has(k)) return false;
+  if (_isSecretKey(k)) return true;
   if (_overlay.has(k)) return true;
   return Boolean(globalThis.__vael_op(12, k));
 }
