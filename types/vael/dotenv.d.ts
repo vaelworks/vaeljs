@@ -148,7 +148,7 @@ declare module "vael:dotenv" {
     onInvalid?: (invalid: DotenvInvalid) => void;
 
     /**
-     * VSHP key used to decrypt `# vsh:encrypted secret` entries into the
+     * VSHP key used to decrypt `# vaelenv:encrypted secret` entries into the
      * secret vault on load (string bytes or raw bytes). When omitted, the
      * `VAEL_SECRET_KEY` env var is used if set; otherwise encrypted
      * entries stay envelope-only handles.

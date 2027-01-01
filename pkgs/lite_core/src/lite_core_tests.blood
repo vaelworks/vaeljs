@@ -1202,13 +1202,13 @@ test "lite_core runtime dotenv vsh directives, vshp and secret clearing (V85b)" 
             check(new TextDecoder().decode(unprotect(protBin, { key: "k1" })) === "bin-data-9");
             check(unprotect("not-an-envelope") === "not-an-envelope");
 
-            const doc = dotenv.parseDocument(["# vsh:secret", 'MY_PW="s3cr3t-value-9"', "PLAIN=hi", ""].join(NL));
+            const doc = dotenv.parseDocument(["# vaelenv:secret", 'MY_PW="s3cr3t-value-9"', "PLAIN=hi", ""].join(NL));
             check(isSecret(doc.get("MY_PW")));
             check(String(doc.get("MY_PW")) === "********");
             check(plainOf(doc.get("MY_PW")) === "s3cr3t-value-9");
             check(doc.get("PLAIN") === "hi");
 
-            const loaded = dotenv.load(["# vsh:secret", 'LD_PW="loaded-secret-1"'].join(NL), { override: true });
+            const loaded = dotenv.load(["# vaelenv:secret", 'LD_PW="loaded-secret-1"'].join(NL), { override: true });
             check(isSecret(loaded.LD_PW));
             check(env.isSecret("LD_PW") === true);
             check(String(env.get("LD_PW")) === "********");
@@ -1216,34 +1216,41 @@ test "lite_core runtime dotenv vsh directives, vshp and secret clearing (V85b)" 
 
             const enc = protect("enc-value-77", { key: "k1", kdf: "hkdf" });
             const rawB64 = enc.slice(6);
-            const forms = [rawB64, enc, "vsh:enc:v1:" + rawB64];
+            const forms = [rawB64, enc, "vsh:enc:v1:" + rawB64, "vaelenv:enc:v1:" + rawB64];
             for (const form of forms) {
-              const d = dotenv.parseDocument("# vsh:encrypted secret" + NL + 'ENC_K="' + form + '"' + NL);
+              const d = dotenv.parseDocument("# vaelenv:encrypted secret" + NL + 'ENC_K="' + form + '"' + NL);
               const h = d.get("ENC_K");
               check(isSecret(h));
               check(String(h) === "********");
               check(unprotect(h, { key: "k1" }) === "enc-value-77");
-              const expected = "# vsh:encrypted secret" + NL + 'ENC_K="' + rawB64 + '"' + NL;
+              const expected = "# vaelenv:encrypted secret" + NL + 'ENC_K="' + rawB64 + '"' + NL;
               check(d.toString() === expected);
               const stringified = dotenv.stringify({ ENC_K: h });
-              check(stringified.indexOf("# vsh:encrypted secret") !== -1 && stringified.indexOf(rawB64) !== -1);
+              check(stringified.indexOf("# vaelenv:encrypted secret") !== -1 && stringified.indexOf(rawB64) !== -1);
             }
-            const dHy = dotenv.parseDocument("# vsh:encrypted-secret" + NL + 'HY_K="' + rawB64 + '"' + NL);
+            const dHy = dotenv.parseDocument("# vaelenv:encrypted-secret" + NL + 'HY_K="' + rawB64 + '"' + NL);
             check(isSecret(dHy.get("HY_K")));
-            const dKeep = dotenv.parseDocument(["# vsh:secret", "# ordinary note", 'KEEP_PW="keepme-123456"'].join(NL));
+            const dKeep = dotenv.parseDocument(["# vaelenv:secret", "# ordinary note", 'KEEP_PW="keepme-123456"'].join(NL));
             check(isSecret(dKeep.get("KEEP_PW")));
             check(plainOf(dKeep.get("KEEP_PW")) === "keepme-123456");
-            const dBlank = dotenv.parseDocument(["# vsh:secret", "", 'BLANK_PW="plainval-1"'].join(NL));
+            const dBlank = dotenv.parseDocument(["# vaelenv:secret", "", 'BLANK_PW="plainval-1"'].join(NL));
             check(dBlank.get("BLANK_PW") === "plainval-1");
             check(!isSecret(dBlank.get("BLANK_PW")));
-            check(throwsWith(() => dotenv.parse("# vsh:encrypted secret" + NL + 'BAD_K="not-a-vshp"'), "dotenv: invalid encrypted secret for 'BAD_K' (expected base64 VSHP envelope)"));
-            check(throwsWith(() => dotenv.load("# vsh:encrypted secret" + NL + 'BAD2="AAAA"'), "dotenv: invalid encrypted secret for 'BAD2' (expected base64 VSHP envelope)"));
+            // The old `# vsh:` directives are plain comments now.
+            const dOld = dotenv.parseDocument(["# vsh:secret", 'OLD_PW="old-plain-1"'].join(NL));
+            check(dOld.get("OLD_PW") === "old-plain-1");
+            check(!isSecret(dOld.get("OLD_PW")));
+            const dOldEnc = dotenv.parseDocument("# vsh:encrypted secret" + NL + 'OLD_ENC="' + rawB64 + '"' + NL);
+            check(dOldEnc.get("OLD_ENC") === rawB64);
+            check(!isSecret(dOldEnc.get("OLD_ENC")));
+            check(throwsWith(() => dotenv.parse("# vaelenv:encrypted secret" + NL + 'BAD_K="not-a-vshp"'), "dotenv: invalid encrypted secret for 'BAD_K' (expected base64 VSHP envelope)"));
+            check(throwsWith(() => dotenv.load("# vaelenv:encrypted secret" + NL + 'BAD2="AAAA"'), "dotenv: invalid encrypted secret for 'BAD2' (expected base64 VSHP envelope)"));
 
-            const loadedEnc = dotenv.load("# vsh:encrypted secret" + NL + 'ENC_LOAD="vsh:enc:v1:' + rawB64 + '"' + NL, { override: true, key: "k1" });
+            const loadedEnc = dotenv.load("# vaelenv:encrypted secret" + NL + 'ENC_LOAD="vsh:enc:v1:' + rawB64 + '"' + NL, { override: true, key: "k1" });
             check(isSecret(loadedEnc.ENC_LOAD));
             check(env.isSecret("ENC_LOAD") === true);
             check(plainOf(env.get("ENC_LOAD")) === "enc-value-77");
-            const loadedFree = dotenv.load("# vsh:encrypted secret" + NL + 'ENC_FREE="' + rawB64 + '"' + NL, { override: true });
+            const loadedFree = dotenv.load("# vaelenv:encrypted secret" + NL + 'ENC_FREE="' + rawB64 + '"' + NL, { override: true });
             check(isSecret(loadedFree.ENC_FREE));
             check(String(loadedFree.ENC_FREE) === "********");
             check(unprotect(loadedFree.ENC_FREE, { key: "k1" }) === "enc-value-77");
@@ -1331,11 +1338,14 @@ test "lite_core runtime secret regressions: keyBase64, corrupt envelopes, maskin
             // Corrupt prefixed envelopes throw instead of passing through.
             check(throwsWith(() => unprotect("vshp1:bad"), "invalid VSHP envelope"));
             check(throwsWith(() => unprotect("vsh:enc:v1:bad"), "invalid VSHP envelope"));
+            check(throwsWith(() => unprotect("vaelenv:enc:v1:bad"), "invalid VSHP envelope"));
+            check(unprotect("vsh:enc:v1:" + envA.slice(6), { key: keyBytes }) === "hello-token-123");
+            check(unprotect("vaelenv:enc:v1:" + envA.slice(6), { key: keyBytes }) === "hello-token-123");
             check(unprotect("not-an-envelope") === "not-an-envelope");
 
             // opts.key on an envelope handle is honored (wrong key fails).
             const protW = protect("wrap-token-123", { key: "right-key", kdf: "hkdf" });
-            const docW = dotenv.parseDocument("# vsh:encrypted secret" + NL + 'WRAP_K="' + protW.slice(6) + '"' + NL);
+            const docW = dotenv.parseDocument("# vaelenv:encrypted secret" + NL + 'WRAP_K="' + protW.slice(6) + '"' + NL);
             const hW = docW.get("WRAP_K");
             check(throws(() => unprotect(hW, { key: "wrong-key" })));
             check(unprotect(hW, { key: "right-key" }) === "wrap-token-123");
@@ -1346,7 +1356,7 @@ test "lite_core runtime secret regressions: keyBase64, corrupt envelopes, maskin
             check(("HAS_KEY" in proc.env) === true);
             check(Object.keys(proc.env).indexOf("HAS_KEY") !== -1);
             check(Object.getOwnPropertyDescriptor(proc.env, "HAS_KEY") !== undefined);
-            dotenv.load("# vsh:secret" + NL + 'HAS_KEY="other-999"', { override: false });
+            dotenv.load("# vaelenv:secret" + NL + 'HAS_KEY="other-999"', { override: false });
             let seenHas = "";
             env.get("HAS_KEY").withPlaintext((b) => { seenHas = new TextDecoder().decode(b); });
             check(seenHas === "has-secret-123");
